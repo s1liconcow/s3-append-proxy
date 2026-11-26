@@ -49,7 +49,7 @@ Historical artifacts retain their recorded source, executable, and environment i
 
 Run with `--memory` for ephemeral local staging or `--ssd-dir PATH` for durable local staging. Configure an S3 bucket to drain staged records in the background. In HA mode, SSD replicas use a Raft majority per shard and public proxies forward requests to the appropriate leader. See [local staging and HA setup](docs/local-tier.md) for launch commands and recovery behavior.
 
-The [Cloudflare R2 experiment](docs/cloudflare-r2.md) runs the append API on Workers, uses the Rust receipt planner through WebAssembly, and stages writes in per-object Durable Object SQLite before batching them to R2. It includes live measurements against one-shot and growing-object R2 PUTs.
+The [Cloudflare R2 experiment](docs/cloudflare-r2.md) runs the append API on Workers, uses the Rust receipt planner through WebAssembly, and stages writes in per-object Durable Object SQLite before batching them to R2. For records already available together, `POST /v1/batches/{key}` returns individual idempotent receipts from a single SQLite transaction. The experiment includes live measurements against individual appends, fresh-key PUTs, and growing-object PUTs.
 
 ## Native S3 API
 

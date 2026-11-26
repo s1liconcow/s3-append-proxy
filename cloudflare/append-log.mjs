@@ -73,39 +73,55 @@ export class AppendLog extends DurableObject {
   }
 
   async append(key, requestId, payload, digest, expectedOffset) {
-    return this.storage.transaction(async () => {
-      const head = this.#head();
-      const existing = this.#first(
-        "SELECT generation, offset, length, sha256, expected_offset FROM records WHERE request_id = ?",
-        requestId,
-      );
-      const decision = JSON.parse(plan_staged_append(JSON.stringify({
-        ...head,
-        request_id: requestId,
-        payload_length: payload.byteLength,
-        sha256: digest,
-        expected_offset: expectedOffset,
-        existing: existing ?? null,
-      })));
-      if (decision.status) {
-        return problem(decision.status, decision.error, decision.message);
-      }
-      if (decision.replayed) return Response.json(decision);
+    return this.storage.transaction(() => this.#appendInTransaction(key, requestId, payload, digest, expectedOffset));
+  }
 
-      const { receipt } = decision;
-      if (receipt.total_length - this.#archiveHead().length > MAX_PENDING_BYTES) {
-        return problem(507, "staging_full", "Pending R2 data exceeds the per-object staging limit");
+  async #appendInTransaction(key, requestId, payload, digest, expectedOffset) {
+    const head = this.#head();
+    const existing = this.#first(
+      "SELECT generation, offset, length, sha256, expected_offset FROM records WHERE request_id = ?",
+      requestId,
+    );
+    const decision = JSON.parse(plan_staged_append(JSON.stringify({
+      ...head,
+      request_id: requestId,
+      payload_length: payload.byteLength,
+      sha256: digest,
+      expected_offset: expectedOffset,
+      existing: existing ?? null,
+    })));
+    if (decision.status) {
+      return problem(decision.status, decision.error, decision.message);
+    }
+    if (decision.replayed) return Response.json(decision);
+
+    const { receipt } = decision;
+    if (receipt.total_length - this.#archiveHead().length > MAX_PENDING_BYTES) {
+      return problem(507, "staging_full", "Pending R2 data exceeds the per-object staging limit");
+    }
+    if (await this.storage.getAlarm() === null) {
+      await this.storage.setAlarm(Date.now() + FLUSH_DELAY_MS);
+    }
+    if (head.generation === 0) this.storage.kv.put("key", key);
+    this.sql.exec(
+      "INSERT INTO records (generation, request_id, offset, length, sha256, expected_offset, payload) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      receipt.generation, requestId, receipt.offset, receipt.length, digest,
+      expectedOffset === null ? null : receipt.offset, payload,
+    );
+    return Response.json(decision, { status: 201 });
+  }
+
+  async appendBatch(key, records, body) {
+    return this.storage.transaction(async () => {
+      const results = [];
+      let position = 0;
+      for (const { id, length, offset, digest } of records) {
+        const payload = body.slice(position, position + length);
+        const response = await this.#appendInTransaction(key, id, payload, digest, offset);
+        results.push({ status: response.status, ...await response.json() });
+        position += length;
       }
-      if (await this.storage.getAlarm() === null) {
-        await this.storage.setAlarm(Date.now() + FLUSH_DELAY_MS);
-      }
-      if (head.generation === 0) this.storage.kv.put("key", key);
-      this.sql.exec(
-        "INSERT INTO records (generation, request_id, offset, length, sha256, expected_offset, payload) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        receipt.generation, requestId, receipt.offset, receipt.length, digest,
-        expectedOffset === null ? null : receipt.offset, payload,
-      );
-      return Response.json(decision, { status: 201 });
+      return results;
     });
   }
 

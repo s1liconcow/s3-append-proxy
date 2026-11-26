@@ -6,11 +6,13 @@
   "scripts": {
     "build": "cf build",
     "dev": "cf dev",
-    "deploy": "cf deploy"
+    "deploy": "cf deploy",
+    "test:batch": "node tests/batch.mjs"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "2.0.0-rc.5",
     "cf": "1.0.0-rc.6",
+    "miniflare": "5.20261123.1-beta",
     "vite": "8.4.0"
   }
 }

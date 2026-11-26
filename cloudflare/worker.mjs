@@ -1,6 +1,9 @@
 export { AppendLog } from "./append-log.mjs";
 import { authorized, limitedBody, MAX_APPEND_BYTES, MAX_PUT_BYTES, parseKey, problem, sha256 } from "./http.mjs";
 
+import { postBatch } from "./batch.mjs";
+
+const BATCH = "/v1/batches/";
 const OBJECT = "/v1/objects/";
 const BASELINE = "/bench/put/";
 const PROGRESS = "/bench/archive/";
@@ -14,12 +17,12 @@ export default {
     if (!authorized(request, env.APPEND_BEARER_TOKEN)) {
       return problem(401, "unauthorized", "A valid bearer token is required");
     }
-    const route = [OBJECT, BASELINE, PROGRESS].find((prefix) => pathname.startsWith(prefix));
+    const route = [OBJECT, BATCH, BASELINE, PROGRESS].find((prefix) => pathname.startsWith(prefix));
     if (!route) return problem(404, "not_found", "Unknown route");
     const key = parseKey(pathname.slice(route.length));
     if (key === null) return problem(400, "invalid_request", "Invalid object key");
     const benchmarks = env.ENABLE_BENCHMARKS === "true";
-    if (route !== OBJECT && !benchmarks) return problem(404, "not_found", "Unknown route");
+    if ((route === BASELINE || route === PROGRESS) && !benchmarks) return problem(404, "not_found", "Unknown route");
     try {
       if (route === BASELINE) {
         if (key.length > 128 || !/^[a-zA-Z0-9/_-]+$/.test(key)) {
@@ -28,6 +31,7 @@ export default {
         return await putBaseline(request, env.ARCHIVE, "bench/put/" + key);
       }
       const log = env.LOGS.getByName(key, { locationHint: "wnam" });
+      if (route === BATCH && request.method === "POST") return await postBatch(request, key, log);
       if (route === PROGRESS && request.method === "GET") {
         return Response.json(await log.progress());
       }
