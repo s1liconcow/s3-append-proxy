@@ -1,0 +1,160 @@
+{
+  "toolchain": {
+    "outcome": "READY",
+    "cached": true,
+    "executable": "/workspace/scratch/69cdc19773f7/s3-append-proxy/.tools/bin/verify-local",
+    "source": {
+      "version": 1,
+      "repository": "https://github.com/s1liconcow/verify-local",
+      "revision": "ceca4806546bb244c1885b96ff5f6eb762099222",
+      "package": "verify-local",
+      "binary": "verify-local"
+    },
+    "sha256": "15a65d40cbaffa4a59eab06286ae32f54e18213f1f1d73926c8067f652ededfe"
+  },
+  "doctor": {
+    "contract_files": 2,
+    "declared_files": 10,
+    "identity": "bb60b8a4299503ef9a11f3c0bab4bdfbcec67ed860d26fbee5b85448d52257c6",
+    "isolation": "trusted host process",
+    "name": "s3-append",
+    "next": "run a bounded campaign; doctor does not execute or validate adapter determinism",
+    "operation": "configuration_only",
+    "outcome": "READY",
+    "properties": 4,
+    "transport": "posix_process_group",
+    "witnesses": 11
+  },
+  "mutant": {
+    "actions": 29,
+    "artifacts": {
+      "failure": "/workspace/scratch/69cdc19773f7/s3-append-proxy/.verify/split-demo/mutant/failure-0001.json"
+    },
+    "campaign": "/workspace/scratch/69cdc19773f7/s3-append-proxy/.verify/split-demo/mutant/campaign.json",
+    "elapsed_ms": 28,
+    "failure": {
+      "property": "append.committed_prefix",
+      "signature": "committed-prefix-lost",
+      "step": 29
+    },
+    "missing_properties": {
+      "count": 0,
+      "items": [],
+      "omitted": 0
+    },
+    "missing_witnesses": {
+      "count": 6,
+      "items": [
+        "append_acknowledged",
+        "cas_conflict",
+        "recovered_committed_retry",
+        "idempotency_conflict",
+        "snapshot_overlapped_append",
+        "range_read"
+      ],
+      "omitted": 0
+    },
+    "outcome": "FOUND",
+    "reason": "property violation reproduced with identical observations",
+    "replays": 1,
+    "runs": 1
+  },
+  "replay": {
+    "actions": 29,
+    "failure": {
+      "property": "append.committed_prefix",
+      "signature": "committed-prefix-lost",
+      "step": 29
+    },
+    "missing_properties": {
+      "count": 0,
+      "items": [],
+      "omitted": 0
+    },
+    "missing_witnesses": {
+      "count": 6,
+      "items": [
+        "append_acknowledged",
+        "cas_conflict",
+        "recovered_committed_retry",
+        "idempotency_conflict",
+        "snapshot_overlapped_append",
+        "range_read"
+      ],
+      "omitted": 0
+    },
+    "outcome": "FOUND",
+    "replay_match": true,
+    "scope": "exact recorded trace only; no new state-space exploration",
+    "stop": "property_violation",
+    "trace": "/workspace/scratch/69cdc19773f7/s3-append-proxy/.verify/split-demo/mutant/failure-0001.json"
+  },
+  "shrink": {
+    "artifact": "/workspace/scratch/69cdc19773f7/s3-append-proxy/.verify/split-demo/minimized.json",
+    "failure": {
+      "property": "append.committed_prefix",
+      "signature": "committed-prefix-lost",
+      "step": 6
+    },
+    "outcome": "FOUND",
+    "reduction": {
+      "actions": 6,
+      "attempts": 197,
+      "budget_exhausted": false,
+      "candidate_diverged": false,
+      "interruption": null,
+      "invalid_candidates": 148,
+      "minimality": "one-action-deletion-minimal",
+      "original_actions": 29
+    }
+  },
+  "regression": {
+    "actions": 6,
+    "artifact": "/workspace/scratch/69cdc19773f7/s3-append-proxy/.verify/split-demo/regression.json",
+    "candidate_replayed": true,
+    "exact_original_replay": false,
+    "failure": null,
+    "missing_evaluations": {
+      "count": 0,
+      "items": [],
+      "omitted": 0
+    },
+    "missing_properties": {
+      "count": 0,
+      "items": [],
+      "omitted": 0
+    },
+    "missing_witnesses": {
+      "count": 0,
+      "items": [],
+      "omitted": 0
+    },
+    "operation": "cross_version_regression",
+    "original_property": "append.committed_prefix",
+    "outcome": "NO_FAILURE_WITHIN_BOUNDS",
+    "scope": "retained scenario against candidate build under unchanged declared property contract"
+  },
+  "correct": {
+    "actions": 10000,
+    "artifacts": {
+      "sample": "/workspace/scratch/69cdc19773f7/s3-append-proxy/.verify/split-demo/correct/sample-trace.json"
+    },
+    "campaign": "/workspace/scratch/69cdc19773f7/s3-append-proxy/.verify/split-demo/correct/campaign.json",
+    "elapsed_ms": 3428,
+    "failure": null,
+    "missing_properties": {
+      "count": 0,
+      "items": [],
+      "omitted": 0
+    },
+    "missing_witnesses": {
+      "count": 0,
+      "items": [],
+      "omitted": 0
+    },
+    "outcome": "NO_FAILURE_WITHIN_BOUNDS",
+    "reason": "all requested runs completed and replayed",
+    "replays": 100,
+    "runs": 100
+  }
+}

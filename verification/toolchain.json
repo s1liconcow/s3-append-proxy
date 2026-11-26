@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "repository": "https://github.com/s1liconcow/verify-local",
+  "revision": "ceca4806546bb244c1885b96ff5f6eb762099222",
+  "package": "verify-local",
+  "binary": "verify-local"
+}

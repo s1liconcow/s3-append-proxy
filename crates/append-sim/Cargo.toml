@@ -1,0 +1,13 @@
+[package]
+name = "append-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+append-core = { path = "../append-core" }
+verify-protocol.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,193 @@
+{
+  "doctor": {
+    "contract_files": 2,
+    "declared_files": 9,
+    "identity": "8c6ca56c9a7b56c1587423edf7bb3c534c7eaeeef71a0f32a851b092b2f62f62",
+    "isolation": "trusted host process",
+    "name": "s3-append",
+    "next": "run a bounded campaign; doctor does not execute or validate adapter determinism",
+    "operation": "configuration_only",
+    "outcome": "READY",
+    "properties": 4,
+    "transport": "posix_process_group",
+    "witnesses": 11
+  },
+  "mutant": {
+    "actions": 29,
+    "artifacts": {
+      "failure": "/workspace/scratch/69cdc19773f7/verify-local/.verify/published-demo/mutant/failure-0001.json"
+    },
+    "campaign": "/workspace/scratch/69cdc19773f7/verify-local/.verify/published-demo/mutant/campaign.json",
+    "elapsed_ms": 26,
+    "failure": {
+      "property": "append.committed_prefix",
+      "signature": "committed-prefix-lost",
+      "step": 29
+    },
+    "missing_properties": {
+      "count": 0,
+      "items": [],
+      "omitted": 0
+    },
+    "missing_witnesses": {
+      "count": 6,
+      "items": [
+        "append_acknowledged",
+        "cas_conflict",
+        "recovered_committed_retry",
+        "idempotency_conflict",
+        "snapshot_overlapped_append",
+        "range_read"
+      ],
+      "omitted": 0
+    },
+    "outcome": "FOUND",
+    "reason": "property violation reproduced with identical observations",
+    "replays": 1,
+    "runs": 1
+  },
+  "replay": {
+    "actions": 29,
+    "failure": {
+      "property": "append.committed_prefix",
+      "signature": "committed-prefix-lost",
+      "step": 29
+    },
+    "missing_properties": {
+      "count": 0,
+      "items": [],
+      "omitted": 0
+    },
+    "missing_witnesses": {
+      "count": 6,
+      "items": [
+        "append_acknowledged",
+        "cas_conflict",
+        "recovered_committed_retry",
+        "idempotency_conflict",
+        "snapshot_overlapped_append",
+        "range_read"
+      ],
+      "omitted": 0
+    },
+    "outcome": "FOUND",
+    "replay_match": true,
+    "scope": "exact recorded trace only; no new state-space exploration",
+    "stop": "property_violation",
+    "trace": "/workspace/scratch/69cdc19773f7/verify-local/.verify/published-demo/mutant/failure-0001.json"
+  },
+  "shrink": {
+    "artifact": "/workspace/scratch/69cdc19773f7/verify-local/.verify/published-demo/minimized.json",
+    "failure": {
+      "property": "append.committed_prefix",
+      "signature": "committed-prefix-lost",
+      "step": 6
+    },
+    "outcome": "FOUND",
+    "reduction": {
+      "actions": 6,
+      "attempts": 197,
+      "budget_exhausted": false,
+      "candidate_diverged": false,
+      "interruption": null,
+      "invalid_candidates": 148,
+      "minimality": "one-action-deletion-minimal",
+      "original_actions": 29
+    }
+  },
+  "regression": {
+    "actions": 6,
+    "artifact": "/workspace/scratch/69cdc19773f7/verify-local/.verify/published-demo/regression.json",
+    "candidate_replayed": true,
+    "exact_original_replay": false,
+    "failure": null,
+    "missing_evaluations": {
+      "count": 0,
+      "items": [],
+      "omitted": 0
+    },
+    "missing_properties": {
+      "count": 0,
+      "items": [],
+      "omitted": 0
+    },
+    "missing_witnesses": {
+      "count": 0,
+      "items": [],
+      "omitted": 0
+    },
+    "operation": "cross_version_regression",
+    "original_property": "append.committed_prefix",
+    "outcome": "NO_FAILURE_WITHIN_BOUNDS",
+    "scope": "retained scenario against candidate build under unchanged declared property contract"
+  },
+  "correct": {
+    "actions": 10000,
+    "artifacts": {
+      "sample": "/workspace/scratch/69cdc19773f7/verify-local/.verify/published-demo/correct/sample-trace.json"
+    },
+    "campaign": "/workspace/scratch/69cdc19773f7/verify-local/.verify/published-demo/correct/campaign.json",
+    "elapsed_ms": 3409,
+    "failure": null,
+    "missing_properties": {
+      "count": 0,
+      "items": [],
+      "omitted": 0
+    },
+    "missing_witnesses": {
+      "count": 0,
+      "items": [],
+      "omitted": 0
+    },
+    "outcome": "NO_FAILURE_WITHIN_BOUNDS",
+    "reason": "all requested runs completed and replayed",
+    "replays": 100,
+    "runs": 100
+  },
+  "python": {
+    "actions": 8000,
+    "artifacts": {
+      "sample": "/workspace/scratch/69cdc19773f7/verify-local/.verify/published-demo/python/sample-trace.json"
+    },
+    "campaign": "/workspace/scratch/69cdc19773f7/verify-local/.verify/published-demo/python/campaign.json",
+    "elapsed_ms": 9408,
+    "failure": null,
+    "missing_properties": {
+      "count": 0,
+      "items": [],
+      "omitted": 0
+    },
+    "missing_witnesses": {
+      "count": 0,
+      "items": [],
+      "omitted": 0
+    },
+    "outcome": "NO_FAILURE_WITHIN_BOUNDS",
+    "reason": "all requested runs completed and replayed",
+    "replays": 100,
+    "runs": 100
+  },
+  "javascript": {
+    "actions": 8000,
+    "artifacts": {
+      "sample": "/workspace/scratch/69cdc19773f7/verify-local/.verify/published-demo/javascript/sample-trace.json"
+    },
+    "campaign": "/workspace/scratch/69cdc19773f7/verify-local/.verify/published-demo/javascript/campaign.json",
+    "elapsed_ms": 16767,
+    "failure": null,
+    "missing_properties": {
+      "count": 0,
+      "items": [],
+      "omitted": 0
+    },
+    "missing_witnesses": {
+      "count": 0,
+      "items": [],
+      "omitted": 0
+    },
+    "outcome": "NO_FAILURE_WITHIN_BOUNDS",
+    "reason": "all requested runs completed and replayed",
+    "replays": 100,
+    "runs": 100
+  }
+}

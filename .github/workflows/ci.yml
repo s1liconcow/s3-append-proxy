@@ -1,0 +1,32 @@
+name: verify
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Toolchain
+        run: rustup show
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --workspace --locked
+      - name: Install pinned verification toolbox
+        run: python3 scripts/install-verifier.py
+      - run: python3 scripts/demo.py --skip-build
+      - run: python3 scripts/http-demo.py
+      - name: Retain verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: append-verification-${{ github.sha }}
+          path: .verify/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14

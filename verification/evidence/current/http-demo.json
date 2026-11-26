@@ -1,0 +1,1 @@
+{"outcome":"PASS","backend":"in-memory storage through actual HTTP server","checks":["append offsets","original receipt on retry","cross-segment range","idempotency conflict","32 concurrent exactly-once appends"],"content":"hello world\\n","concurrent_records":32}

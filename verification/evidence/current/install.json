@@ -1,0 +1,1 @@
+{"outcome":"READY","cached":false,"executable":"/workspace/scratch/69cdc19773f7/s3-append-proxy/.tools/bin/verify-local","source":{"version":1,"repository":"https://github.com/s1liconcow/verify-local","revision":"ceca4806546bb244c1885b96ff5f6eb762099222","package":"verify-local","binary":"verify-local"},"sha256":"15a65d40cbaffa4a59eab06286ae32f54e18213f1f1d73926c8067f652ededfe"}
