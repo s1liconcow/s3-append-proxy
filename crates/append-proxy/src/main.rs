@@ -1,5 +1,5 @@
 use append_proxy::{
-    router,
+    router, s3,
     tier::{Tier, TierConfig},
     AppendService, Config,
 };
@@ -11,8 +11,30 @@ use object_store::{
 use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 #[derive(Parser)]
-#[command(about = "Append-only virtual objects over conditional S3 writes")]
+#[command(about = "S3 REST gateway and append-only object proxy")]
 struct Args {
+    #[arg(
+        long,
+        env = "APPEND_S3_API_UPSTREAM",
+        value_name = "ORIGIN",
+        help = "Serve the native S3 REST API and forward to this origin"
+    )]
+    s3_api_upstream: Option<axum::http::Uri>,
+    #[arg(
+        long,
+        env = "APPEND_S3_API_ACCESS_KEY_ID",
+        requires = "s3_api_upstream",
+        requires = "s3_api_secret"
+    )]
+    s3_api_key: Option<String>,
+    #[arg(
+        long,
+        env = "APPEND_S3_API_SECRET_ACCESS_KEY",
+        hide_env_values = true,
+        requires = "s3_api_upstream",
+        requires = "s3_api_key"
+    )]
+    s3_api_secret: Option<String>,
     #[arg(long, default_value = "127.0.0.1:8787")]
     listen: SocketAddr,
     #[arg(
@@ -73,6 +95,42 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| "append_proxy=info".into()),
         )
         .init();
+    let listen = args.listen;
+    let app = match args.s3_api_upstream.clone() {
+        Some(upstream) => {
+            anyhow::ensure!(
+                args.raft_peers.is_empty() && !args.raft_only,
+                "native S3 mode uses upstream S3 consistency and independent local caches"
+            );
+            let storage = match (args.memory, args.ssd_dir) {
+                (true, _) => Some(s3::StorageTier::Memory),
+                (false, Some(directory)) => Some(s3::StorageTier::Ssd(directory)),
+                (false, None) => None,
+            };
+            s3::router(s3::GatewayConfig {
+                upstream,
+                region: args.region,
+                frontend_credentials: args.s3_api_key.zip(args.s3_api_secret),
+                storage,
+                local_bytes: args.local_state_bytes,
+                max_inflight: args.max_inflight,
+                allow_http: args.allow_http,
+            })
+            .await?
+        }
+        None => append_router(args).await?,
+    };
+    let listener = tokio::net::TcpListener::bind(listen).await?;
+    tracing::info!(address = %listener.local_addr()?, "S3 append proxy listening");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}
+
+async fn append_router(args: Args) -> anyhow::Result<axum::Router> {
     anyhow::ensure!(
         args.raft_only
             || args.listen.ip().is_loopback()
@@ -139,7 +197,7 @@ async fn main() -> anyhow::Result<()> {
         Some((service, target)) => (Some(service), Some(target)),
         None => (None, None),
     };
-    let app = if tiered {
+    if tiered {
         let mut peers = BTreeMap::new();
         for peer in &args.raft_peers {
             let (id, endpoint) = peer
@@ -164,19 +222,11 @@ async fn main() -> anyhow::Result<()> {
             archive,
         )
         .await?;
-        tier.router(args.bearer_token, args.max_inflight, args.raft_only)
+        Ok(tier.router(args.bearer_token, args.max_inflight, args.raft_only))
     } else {
         let service = archive.ok_or_else(|| {
             anyhow::anyhow!("select --memory, --ssd-dir, or configure APPEND_S3_BUCKET")
         })?;
-        router(service, args.bearer_token, args.max_inflight)
-    };
-    let listener = tokio::net::TcpListener::bind(args.listen).await?;
-    tracing::info!(address = %listener.local_addr()?, ephemeral = args.memory, tiered, "append proxy listening");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
-    Ok(())
+        Ok(router(service, args.bearer_token, args.max_inflight))
+    }
 }

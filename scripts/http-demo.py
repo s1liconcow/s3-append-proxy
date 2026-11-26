@@ -23,6 +23,9 @@ def main():
     environment = os.environ.copy()
     environment.pop('APPEND_S3_BUCKET', None)
     environment.pop('APPEND_BEARER_TOKEN', None)
+    environment.pop('APPEND_S3_API_UPSTREAM', None)
+    environment.pop('APPEND_S3_API_ACCESS_KEY_ID', None)
+    environment.pop('APPEND_S3_API_SECRET_ACCESS_KEY', None)
     with tempfile.TemporaryFile() as log:
         process = subprocess.Popen([
             str(ROOT / 'target/release/append-proxy'), '--memory',

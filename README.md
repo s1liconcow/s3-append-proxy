@@ -45,7 +45,11 @@ Historical artifacts retain their recorded source, executable, and environment i
 
 Run with `--memory` for ephemeral local staging or `--ssd-dir PATH` for durable local staging. Configure an S3 bucket to drain staged records in the background. In HA mode, SSD replicas use a Raft majority per shard and public proxies forward requests to the appropriate leader. See [local staging and HA setup](docs/local-tier.md) for launch commands and recovery behavior.
 
-## HTTP API
+## Native S3 API
+
+To use an AWS CLI or SDK, run the native S3 listener with `--s3-api-upstream ORIGIN`. It forwards the upstream S3 REST API and can stage uploads and cache object reads in RAM or on SSD. See [native S3 configuration](docs/s3-api.md) for authentication, launch commands and acknowledgment behavior.
+
+## Append HTTP API
 
 Start an ephemeral local instance:
 
@@ -78,7 +82,7 @@ The implementation uses Tokio, Axum, shared `Bytes`, a pooled `object_store` S3 
 
 ### Limits and qualification
 
-Defaults are 8 MiB per append, 4,096 manifest records, 4 MiB serialized manifest, 16 admitted requests, and 4 prefetched segments per reader. Full capacity returns an explicit error and retains idempotency receipts. The current release retains orphan segments and does not implement deletion, garbage collection, compaction, paged manifests, multipart upload, or full S3 API compatibility.
+Defaults are 8 MiB per append, 4,096 manifest records, 4 MiB serialized manifest, 16 admitted requests, and 4 prefetched segments per reader. Full capacity returns an explicit error and retains idempotency receipts. The current release retains orphan segments and does not implement deletion, garbage collection, compaction, paged manifests, multipart upload, or the native S3 REST API on the append listener.
 
 The proxy tests include actual AmazonS3-client requests against a local wire-contract emulator, opaque ETags, two service instances, stale CAS conflicts, committed writes with lost responses, bounded unresolved outcomes, concurrent appends, snapshot/range reads, validation, and stalled uploads. Dedicated real AWS qualification remains a separate deployment gate.
 

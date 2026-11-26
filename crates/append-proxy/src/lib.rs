@@ -3,6 +3,7 @@
 //! Backend requirements: strongly consistent GET, atomic create/update
 //! preconditions, and an exclusively owned prefix. Direct bucket GET returns
 //! the storage representation; the proxy presents concatenated virtual objects.
+pub mod s3;
 pub mod tier;
 
 use append_core::{
