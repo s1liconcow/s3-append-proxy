@@ -32,7 +32,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, oneshot, Mutex, OwnedSemaphorePermit, Semaphore},
     time::{interval, sleep, timeout, MissedTickBehavior},
 };
 
@@ -49,6 +49,9 @@ pub struct TierConfig {
     pub peer_token: Option<String>,
     pub shards: usize,
     pub state_bytes: usize,
+    /// Group pending records up to this many payload bytes. Zero disables packing.
+    pub drain_batch_bytes: usize,
+    pub drain_batch_records: usize,
     /// Stable identity of the archive backing store, including bucket and prefix.
     pub archive_id: Option<String>,
 }
@@ -67,7 +70,7 @@ enum Event {
     Read(String, Answer<Manifest>),
     Contains(String, Answer<bool>),
     Payload(String, u64, Answer<Option<Bytes>>),
-    Drain(String, Answer<Option<DrainRecord>>),
+    Drain(String, usize, usize, Answer<Option<Vec<DrainRecord>>>),
 }
 
 struct Outbound {
@@ -100,6 +103,8 @@ impl Group {
 pub struct Tier {
     config: Config,
     archive: Option<Arc<AppendService>>,
+    drain_batch_bytes: usize,
+    drain_batch_records: usize,
     recover_from_archive: bool,
     groups: Vec<Arc<Group>>,
     node_id: u64,
@@ -124,6 +129,14 @@ impl Tier {
         );
         ensure!(settings.state_bytes >= config.max_append_bytes + 4096 && settings.state_bytes <= 512 * 1024 * 1024,
             "the per-shard state quota must exceed the largest append by 4 KiB and be at most 512 MiB");
+        ensure!(
+            settings.drain_batch_bytes <= 64 * 1024 * 1024,
+            "the drain batch limit must be at most 64 MiB"
+        );
+        ensure!(
+            (1..=256).contains(&settings.drain_batch_records),
+            "the drain batch record limit must be 1–256"
+        );
         ensure!(
             settings.archive_id.is_some() == archive.is_some(),
             "missing archive identity"
@@ -255,6 +268,8 @@ impl Tier {
             config,
             recover_from_archive: archive.is_some() && settings.directory.is_none(),
             archive,
+            drain_batch_bytes: settings.drain_batch_bytes,
+            drain_batch_records: settings.drain_batch_records,
             groups,
             node_id: settings.node_id,
             peers: settings.peers,
@@ -378,6 +393,7 @@ impl Tier {
         let group = self.group(key).clone();
         let key = Arc::<str>::from(key);
         let archive = self.archive.clone();
+        let archived_snapshot = Arc::new(Mutex::new(None::<Manifest>));
         let io_timeout = self.config.io_timeout;
         let etag = manifest_etag(&manifest)?;
         read_manifest(
@@ -389,6 +405,7 @@ impl Tier {
                 let key = key.clone();
                 let group = group.clone();
                 let archive = archive.clone();
+                let archived_snapshot = archived_snapshot.clone();
                 async move {
                     let local = group
                         .ask(io_timeout, |reply| {
@@ -398,10 +415,36 @@ impl Tier {
                     match local {
                         Some(bytes) => Ok(bytes),
                         None => {
-                            archive
-                                .ok_or(ProxyError::Corrupt)?
-                                .segment_bytes(&entry.segment)
-                                .await
+                            let archive = archive.ok_or(ProxyError::Corrupt)?;
+                            // Local manifests retain their original receipt and
+                            // validator even when the remote layout is packed.
+                            let archived = if entry.packed_segment().is_some() {
+                                entry
+                            } else {
+                                let mut cached = archived_snapshot.lock().await;
+                                if cached
+                                    .as_ref()
+                                    .is_none_or(|manifest| manifest.generation < generation)
+                                {
+                                    *cached = Some(archive.snapshot(&key).await?.manifest);
+                                }
+                                let stored = cached
+                                    .as_ref()
+                                    .and_then(|manifest| {
+                                        manifest.entries.get(generation as usize - 1)
+                                    })
+                                    .ok_or(ProxyError::Corrupt)?;
+                                if stored.request_id != entry.request_id
+                                    || stored.length != entry.length
+                                    || stored.offset != entry.offset
+                                    || stored.expected_offset != entry.expected_offset
+                                    || stored.sha256 != entry.sha256
+                                {
+                                    return Err(ProxyError::Corrupt);
+                                }
+                                stored.clone()
+                            };
+                            archive.segment_bytes(&archived).await
                         }
                     }
                 }
@@ -589,9 +632,11 @@ fn run_group(
             Some(Event::Payload(key, generation, reply)) => {
                 let _ = reply.send(Ok(replica.store.pending(&key, generation)?));
             }
-            Some(Event::Drain(after, reply)) => {
+            Some(Event::Drain(after, max_bytes, max_records, reply)) => {
                 let next = if replica.is_leader() {
-                    replica.store.next_drain(&after)?
+                    replica
+                        .store
+                        .next_drain_batch(&after, max_bytes, max_records)?
                 } else {
                     None
                 };
@@ -720,21 +765,26 @@ async fn drain_next(tier: &Tier, shard: usize, after: &mut String) -> bool {
         after.clear();
         return true;
     }
-    let Ok(record) = group
+    let Ok(batch) = group
         .ask(tier.config.io_timeout, |reply| {
-            Event::Drain(after.clone(), reply)
+            Event::Drain(
+                after.clone(),
+                tier.drain_batch_bytes,
+                tier.drain_batch_records,
+                reply,
+            )
         })
         .await
     else {
         return true;
     };
-    let Some(record) = record else {
+    let Some(batch) = batch else {
         let was_at_start = after.is_empty();
         after.clear();
         return was_at_start;
     };
-    after.clone_from(&record.key);
-    match record.publish(archive).await {
+    after.clone_from(&batch[0].key);
+    match super::archive::publish(archive, &batch).await {
         Ok(command) => group
             .ask(tier.config.append_timeout, |reply| {
                 Event::Write(command, reply)

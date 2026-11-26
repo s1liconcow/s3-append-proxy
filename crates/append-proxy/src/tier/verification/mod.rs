@@ -575,7 +575,7 @@ impl World {
                         async move {
                             match local {
                                 Some(bytes) => Ok(bytes),
-                                None => archive.segment_bytes(&entry.segment).await,
+                                None => archive.segment_bytes(&entry).await,
                             }
                         }
                     },

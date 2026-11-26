@@ -120,18 +120,33 @@ async fn wire(State(state): State<Arc<WireState>>, request: Request) -> Response
         let objects = state.objects.lock().await;
         let response = match objects.get(&key) {
             Some((bytes, etag)) => {
-                let mut response = Response::new(if parts.method == Method::HEAD {
-                    Body::empty()
+                let mut response = Response::new(Body::empty());
+                let slice = if let Some(range) = parts.headers.get(header::RANGE) {
+                    let raw = range.to_str().unwrap().strip_prefix("bytes=").unwrap();
+                    let (start, end) = raw.split_once('-').unwrap();
+                    let start: usize = start.parse().unwrap();
+                    let end: usize = end.parse().unwrap();
+                    assert!(start <= end && end < bytes.len());
+                    *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+                    response.headers_mut().insert(
+                        header::CONTENT_RANGE,
+                        HeaderValue::from_str(&format!("bytes {start}-{end}/{}", bytes.len()))
+                            .unwrap(),
+                    );
+                    bytes.slice(start..=end)
                 } else {
-                    Body::from(bytes.clone())
-                });
+                    bytes.clone()
+                };
+                response.headers_mut().insert(
+                    header::CONTENT_LENGTH,
+                    HeaderValue::from_str(&slice.len().to_string()).unwrap(),
+                );
+                if parts.method != Method::HEAD {
+                    *response.body_mut() = Body::from(slice);
+                }
                 response
                     .headers_mut()
                     .insert(header::ETAG, HeaderValue::from_str(etag).unwrap());
-                response.headers_mut().insert(
-                    header::CONTENT_LENGTH,
-                    HeaderValue::from_str(&bytes.len().to_string()).unwrap(),
-                );
                 response.headers_mut().insert(
                     header::LAST_MODIFIED,
                     HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
@@ -416,6 +431,8 @@ async fn ssd_stages_during_s3_outage_restarts_and_frees_space_after_drain() {
         peer_token: None,
         shards: 1,
         state_bytes: 5500,
+        drain_batch_bytes: 0,
+        drain_batch_records: 1,
         archive_id: Some(fixture.endpoint.clone()),
     };
     let service = Tier::open(config.clone(), settings(), Some(archive.clone()))
@@ -578,6 +595,10 @@ impl Voters {
                 &peers,
                 "--raft-shards",
                 "2",
+                "--drain-batch-bytes",
+                "4096",
+                "--drain-batch-records",
+                "8",
                 "--listen",
                 self.origins[voter].strip_prefix("http://").unwrap(),
             ]);
@@ -708,6 +729,12 @@ async fn three_proxy_processes_keep_serving_on_a_majority_and_reject_minority_wr
         .unwrap()
         .concat();
     assert_eq!(from_s3, b"hello world!");
+    // An in-flight drain can already have selected an earlier prefix when S3
+    // recovers. The backlog still exercises pack publication after failover.
+    assert!(manifest
+        .entries
+        .iter()
+        .any(|entry| entry.packed_segment().is_some()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -723,6 +750,8 @@ async fn memory_tier_recovers_archived_prefix_and_original_receipt_after_restart
         peer_token: None,
         shards: 1,
         state_bytes: 64 * 1024 * 1024,
+        drain_batch_bytes: 0,
+        drain_batch_records: 1,
         archive_id: Some(fixture.endpoint.clone()),
     };
     let tier = Tier::open(config.clone(), settings(), Some(archive.clone()))
@@ -806,4 +835,179 @@ async fn memory_tier_recovers_archived_prefix_and_original_receipt_after_restart
         .unwrap()
         .concat();
     assert_eq!(all, b"first next");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn drain_packs_backlog_with_bounded_writes_and_preserves_receipts() {
+    use append_proxy::tier::{Tier, TierConfig};
+
+    let fixture = Fixture::start().await;
+    fixture.state.offline.store(true, Ordering::Relaxed);
+    let config = Config {
+        max_attempts: 1,
+        prefetch: 1,
+        ..Config::default()
+    };
+    let archive = fixture.service(config.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let settings = || TierConfig {
+        directory: Some(dir.path().to_path_buf()),
+        node_id: 1,
+        peers: BTreeMap::new(),
+        peer_token: None,
+        shards: 1,
+        state_bytes: 64 * 1024 * 1024,
+        drain_batch_bytes: 6,
+        drain_batch_records: 2,
+        archive_id: Some(fixture.endpoint.clone()),
+    };
+    let tier = Tier::open(config.clone(), settings(), Some(archive.clone()))
+        .await
+        .unwrap();
+    let key = "batch/log";
+    let payloads: [&[u8]; 8] = [b"aa", b"bb", b"cc", b"dd", b"ee", b"ffffffg", b"gg", b"hh"];
+    let mut expected = Vec::new();
+    for (i, payload) in payloads.iter().enumerate() {
+        let offset = expected
+            .last()
+            .map_or(0, |r: &append_core::Receipt| r.total_length);
+        let receipt = tier
+            .append(
+                key,
+                &i.to_string(),
+                Bytes::copy_from_slice(payload),
+                Some(offset),
+            )
+            .await
+            .unwrap()
+            .receipt;
+        expected.push(receipt);
+    }
+    let pinned_manifest = tier.snapshot(key).await.unwrap();
+    let old_tier = Arc::downgrade(&tier);
+    drop(tier);
+    // Reopen with the full backlog and no in-flight drain holding a prefix.
+    eventually(async || old_tier.upgrade().is_none().then_some(())).await;
+
+    fixture
+        .state
+        .fail_after_manifest_commit
+        .store(true, Ordering::Relaxed);
+    fixture
+        .state
+        .fail_resolution_after_commit
+        .store(true, Ordering::Relaxed);
+    fixture.state.offline.store(false, Ordering::Relaxed);
+    let tier = eventually(async || {
+        Tier::open(config.clone(), settings(), Some(archive.clone()))
+            .await
+            .ok()
+    })
+    .await;
+    let pinned = tier
+        .read_manifest(key, pinned_manifest, Some("bytes=1-5"))
+        .unwrap();
+
+    let database = dir.path().join("shard-0.sqlite");
+    eventually(async || {
+        let db = rusqlite::Connection::open(&database).ok()?;
+        let count: u64 = db
+            .query_row("SELECT count(*) FROM pending", [], |r| r.get(0))
+            .ok()?;
+        (count == 0).then_some(())
+    })
+    .await;
+
+    // Two capped packs, one singleton before the oversized append, that
+    // oversized singleton, and one final pack. Each uses one data and one
+    // manifest PUT even though the first manifest response was lost.
+    assert_eq!(fixture.state.generation.load(Ordering::Relaxed), 10);
+    assert_eq!(fixture.state.objects.lock().await.len(), 6);
+    assert_eq!(
+        pinned
+            .stream
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .concat(),
+        b"abbcc"
+    );
+    let actual = archive
+        .read(key, None)
+        .await
+        .unwrap()
+        .stream
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .concat();
+    assert_eq!(actual, payloads.concat());
+    for (receipt, payload) in expected.iter().zip(payloads) {
+        let replay = archive
+            .append(
+                key,
+                &receipt.request_id,
+                Bytes::copy_from_slice(payload),
+                Some(receipt.offset),
+            )
+            .await
+            .unwrap();
+        assert!(replay.replayed);
+        assert_eq!(&replay.receipt, receipt);
+    }
+
+    drop(tier);
+    let restarted = eventually(async || {
+        Tier::open(config.clone(), settings(), Some(archive.clone()))
+            .await
+            .ok()
+    })
+    .await;
+    let snapshot = restarted.snapshot(key).await.unwrap();
+    assert_eq!(snapshot.generation, 8);
+    assert_eq!(
+        restarted
+            .read_manifest(key, snapshot, None)
+            .unwrap()
+            .stream
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .concat(),
+        actual,
+    );
+
+    // Read the old archive prefix before the final two records are published.
+    // Later chunks of this same pinned stream need a refreshed archive lookup.
+    fixture
+        .state
+        .reject_manifest_writes
+        .store(true, Ordering::Relaxed);
+    for (id, bytes) in [("9", b"ii"), ("10", b"jj")] {
+        restarted
+            .append(key, id, Bytes::from_static(bytes), None)
+            .await
+            .unwrap();
+    }
+    let mut stream = restarted
+        .read_manifest(key, restarted.snapshot(key).await.unwrap(), None)
+        .unwrap()
+        .stream;
+    assert_eq!(stream.try_next().await.unwrap().unwrap(), b"aa"[..]);
+    fixture
+        .state
+        .reject_manifest_writes
+        .store(false, Ordering::Relaxed);
+    eventually(async || {
+        let db = rusqlite::Connection::open(&database).ok()?;
+        let count: u64 = db
+            .query_row("SELECT count(*) FROM pending", [], |r| r.get(0))
+            .ok()?;
+        (count == 0).then_some(())
+    })
+    .await;
+    assert_eq!(
+        stream.try_collect::<Vec<_>>().await.unwrap().concat(),
+        [&actual[2..], b"iijj"].concat()
+    );
 }

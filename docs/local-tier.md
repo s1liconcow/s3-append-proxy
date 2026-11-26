@@ -18,6 +18,19 @@ target/release/append-proxy --ssd-dir .local/append-ssd --listen 127.0.0.1:8787
 
 Append backpressure is applied per shard. `--local-state-bytes` (64 MiB by default) budgets retained manifests and undrained payloads. The service returns HTTP 507 when that budget would be exceeded. Successful drainage frees the payload portion. Manifests and original receipts are retained, so rotate objects and plan shard capacity for long-lived deployments. SQLite, WAL files, temporarily retained consensus log entries, and snapshots can use more space than the logical quota.
 
+## S3 drain batches
+
+A shard drains consecutive pending appends for one object as a batch. An uncontended batch uses one S3 payload PUT and one conditional manifest PUT. Each append retains its own receipt, offset, checksum, and readable range. The drain takes records that are already queued and publishes a single record when only one is ready.
+
+| Flag | Environment | Default |
+| --- | --- | --- |
+| `--drain-batch-bytes` | `APPEND_DRAIN_BATCH_BYTES` | 8 MiB of pending payloads per batch, with a maximum setting of 64 MiB |
+| `--drain-batch-records` | `APPEND_DRAIN_BATCH_RECORDS` | 64 records per batch, with settings from 1 to 256 |
+
+A zero byte limit or a one-record limit disables packing. An append larger than the batch byte limit drains by itself, subject to the ordinary per-append size limit. Reads use bounded S3 ranges and verify each record's checksum. When records are evicted during a pinned local read, the reader looks up their archive locations and refreshes that lookup as the archive advances.
+
+For an existing cluster, deploy with `--drain-batch-bytes 0` until all voters and other readers of the archive run a version that understands packed segments. Packed data remains readable with batching disabled on the new version. Direct S3 append and native S3 gateway uploads keep their per-request write behavior.
+
 ## HA with independently replicated shards
 
 Each object key hashes to one fixed shard. Each shard has its own Raft log, leader, election and snapshots. Its current leader handles appends and uses a Raft read-index barrier before serving a fresh read. A majority is needed per shard. Three voting replicas can continue after losing one. Two voting replicas both have to be available. Two public proxies can use a third full replica with `--raft-only`, which opens the peer routes and can still lead shards and drain their data.
@@ -39,6 +52,6 @@ target/release/append-proxy --ssd-dir .local/voter-3 --node-id 3 \
 
 Use one durable SSD directory per voter and keep its node ID, peer origins, shard count, archive target, prefix and storage limits consistent across restarts. Membership and shard count are fixed for the lifetime of the data directories. A voter must reopen its original durable database after an outage. Replacing a voter with an empty database under the old ID, restoring a stale copy of a voter in place, and changing membership online are outside the supported recovery procedure. In production, spread replicas across independent failure domains.
 
-A proxy can return 503 during election, overload, quorum loss or an ambiguous append. Retry with the original idempotency key, body and expected offset. Clients should be able to reach both public proxies. Drain retries safely after a lost S3 response. The archive verifies the payload SHA-256 from the committed manifest, compares the archived receipt against the committed offset and generation, and evicts staging only after commit of the archival watermark. A pinned read can resolve the same immutable segment from either tier after eviction.
+A proxy can return 503 during election, overload, quorum loss or an ambiguous append. Retry with the original idempotency key, body and expected offset. Clients should be able to reach both public proxies. Drain retries safely after a lost S3 response. The archive verifies the payload SHA-256 from the committed manifest, compares the archived receipt against the committed offset and generation, and evicts staging only after commit of the archival watermark. A pinned read can resolve the same logical record from either tier after eviction.
 
 See the [verification report](tier-verification.md) for the fault model and retained evidence.

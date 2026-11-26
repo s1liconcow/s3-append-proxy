@@ -55,6 +55,16 @@ struct Args {
     raft_shards: usize,
     #[arg(long, default_value_t = 64 * 1024 * 1024)]
     local_state_bytes: usize,
+    #[arg(long, env = "APPEND_DRAIN_BATCH_BYTES", default_value_t = 8 * 1024 * 1024,
+        help = "Max payload bytes per append drain batch (0 disables packing)")]
+    drain_batch_bytes: usize,
+    #[arg(
+        long,
+        env = "APPEND_DRAIN_BATCH_RECORDS",
+        default_value_t = 64,
+        help = "Max records per append drain batch"
+    )]
+    drain_batch_records: usize,
     #[arg(
         long,
         requires = "raft_peers",
@@ -217,6 +227,8 @@ async fn append_router(args: Args) -> anyhow::Result<axum::Router> {
                 peer_token: args.raft_token,
                 shards: args.raft_shards,
                 state_bytes: args.local_state_bytes,
+                drain_batch_bytes: args.drain_batch_bytes,
+                drain_batch_records: args.drain_batch_records,
                 archive_id,
             },
             archive,

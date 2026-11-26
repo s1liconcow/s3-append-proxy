@@ -40,6 +40,22 @@ pub struct Entry {
     pub expected_offset: Option<u64>,
 }
 
+/// A packed entry addresses its own byte interval within an immutable object.
+/// The final path component is a decimal offset, not part of the S3 key.
+pub const PACKED_SEGMENT_PREFIX: &str = "segments/packed/";
+
+impl Entry {
+    pub fn packed_segment(&self) -> Option<(&str, std::ops::Range<u64>)> {
+        self.segment.strip_prefix(PACKED_SEGMENT_PREFIX)?;
+        let (path, offset) = self.segment.rsplit_once('/')?;
+        if !valid_digest(path.strip_prefix(PACKED_SEGMENT_PREFIX)?) {
+            return None;
+        }
+        let start: u64 = offset.parse().ok()?;
+        Some((path, start..start.checked_add(self.length)?))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppendInput {
     pub request_id: String,
@@ -171,6 +187,12 @@ impl Manifest {
         for entry in &self.entries {
             validate_request_id(&entry.request_id)?;
             validate_segment(&entry.segment)?;
+            if entry.segment.starts_with(PACKED_SEGMENT_PREFIX) && entry.packed_segment().is_none()
+            {
+                return Err(AppendError::Invalid(
+                    "invalid packed segment interval".into(),
+                ));
+            }
             if entry.length == 0 || !valid_digest(&entry.sha256) {
                 return Err(AppendError::Invalid(
                     "invalid segment length or digest".into(),
@@ -240,7 +262,7 @@ pub fn plan_append(
         if entry.length != input.length
             || entry.sha256 != input.sha256
             || entry.expected_offset != input.expected_offset
-            || entry.segment != input.segment
+            || (entry.segment != input.segment && entry.packed_segment().is_none())
         {
             return Err(AppendError::IdempotencyConflict);
         }

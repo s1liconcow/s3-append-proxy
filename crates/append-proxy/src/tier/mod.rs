@@ -1,4 +1,5 @@
 //! Local append state machines, sharded Raft replication, and ordered S3 archival.
+mod archive;
 mod replica;
 mod runtime;
 mod store;
@@ -46,6 +47,11 @@ enum Command {
     ImportArchive {
         key: String,
         manifest: Manifest,
+    },
+    ArchivedBatch {
+        key: String,
+        first: u64,
+        last: u64,
     },
 }
 

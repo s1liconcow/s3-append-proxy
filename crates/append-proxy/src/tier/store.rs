@@ -242,33 +242,10 @@ impl Store {
                 })))
             }
             Command::Archived { key, generation } => {
-                let Some((_, archived)) = object(tx, &key)? else {
-                    return Ok(Err(ProxyError::Corrupt));
-                };
-                if generation <= archived {
-                    return Ok(Ok(None));
-                }
-                if generation != archived + 1 {
-                    return Ok(Err(ProxyError::Corrupt));
-                }
-                let length: usize = tx.query_row(
-                    "SELECT length(payload) FROM pending WHERE key = ?1 AND generation = ?2",
-                    params![key, generation],
-                    |row| row.get(0),
-                )?;
-                tx.execute(
-                    "DELETE FROM pending WHERE key = ?1 AND generation = ?2",
-                    params![key, generation],
-                )?;
-                tx.execute(
-                    "UPDATE objects SET archived = ?2 WHERE key = ?1",
-                    params![key, generation],
-                )?;
-                tx.execute(
-                    "UPDATE meta SET size = size - ?1",
-                    [record_cost(&key, length)],
-                )?;
-                Ok(Ok(None))
+                Self::confirm_archive(tx, &key, generation, generation)
+            }
+            Command::ArchivedBatch { key, first, last } => {
+                Self::confirm_archive(tx, &key, first, last)
             }
             Command::ImportArchive { key, manifest } => {
                 // Concurrent first accesses may both fetch S3. Only the first
@@ -328,11 +305,23 @@ impl Store {
             .map(Bytes::from))
     }
 
+    // Keep the single-record operation used by the retained verification adapter.
     pub(super) fn next_drain(&self, after: &str) -> Result<Option<DrainRecord>> {
+        Ok(self
+            .next_drain_batch(after, 0, 1)?
+            .and_then(|mut batch| batch.pop()))
+    }
+
+    pub(super) fn next_drain_batch(
+        &self,
+        after: &str,
+        max_bytes: usize,
+        max_records: usize,
+    ) -> Result<Option<Vec<DrainRecord>>> {
         let db = self.db.borrow();
         let row = db
             .query_row(
-                "SELECT p.key, o.manifest, p.generation, p.payload
+                "SELECT o.key, o.manifest, o.archived
              FROM pending p JOIN objects o ON o.key = p.key AND p.generation = o.archived + 1
              WHERE p.key > ?1 ORDER BY p.key LIMIT 1",
                 [after],
@@ -341,27 +330,80 @@ impl Store {
                         row.get::<_, String>(0)?,
                         row.get::<_, Vec<u8>>(1)?,
                         row.get::<_, u64>(2)?,
-                        row.get::<_, Vec<u8>>(3)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((key, manifest, generation, payload)) = row else {
+        let Some((key, manifest, archived)) = row else {
             return Ok(None);
         };
         let manifest: Manifest = serde_json::from_slice(&manifest)?;
-        let index = generation as usize - 1;
-        let entry = manifest
-            .entries
-            .get(index)
-            .context("pending payload missing from manifest")?;
-        Ok(Some(DrainRecord {
-            key,
-            receipt: manifest.receipt(index),
-            expected_offset: entry.expected_offset,
-            sha256: entry.sha256.clone(),
-            payload: Bytes::from(payload),
-        }))
+        let mut query = db.prepare(
+            "SELECT generation, length(payload), payload FROM pending
+             WHERE key = ?1 AND generation > ?2 ORDER BY generation LIMIT ?3",
+        )?;
+        let mut rows = query.query(params![key, archived, max_records])?;
+        let mut bytes = 0;
+        let mut batch = Vec::new();
+        while let Some(row) = rows.next()? {
+            let length: usize = row.get(1)?;
+            if !batch.is_empty() && bytes + length > max_bytes {
+                break;
+            }
+            let generation: u64 = row.get(0)?;
+            ensure!(
+                generation == archived + batch.len() as u64 + 1,
+                "noncontiguous pending payloads"
+            );
+            let index = generation as usize - 1;
+            let entry = manifest
+                .entries
+                .get(index)
+                .context("pending payload missing from manifest")?;
+            batch.push(DrainRecord {
+                key: key.clone(),
+                receipt: manifest.receipt(index),
+                expected_offset: entry.expected_offset,
+                sha256: entry.sha256.clone(),
+                payload: Bytes::from(row.get::<_, Vec<u8>>(2)?),
+            });
+            bytes += length;
+        }
+        Ok(Some(batch))
+    }
+
+    fn confirm_archive(tx: &Transaction<'_>, key: &str, first: u64, last: u64) -> Result<Applied> {
+        let Some((_, archived)) = object(tx, key)? else {
+            return Ok(Err(ProxyError::Corrupt));
+        };
+        if last <= archived {
+            return Ok(Ok(None));
+        }
+        if first == 0 || first > last || first > archived + 1 {
+            return Ok(Err(ProxyError::Corrupt));
+        }
+        let (count, bytes): (u64, u64) = tx.query_row(
+            "SELECT count(*), coalesce(sum(length(payload)), 0) FROM pending
+             WHERE key = ?1 AND generation > ?2 AND generation <= ?3",
+            params![key, archived, last],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if count != last - archived {
+            return Ok(Err(ProxyError::Corrupt));
+        }
+        tx.execute(
+            "DELETE FROM pending WHERE key = ?1 AND generation > ?2 AND generation <= ?3",
+            params![key, archived, last],
+        )?;
+        tx.execute(
+            "UPDATE objects SET archived = ?2 WHERE key = ?1",
+            params![key, last],
+        )?;
+        tx.execute(
+            "UPDATE meta SET size = size - ?1",
+            [bytes + count * record_cost(key, 0)],
+        )?;
+        Ok(Ok(None))
     }
 
     fn snapshot_data(db: &Connection) -> Result<SnapshotData> {

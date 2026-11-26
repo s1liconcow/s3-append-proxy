@@ -53,6 +53,7 @@ The production S3 driver uses `object_store` with ETag-match conditional writes.
 | --- | --- |
 | New append | One manifest GET, one segment PUT, one conditional manifest PUT |
 | Existing successful request retry | One manifest GET |
+| Queued tier drain batch for one object | One manifest GET, one packed payload PUT, one conditional manifest PUT |
 | Whole-object GET | One manifest GET plus one GET per referenced segment |
 | Range GET | One manifest GET plus one full GET per intersecting segment |
 | HEAD | One manifest GET |

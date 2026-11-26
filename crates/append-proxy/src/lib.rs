@@ -23,7 +23,9 @@ use futures::{
     stream::{self, BoxStream},
     StreamExt,
 };
-use object_store::{path::Path, GetResult, ObjectStore, PutMode, PutOptions, UpdateVersion};
+use object_store::{
+    path::Path, GetOptions, GetRange, GetResult, ObjectStore, PutMode, PutOptions, UpdateVersion,
+};
 use serde::Serialize;
 use std::{
     future::Future,
@@ -463,15 +465,32 @@ impl AppendService {
             &self.config,
             move |_, entry| {
                 let service = service.clone();
-                async move { service.segment_bytes(&entry.segment).await }
+                async move { service.segment_bytes(&entry).await }
             },
         )
     }
 
-    async fn segment_bytes(&self, segment: &str) -> Result<Bytes, ProxyError> {
+    async fn segment_bytes(&self, entry: &Entry) -> Result<Bytes, ProxyError> {
+        if let Some((path, range)) = entry.packed_segment() {
+            let result = self
+                .store
+                .get_opts(
+                    &self.location(path),
+                    GetOptions {
+                        range: Some(GetRange::Bounded(range.clone())),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|_| ProxyError::Backend)?;
+            if result.range != range {
+                return Err(ProxyError::Corrupt);
+            }
+            return read_bounded_length(result, self.config.max_append_bytes, entry.length).await;
+        }
         let result = self
             .store
-            .get(&self.location(segment))
+            .get(&self.location(&entry.segment))
             .await
             .map_err(|_| ProxyError::Backend)?;
         read_bounded(result, self.config.max_append_bytes).await
@@ -545,10 +564,19 @@ where
 }
 
 async fn read_bounded(result: GetResult, max: usize) -> Result<Bytes, ProxyError> {
-    if result.meta.size > max as u64 {
+    let length = result.meta.size;
+    read_bounded_length(result, max, length).await
+}
+
+async fn read_bounded_length(
+    result: GetResult,
+    max: usize,
+    length: u64,
+) -> Result<Bytes, ProxyError> {
+    if length > max as u64 {
         return Err(ProxyError::Corrupt);
     }
-    let expected = result.meta.size as usize;
+    let expected = length as usize;
     let mut body = result.into_stream();
     let first = body
         .next()
