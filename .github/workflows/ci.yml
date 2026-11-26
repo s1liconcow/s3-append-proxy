@@ -19,6 +19,7 @@ jobs:
       - run: cargo build --release --workspace --locked
       - name: Install pinned verification toolbox
         run: python3 scripts/install-verifier.py
+      - run: python3 scripts/service-demo.py
       - run: python3 scripts/demo.py --skip-build
       - run: python3 scripts/http-demo.py
       - run: python3 scripts/tier-demo.py

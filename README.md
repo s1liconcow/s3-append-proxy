@@ -13,12 +13,13 @@ git clone https://github.com/s1liconcow/s3-append-proxy.git
 cd s3-append-proxy
 cargo build --release --workspace --locked
 python3 scripts/install-verifier.py
+python3 scripts/service-demo.py
 python3 scripts/demo.py --skip-build
 python3 scripts/http-demo.py
 python3 scripts/tier-demo.py
 ```
 
-The protocol dependency and verifier installer are pinned to the same immutable `verify-local` revision in [verification/toolchain.json](verification/toolchain.json). The installer puts the controller in ignored `.tools/`; a sibling checkout is unnecessary. The first build requires access to GitHub and the Rust package registry. Cached dependencies and tools support subsequent local runs.
+The protocol and async toolbox dependencies and the verifier installer are pinned to the same immutable `verify-local` revision in [verification/toolchain.json](verification/toolchain.json). The installer puts the controller in ignored `.tools/`; a sibling checkout is unnecessary. The first build requires access to GitHub and the Rust package registry. Cached dependencies and tools support subsequent local runs.
 
 ## Workspace
 
@@ -26,12 +27,15 @@ The protocol dependency and verifier installer are pinned to the same immutable 
 | --- | --- |
 | `append-core` | Pure production append planning, idempotency intent, offsets, receipts, and manifest validation |
 | `append-proxy` | Axum HTTP server, S3 adapter, immutable segments, conditional manifest writes, snapshot reads, and benchmark binary |
+| `append-verification` | Production HTTP and S3 client verification with deterministic async scheduling and complete history checks |
 | `append-sim` | Controlled transition adapter calling the production planner and an independent history oracle |
 | `verification/` | Property contract, toolchain pin, reduced scenario, and retained evidence |
 
 ## Verification and evidence
 
-The demonstration discovers a deliberately unsafe unconditional-write mutant, replays its failure exactly, reduces the action tape, applies the reduced scenario to the correct CAS implementation, and completes a fresh 100-run, 10,000-action campaign. The original defect reduced from 29 actions to six; the final stale writer would erase another writer's committed append.
+The [direct S3 service campaign](docs/service-verification.md) drives the production HTTP router and S3 client under explicit scheduling. It injects failures at the transport boundary and checks complete POST, GET, and HEAD histories for linearizability and durable effects.
+
+The planner demonstration discovers a deliberately unsafe unconditional-write mutant, replays its failure exactly, reduces the action tape, applies the reduced scenario to the correct CAS implementation, and completes a fresh 100-run, 10,000-action campaign. The original defect reduced from 29 actions to six; the final stale writer would erase another writer's committed append.
 
 - [Verification report](docs/verification.md) explains the properties, exact commands, model boundary, and results.
 - [Machine-readable validation](docs/validation.json) records the current split-repository validation and provenance of retained benchmarks.
@@ -115,7 +119,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-The integration tests exercise the actual S3 client against a local wire emulator, including local-tier recovery, drain retries after an S3 outage, and a three-voter proxy deployment. CI builds the release binaries, installs the pinned verifier, runs both verification campaigns and the HTTP demonstration, and retains generated evidence as a workflow artifact. See the [local-tier verification report](docs/tier-verification.md) for properties, discovered bugs and fault coverage.
+The integration tests exercise the actual S3 client against a local wire emulator, including local-tier recovery, drain retries after an S3 outage, and a three-voter proxy deployment. CI builds the release binaries, installs the pinned verifier, runs the service, planner, and local-tier campaigns and the HTTP demonstration, and retains generated evidence as a workflow artifact. See the [local-tier verification report](docs/tier-verification.md) for properties, discovered bugs and fault coverage.
 
 The split moves application ownership out of `verify-local` while retaining the existing append implementation and property oracle. Original source provenance is [verify-local commit ceca480](https://github.com/s1liconcow/verify-local/commit/ceca4806546bb244c1885b96ff5f6eb762099222).
 

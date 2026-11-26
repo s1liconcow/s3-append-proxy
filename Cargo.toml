@@ -1,5 +1,10 @@
 [workspace]
-members = ["crates/append-core", "crates/append-proxy", "crates/append-sim"]
+members = [
+    "crates/append-core",
+    "crates/append-proxy",
+    "crates/append-sim",
+    "crates/append-verification",
+]
 resolver = "2"
 
 [workspace.package]
@@ -9,7 +14,8 @@ rust-version = "1.100"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-verify-protocol = { git = "https://github.com/s1liconcow/verify-local", rev = "ceca4806546bb244c1885b96ff5f6eb762099222" }
+verify-async = { git = "https://github.com/s1liconcow/verify-local", rev = "a6dff5122bedea983f2f6d1fff467aff4d68a061" }
+verify-protocol = { git = "https://github.com/s1liconcow/verify-local", rev = "a6dff5122bedea983f2f6d1fff467aff4d68a061" }
 anyhow = "1"
 axum = "0.8"
 bytes = { version = "1", features = ["serde"] }

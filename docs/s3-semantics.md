@@ -67,9 +67,7 @@ The implementation retains upload orphans. Age alone is insufficient to prove a 
 
 ## Verification scope
 
-The deterministic simulator explores storage-operation scheduling, CAS conflicts, response loss, and process crashes around the production planner. The suite should preserve every acknowledged append, prevent duplicate request effects, maintain contiguous offsets, and expose the deliberately unsafe unconditional-write mutant. HTTP integration exercises actual service routing, request limits, ranges, authentication, concurrent appends, and storage-driver behavior where configured.
-
-Simulation establishes evidence under the modeled storage contract. Live-provider compatibility and real remote durability require the corresponding backend integration run. The Python and JavaScript examples demonstrate the language-neutral verification protocol using a separate synthetic state machine; they make no production S3 correctness claim.
+The production-router campaign runs the append service and its AmazonS3 client under a deterministic scheduler. It injects faults around storage publication and checks complete operation histories for linearizability and durable effects. The original planner simulation and real-socket client tests provide complementary evidence. Live provider qualification requires a corresponding backend integration run. See [the service verification report](service-verification.md).
 
 ## HTTP admission and stalled clients
 

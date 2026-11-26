@@ -1,4 +1,6 @@
-# Append proxy verification report
+# Append planner verification report
+
+See [Direct S3 append service verification](service-verification.md) for the production-router campaign and independent linearizability oracle. This report covers the original planner simulator and its retained evidence.
 
 ## Scope and provenance
 

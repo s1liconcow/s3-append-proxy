@@ -1,0 +1,72 @@
+{
+  "version": 1,
+  "name": "direct-s3-append-service-unconditional-manifest",
+  "adapter": [
+    "target/release/append-verification",
+    "--unconditional-manifest"
+  ],
+  "identity_files": [
+    "Cargo.lock",
+    "Cargo.toml",
+    "rust-toolchain.toml",
+    "verification/toolchain.json",
+    "crates/append-core/Cargo.toml",
+    "crates/append-core/src/lib.rs",
+    "crates/append-proxy/Cargo.toml",
+    "crates/append-proxy/src/lib.rs",
+    "crates/append-proxy/src/main.rs",
+    "crates/append-verification/Cargo.toml",
+    "crates/append-verification/src/main.rs",
+    "crates/append-verification/src/wire.rs",
+    "crates/append-verification/src/workload.rs",
+    "crates/append-verification/src/history.rs",
+    "verification/service-contract.json"
+  ],
+  "contract_files": [
+    "crates/append-verification/src/history.rs",
+    "crates/append-verification/src/workload.rs",
+    "verification/service-contract.json",
+    "verification/toolchain.json"
+  ],
+  "required_properties": [
+    "append.service.linearizable",
+    "append.service.durable"
+  ],
+  "require_terminal": true,
+  "required_witnesses": [
+    "conditional_manifest_conflict",
+    "concurrent_manifest_writes_across_instances",
+    "conflicting_idempotency_key",
+    "offset_conflict",
+    "concurrent_storage_reads",
+    "reader_overlapped_manifest_publish",
+    "range_crossed_segments",
+    "manifest_capacity_exhausted",
+    "original_receipt_replayed_at_capacity",
+    "failed_before_manifest_publish",
+    "failed_during_manifest_upload",
+    "lost_manifest_commit_reply",
+    "append_deadline_after_manifest_publish",
+    "cancelled_inflight_manifest_put",
+    "cancelled_after_manifest_publish",
+    "cancelled_streaming_read",
+    "manifest_published_after_cancellation",
+    "ambiguous_retry_recovered_commit",
+    "ambiguous_retry_after_no_commit",
+    "lost_reply_resolved_within_append"
+  ],
+  "boundary": {
+    "controlled": [
+      "two direct-S3 production routers, request handling, append/receipt logic and response streams",
+      "explicit future polling, cancellation and virtual Tokio time for retry and I/O deadlines",
+      "production AmazonS3 client with ETag preconditions and one SDK retry; intercepted signed HTTP before transport",
+      "strongly consistent modeled GET and atomic conditional publication with staged upload, delayed or lost reply, and detached completion",
+      "seeded workloads, complete client histories and independent inspection of committed bytes"
+    ],
+    "uncontrolled": [
+      "OS sockets, TLS, credential discovery, signing timestamp and cryptographic validation at the provider",
+      "live backend semantics, cloud durability, physical disk and native thread scheduling",
+      "native S3 gateway, memory/SQLite/Raft append tiers, and real process/network restarts"
+    ]
+  }
+}

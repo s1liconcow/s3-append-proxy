@@ -136,6 +136,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "append-verification"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "append-proxy",
+ "async-trait",
+ "axum",
+ "bytes",
+ "clap",
+ "futures",
+ "hex",
+ "http-body",
+ "http-body-util",
+ "object_store",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tower",
+ "verify-async",
+ "verify-protocol",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2442,9 +2466,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
+name = "verify-async"
+version = "0.1.0"
+source = "git+https://github.com/s1liconcow/verify-local?rev=a6dff5122bedea983f2f6d1fff467aff4d68a061#a6dff5122bedea983f2f6d1fff467aff4d68a061"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "verify-protocol"
 version = "0.1.0"
-source = "git+https://github.com/s1liconcow/verify-local?rev=ceca4806546bb244c1885b96ff5f6eb762099222#ceca4806546bb244c1885b96ff5f6eb762099222"
+source = "git+https://github.com/s1liconcow/verify-local?rev=a6dff5122bedea983f2f6d1fff467aff4d68a061#a6dff5122bedea983f2f6d1fff467aff4d68a061"
 dependencies = [
  "hex",
  "serde",

@@ -27,7 +27,7 @@ def digest(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--force', action='store_true', help='Rebuild the pinned tool even when the cache matches')
+    parser.add_argument('--force', action='store_true', help='Reinstall the pinned tool even when the receipt matches')
     args = parser.parse_args()
     config = json.loads(CONFIG.read_text())
     if (config.get('version') != 1
@@ -54,9 +54,11 @@ def main():
                 cargo = str(candidate)
         if cargo is None:
             raise SystemExit('Cargo is required to install the pinned verifier')
+        # Keep Cargo install artifacts separate across source revisions.
+        target = ROOT / 'target' / 'verifier' / config['revision']
         subprocess.run([
             cargo, 'install', '--git', config['repository'], '--rev', config['revision'],
-            '--locked', '--root', str(TOOLS), '--target-dir', str(ROOT / 'target'),
+            '--locked', '--root', str(TOOLS), '--target-dir', str(target),
             '--force', config['package'],
         ], cwd=ROOT, check=True, stdout=sys.stderr, stderr=sys.stderr)
         receipt = {'source':config, 'sha256':digest(executable)}

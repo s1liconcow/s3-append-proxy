@@ -1,0 +1,19 @@
+{
+  "object_model": "An initially absent object is a sequence of nonempty byte strings indexed by an idempotency key and its original body and expected-offset intent.",
+  "capacity": {"entries_per_object": 3, "max_append_bytes": 64, "manifest_bytes": 16384},
+  "append": [
+    "An exact retry returns the original receipt, even at capacity and with a now-stale expected offset.",
+    "Reusing an idempotency key for different bytes or an offset intent conflicts. New requests check the expected offset, then capacity.",
+    "A new commit extends the object by exactly one intent and reports its original offset, length, total length, and generation.",
+    "A lost reply or a cancellation leaves the client uncertain. The observed atomic publication, if any, accounts for exactly one effect. An accepted request may publish after the client stops waiting. The checker extends that unresolved interval through its later publication."
+  ],
+  "read": [
+    "GET and HEAD observe a single object generation within the request interval. Full and ranged reads match that generation's bytes and content metadata. HEAD yields no body.",
+    "The opaque validator is stable within a generation and changes across generations. An interrupted read may expose a prefix of one valid response."
+  ],
+  "storage": [
+    "Each accepted manifest write extends its previous durable prefix by one entry and references a previously published immutable segment with the intended bytes and digest.",
+    "An interrupted write in transfer is invisible unless its atomic publication runs. A lost response does not undo publication."
+  ],
+  "properties": ["append.service.linearizable", "append.service.durable"]
+}
