@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "properties": {
+    "tier.committed_history": "An acknowledged append appears exactly once at its acknowledged position in every sufficiently applied replica of its shard, across elections and SSD restart.",
+    "tier.read_index": "An isolated former leader cannot finish a fresh read and any completed read contains every append acknowledged before that read began.",
+    "tier.archive_prefix": "Archived records form an ordered prefix of committed records. A confirmed drain can drop local bytes only after the matching cloud record exists; a lost cloud response cannot duplicate a record.",
+    "tier.snapshot_bytes": "A manifest pinned by a completed read returns the same bytes after concurrent append, archive/eviction, replica catch-up, or restart of durable storage.",
+    "tier.intent": "An exact retry returns the original receipt; a changed idempotency or offset intent does not mutate the committed object."
+  },
+  "assumptions": [
+    "Replicas are crash-fault-only. Voter storage persists committed transactions and is never replaced by an empty database under a previously used voter ID.",
+    "S3 supports strongly consistent GET and conditional manifest publication. The archive prefix is exclusively owned."
+  ]
+}

@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "name": "local-tier-and-raft-unconfirmed-eviction",
+  "adapter": [
+    "target/release/tier-sim",
+    "--mutant",
+    "unconfirmed-eviction"
+  ],
+  "identity_files": [
+    "Cargo.lock",
+    "Cargo.toml",
+    "rust-toolchain.toml",
+    "verification/toolchain.json",
+    "verification/tier-contract.json",
+    "crates/append-core/Cargo.toml",
+    "crates/append-core/src/lib.rs",
+    "crates/append-proxy/Cargo.toml",
+    "crates/append-proxy/src/lib.rs",
+    "crates/append-proxy/src/bin/tier-sim.rs",
+    "crates/append-proxy/src/tier/mod.rs",
+    "crates/append-proxy/src/tier/replica.rs",
+    "crates/append-proxy/src/tier/runtime.rs",
+    "crates/append-proxy/src/tier/store.rs",
+    "crates/append-proxy/src/tier/verification/mod.rs",
+    "crates/append-proxy/src/tier/verification/oracle.rs"
+  ],
+  "contract_files": [
+    "verification/tier-contract.json",
+    "crates/append-proxy/src/tier/verification/oracle.rs"
+  ],
+  "required_properties": [
+    "tier.committed_history",
+    "tier.read_index",
+    "tier.archive_prefix",
+    "tier.snapshot_bytes",
+    "tier.intent"
+  ],
+  "required_witnesses": [
+    "memory_ack_before_s3",
+    "ssd_restart_with_data",
+    "leader_partition",
+    "isolated_read_attempt",
+    "majority_failover",
+    "snapshot_catchup",
+    "snapshot_overlapping_drain",
+    "archive_reply_loss_retry",
+    "exact_retry",
+    "idempotency_conflict",
+    "offset_conflict",
+    "corrupt_local_payload"
+  ],
+  "boundary": {
+    "controlled": [
+      "client append and read intents",
+      "delivery and reordering of production Raft messages",
+      "two independent three-voter shards and one standalone memory group",
+      "leader partition, deterministic election ticks, crash and SSD reopen",
+      "production SQLite WAL, Raft Ready/apply and snapshot installation",
+      "in-process strongly consistent archive, lost publish reply and corrupt local payload read",
+      "production conditional manifest writes and byte stream assembly"
+    ],
+    "uncontrolled": [
+      "machine power loss, physical disk durability and OS scheduling",
+      "actual TCP peer transport and cloud object store behavior",
+      "dynamically changing quorum membership and eventual progress under arbitrary scheduling"
+    ]
+  }
+}

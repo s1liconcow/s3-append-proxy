@@ -33,6 +33,8 @@ struct WireState {
     update_conditions: AtomicUsize,
     rejected_conditions: AtomicUsize,
     signed_requests: AtomicUsize,
+    offline: AtomicBool,
+    reject_manifest_writes: AtomicBool,
     fail_after_manifest_commit: AtomicBool,
     fail_resolution_after_commit: AtomicBool,
     fail_next_manifest_read: AtomicBool,
@@ -53,11 +55,17 @@ async fn wire(State(state): State<Arc<WireState>>, request: Request) -> Response
         return xml(StatusCode::FORBIDDEN, "AccessDenied");
     }
     state.signed_requests.fetch_add(1, Ordering::Relaxed);
+    if state.offline.load(Ordering::Relaxed) {
+        return xml(StatusCode::SERVICE_UNAVAILABLE, "InternalError");
+    }
     let key = parts.uri.path().to_owned();
     if !key.starts_with("/test-bucket/") {
         return xml(StatusCode::NOT_FOUND, "NoSuchBucket");
     }
     if parts.method == Method::PUT {
+        if key.ends_with("/manifest.json") && state.reject_manifest_writes.load(Ordering::Relaxed) {
+            return xml(StatusCode::SERVICE_UNAVAILABLE, "InternalError");
+        }
         let bytes = match to_bytes(body, 16 * 1024 * 1024).await {
             Ok(bytes) => bytes,
             Err(_) => return xml(StatusCode::PAYLOAD_TOO_LARGE, "EntityTooLarge"),
@@ -371,4 +379,431 @@ async fn unresolved_commit_returns_retryable_error_and_same_id_recovers() {
             .len(),
         1
     );
+}
+
+async fn eventually<T>(mut check: impl AsyncFnMut() -> Option<T>) -> T {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Some(value) = check().await {
+                return value;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("operation failed to make progress within 15 seconds")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn ssd_stages_during_s3_outage_restarts_and_frees_space_after_drain() {
+    use append_proxy::{
+        tier::{Tier, TierConfig},
+        ProxyError,
+    };
+    let fixture = Fixture::start().await;
+    fixture.state.offline.store(true, Ordering::Relaxed);
+    let config = Config {
+        max_append_bytes: 1024,
+        append_timeout: Duration::from_millis(500),
+        ..Config::default()
+    };
+    let archive = fixture.service(config.clone());
+    let directory = tempfile::tempdir().unwrap();
+    let settings = || TierConfig {
+        directory: Some(directory.path().to_path_buf()),
+        node_id: 1,
+        peers: BTreeMap::new(),
+        peer_token: None,
+        shards: 1,
+        state_bytes: 5500,
+        archive_id: Some(fixture.endpoint.clone()),
+    };
+    let service = Tier::open(config.clone(), settings(), Some(archive.clone()))
+        .await
+        .unwrap();
+    let payload = Bytes::from(vec![b'x'; 1024]);
+    let mut accepted = 0u64;
+    for id in 0..8 {
+        match service
+            .append("ssd/log", &id.to_string(), payload.clone(), Some(id * 1024))
+            .await
+        {
+            Ok(reply) => {
+                assert_eq!(reply.receipt.offset, id * 1024);
+                accepted += 1;
+            }
+            Err(ProxyError::Full) => break,
+            Err(other) => panic!("unexpected staging failure: {other}"),
+        }
+    }
+    assert!(
+        (2..8).contains(&accepted),
+        "outage did not exercise local capacity"
+    );
+    let before_restart = service.snapshot("ssd/log").await.unwrap();
+    drop(service);
+    let service = eventually(async || {
+        Tier::open(config.clone(), settings(), Some(archive.clone()))
+            .await
+            .ok()
+    })
+    .await;
+    let after_restart = service.snapshot("ssd/log").await.unwrap();
+    assert_eq!(after_restart, before_restart);
+    let pinned = service
+        .read_manifest("ssd/log", after_restart, Some("bytes=1019-1028"))
+        .unwrap();
+    let retry = service
+        .append("ssd/log", "0", payload.clone(), Some(0))
+        .await
+        .unwrap();
+    assert!(retry.replayed);
+    assert_eq!(retry.receipt.total_length, 1024);
+    assert_eq!(
+        service
+            .read_manifest("ssd/log", before_restart, None)
+            .unwrap()
+            .stream
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .concat(),
+        vec![b'x'; (accepted * 1024) as usize]
+    );
+
+    fixture
+        .state
+        .fail_after_manifest_commit
+        .store(true, Ordering::Relaxed);
+    fixture.state.offline.store(false, Ordering::Relaxed);
+    let unblocked = eventually(async || {
+        service
+            .append(
+                "ssd/log",
+                &accepted.to_string(),
+                payload.clone(),
+                Some(accepted * 1024),
+            )
+            .await
+            .ok()
+    })
+    .await;
+    assert_eq!(unblocked.receipt.offset, accepted * 1024);
+    eventually(async || {
+        let db = rusqlite::Connection::open(directory.path().join("shard-0.sqlite")).ok()?;
+        let archived = db
+            .query_row(
+                "SELECT archived FROM objects WHERE key = 'ssd/log'",
+                [],
+                |r| r.get::<_, u64>(0),
+            )
+            .ok()?;
+        (archived == accepted + 1).then_some(())
+    })
+    .await;
+    assert!(!fixture
+        .state
+        .fail_after_manifest_commit
+        .load(Ordering::Relaxed));
+    assert_eq!(
+        pinned
+            .stream
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .concat(),
+        b"xxxxxxxxxx"
+    );
+    let stored = archive.snapshot("ssd/log").await.unwrap();
+    assert_eq!(stored.manifest.length, (accepted + 1) * 1024);
+    assert_eq!(stored.manifest.entries.len() as u64, accepted + 1);
+}
+
+struct Voters {
+    children: Vec<Option<tokio::process::Child>>,
+    origins: Vec<String>,
+    directory: tempfile::TempDir,
+}
+
+impl Voters {
+    async fn new() -> Self {
+        let mut listeners = Vec::new();
+        for _ in 0..3 {
+            listeners.push(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+        }
+        let origins = listeners
+            .iter()
+            .map(|listener| format!("http://{}", listener.local_addr().unwrap()))
+            .collect();
+        Self {
+            children: vec![None, None, None],
+            origins,
+            directory: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn start(&mut self, voter: usize, endpoint: &str) {
+        assert!(self.children[voter].is_none());
+        let id = (voter + 1).to_string();
+        let peers = self
+            .origins
+            .iter()
+            .enumerate()
+            .map(|(n, origin)| format!("{}={}", n + 1, origin))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_append-proxy"));
+        child
+            .kill_on_drop(true)
+            .env("AWS_ACCESS_KEY_ID", "test-access")
+            .env("AWS_SECRET_ACCESS_KEY", "test-secret")
+            .env_remove("AWS_SESSION_TOKEN")
+            .env("APPEND_RAFT_TOKEN", "integration-peer-token")
+            .env("APPEND_BEARER_TOKEN", "integration-public-token")
+            .arg("--ssd-dir")
+            .arg(self.directory.path().join(&id))
+            .args([
+                "--bucket",
+                "test-bucket",
+                "--region",
+                "us-east-1",
+                "--endpoint",
+                endpoint,
+                "--allow-http",
+            ])
+            .args([
+                "--node-id",
+                &id,
+                "--raft-peers",
+                &peers,
+                "--raft-shards",
+                "2",
+                "--listen",
+                self.origins[voter].strip_prefix("http://").unwrap(),
+            ]);
+        if voter == 2 {
+            child.arg("--raft-only");
+        }
+        self.children[voter] = Some(child.spawn().unwrap());
+    }
+
+    async fn stop(&mut self, voter: usize) {
+        let mut child = self.children[voter].take().unwrap();
+        child.kill().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_proxy_processes_keep_serving_on_a_majority_and_reject_minority_writes() {
+    let fixture = Fixture::start().await;
+    // Force initial reads and acknowledgment to come from the local replicas.
+    fixture.state.offline.store(true, Ordering::Relaxed);
+    let mut voters = Voters::new().await;
+    for voter in 0..3 {
+        voters.start(voter, &fixture.endpoint);
+    }
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let object = |origin: &str| format!("{origin}/v1/objects/cluster%20test/%E2%98%83");
+    let post = |url: String, id: &'static str, body: &'static str| {
+        http.post(url)
+            .bearer_auth("integration-public-token")
+            .header("Idempotency-Key", id)
+            .body(body)
+    };
+    let get = |url: String| http.get(url).bearer_auth("integration-public-token");
+    let first = eventually(async || {
+        let response = post(object(&voters.origins[0]), "record-a", "hello")
+            .send()
+            .await
+            .ok()?;
+        response.status().is_success().then_some(response)
+    })
+    .await;
+    let first: serde_json::Value = serde_json::from_slice(&first.bytes().await.unwrap()).unwrap();
+    assert_eq!(first["receipt"]["offset"], 0);
+    let at_other = get(object(&voters.origins[1])).send().await.unwrap();
+    assert_eq!(at_other.status(), StatusCode::OK);
+    assert_eq!(at_other.bytes().await.unwrap(), "hello");
+    assert_eq!(
+        get(object(&voters.origins[2]))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    voters.stop(0).await;
+    let second = eventually(async || {
+        let response = post(object(&voters.origins[1]), "record-b", " world")
+            .send()
+            .await
+            .ok()?;
+        response.status().is_success().then_some(response)
+    })
+    .await;
+    let second: serde_json::Value = serde_json::from_slice(&second.bytes().await.unwrap()).unwrap();
+    assert_eq!(second["receipt"]["offset"], 5);
+
+    voters.stop(2).await;
+    let (minority_write, minority_read) = tokio::join!(
+        post(object(&voters.origins[1]), "record-c", "!").send(),
+        get(object(&voters.origins[1])).send(),
+    );
+    assert!(!minority_write.is_ok_and(|response| response.status().is_success()));
+    assert!(!minority_read.is_ok_and(|response| response.status().is_success()));
+    voters.start(0, &fixture.endpoint);
+    let third = eventually(async || {
+        let response = post(object(&voters.origins[0]), "record-c", "!")
+            .send()
+            .await
+            .ok()?;
+        response.status().is_success().then_some(response)
+    })
+    .await;
+    let third: serde_json::Value = serde_json::from_slice(&third.bytes().await.unwrap()).unwrap();
+    assert_eq!(third["receipt"]["offset"], 11);
+    let replayed = post(object(&voters.origins[1]), "record-a", "hello")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replayed.status(), StatusCode::OK);
+    let replayed: serde_json::Value =
+        serde_json::from_slice(&replayed.bytes().await.unwrap()).unwrap();
+    assert_eq!(replayed["receipt"], first["receipt"]);
+    let range = get(object(&voters.origins[1]))
+        .header(header::RANGE, "bytes=4-7")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(range.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(range.bytes().await.unwrap(), "o wo");
+
+    fixture.state.offline.store(false, Ordering::Relaxed);
+    let archive = fixture.service(Config::default());
+    let manifest = eventually(async || {
+        let snapshot = archive.snapshot("cluster test/☃").await.ok()?;
+        (snapshot.manifest.length == 12).then_some(snapshot.manifest)
+    })
+    .await;
+    assert_eq!(
+        manifest
+            .entries
+            .iter()
+            .map(|entry| entry.request_id.as_str())
+            .collect::<Vec<_>>(),
+        ["record-a", "record-b", "record-c"]
+    );
+    let from_s3 = archive
+        .read("cluster test/☃", None)
+        .await
+        .unwrap()
+        .stream
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .concat();
+    assert_eq!(from_s3, b"hello world!");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn memory_tier_recovers_archived_prefix_and_original_receipt_after_restart() {
+    use append_proxy::tier::{Tier, TierConfig};
+    let fixture = Fixture::start().await;
+    let config = Config::default();
+    let archive = fixture.service(config.clone());
+    let settings = || TierConfig {
+        directory: None,
+        node_id: 1,
+        peers: BTreeMap::new(),
+        peer_token: None,
+        shards: 1,
+        state_bytes: 64 * 1024 * 1024,
+        archive_id: Some(fixture.endpoint.clone()),
+    };
+    let tier = Tier::open(config.clone(), settings(), Some(archive.clone()))
+        .await
+        .unwrap();
+    let first = tier
+        .append(
+            "memory/log",
+            "before",
+            Bytes::from_static(b"first"),
+            Some(0),
+        )
+        .await
+        .unwrap();
+    let _ = eventually(async || archive.snapshot("memory/log").await.ok()).await;
+    drop(tier);
+
+    let tier = Tier::open(config, settings(), Some(archive.clone()))
+        .await
+        .unwrap();
+    let recovered = tier.snapshot("memory/log").await.unwrap();
+    // Once hydrated, the boundary and original receipts remain local during an outage.
+    fixture.state.offline.store(true, Ordering::Relaxed);
+    let retry = tier
+        .append(
+            "memory/log",
+            "before",
+            Bytes::from_static(b"first"),
+            Some(0),
+        )
+        .await
+        .unwrap();
+    assert!(retry.replayed);
+    assert_eq!(retry.receipt, first.receipt);
+    let second = tier
+        .append("memory/log", "after", Bytes::from_static(b" next"), Some(5))
+        .await
+        .unwrap();
+    assert_eq!(second.receipt.offset, 5);
+    let current = tier.snapshot("memory/log").await.unwrap();
+    let local_suffix = tier
+        .read_manifest("memory/log", current.clone(), Some("bytes=5-9"))
+        .unwrap()
+        .stream
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .concat();
+    assert_eq!(local_suffix, b" next");
+
+    // Permit cold reads while holding the second record in the local tier.
+    fixture
+        .state
+        .reject_manifest_writes
+        .store(true, Ordering::Relaxed);
+    fixture.state.offline.store(false, Ordering::Relaxed);
+    let pinned = tier
+        .read_manifest("memory/log", recovered, None)
+        .unwrap()
+        .stream
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .concat();
+    assert_eq!(pinned, b"first");
+    let hybrid = tier
+        .read_manifest("memory/log", current.clone(), Some("bytes=3-7"))
+        .unwrap()
+        .stream
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .concat();
+    assert_eq!(hybrid, b"st ne");
+    let all = tier
+        .read_manifest("memory/log", current, None)
+        .unwrap()
+        .stream
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .concat();
+    assert_eq!(all, b"first next");
 }

@@ -1,0 +1,749 @@
+use super::{
+    replica::{Position, Replica},
+    store::Store,
+    Command, DrainRecord, Limits,
+};
+use crate::{
+    authenticate, manifest_etag, read_manifest, AppendReply, AppendService, Config, ProxyError,
+    ReadResult,
+};
+use anyhow::{anyhow, ensure, Context, Result};
+use append_core::{digest_hex, validate_object_key, validate_request_id, Manifest};
+use axum::{
+    body::{to_bytes, Body},
+    extract::{Path as HttpPath, Request, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    response::{IntoResponse, Response},
+    routing::post,
+    Router,
+};
+use bytes::Bytes;
+use futures::StreamExt;
+use protobuf::Message as _;
+use raft::prelude::{Message, MessageType};
+use std::{
+    collections::BTreeMap,
+    fs::{self, OpenOptions},
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Weak,
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore},
+    time::{interval, sleep, timeout, MissedTickBehavior},
+};
+
+const TICK: Duration = Duration::from_millis(100);
+const IDLE_DRAIN: Duration = Duration::from_millis(150);
+const RPC_DEADLINE: Duration = Duration::from_secs(5);
+const PEER_ROUTE: &str = "/_raft/message/{group}";
+const IDENTITY_HEADER: &str = "x-append-cluster";
+
+pub struct TierConfig {
+    pub directory: Option<PathBuf>,
+    pub node_id: u64,
+    pub peers: BTreeMap<u64, String>,
+    pub peer_token: Option<String>,
+    pub shards: usize,
+    pub state_bytes: usize,
+    /// Stable identity of the archive backing store, including bucket and prefix.
+    pub archive_id: Option<String>,
+}
+
+type Answer<T> = oneshot::Sender<Result<T, ProxyError>>;
+
+enum Event {
+    Tick,
+    Peer(Message),
+    Transport {
+        to: u64,
+        snapshot: bool,
+        delivered: bool,
+    },
+    Write(Command, Answer<Option<AppendReply>>),
+    Read(String, Answer<Manifest>),
+    Contains(String, Answer<bool>),
+    Payload(String, u64, Answer<Option<Bytes>>),
+    Drain(String, Answer<Option<DrainRecord>>),
+}
+
+struct Outbound {
+    group: usize,
+    message: Message,
+}
+
+struct Group {
+    events: mpsc::Sender<Event>,
+    leader: Arc<AtomicU64>,
+}
+
+impl Group {
+    async fn ask<T>(
+        &self,
+        duration: Duration,
+        event: impl FnOnce(Answer<T>) -> Event,
+    ) -> Result<T, ProxyError> {
+        let (reply, response) = oneshot::channel();
+        self.events
+            .try_send(event(reply))
+            .map_err(|_| ProxyError::Unavailable)?;
+        timeout(duration, response)
+            .await
+            .map_err(|_| ProxyError::Unavailable)?
+            .map_err(|_| ProxyError::Unavailable)?
+    }
+}
+
+pub struct Tier {
+    config: Config,
+    archive: Option<Arc<AppendService>>,
+    recover_from_archive: bool,
+    groups: Vec<Arc<Group>>,
+    node_id: u64,
+    peers: BTreeMap<u64, String>,
+    peer_token: Option<Arc<str>>,
+    identity: String,
+    max_rpc_bytes: usize,
+    rpc_permits: Semaphore,
+    client: reqwest::Client,
+}
+
+impl Tier {
+    pub async fn open(
+        config: Config,
+        mut settings: TierConfig,
+        archive: Option<Arc<AppendService>>,
+    ) -> Result<Arc<Self>> {
+        config.validate()?;
+        ensure!(
+            (1..=32).contains(&settings.shards),
+            "shard count must be 1–32"
+        );
+        ensure!(settings.state_bytes >= config.max_append_bytes + 4096 && settings.state_bytes <= 512 * 1024 * 1024,
+            "the per-shard state quota must exceed the largest append by 4 KiB and be at most 512 MiB");
+        ensure!(
+            settings.archive_id.is_some() == archive.is_some(),
+            "missing archive identity"
+        );
+        ensure!(settings.node_id > 0, "node ID must be positive");
+        if !settings.peers.is_empty() {
+            ensure!(
+                settings.directory.is_some() && archive.is_some(),
+                "replicated groups require SSD storage and an archive bucket"
+            );
+            ensure!(
+                (2..=9).contains(&settings.peers.len())
+                    && settings.peers.contains_key(&settings.node_id)
+                    && !settings.peers.contains_key(&0),
+                "Raft peers must include this node and one to eight other positive node IDs"
+            );
+            ensure!(
+                settings.peer_token.as_ref().is_some_and(
+                    |s| !s.is_empty() && HeaderValue::from_str(&format!("Bearer {s}")).is_ok()
+                ),
+                "a valid APPEND_RAFT_TOKEN is required for cluster traffic"
+            );
+            for address in settings.peers.values_mut() {
+                let url = reqwest::Url::parse(address).context("parsing a Raft peer origin")?;
+                let loopback = match url.host_str() {
+                    Some("localhost") => true,
+                    Some(host) => host
+                        .trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback()),
+                    None => false,
+                };
+                ensure!((url.scheme() == "https" || (url.scheme() == "http" && loopback))
+                    && url.host().is_some() && url.path() == "/" && url.query().is_none()
+                    && url.fragment().is_none() && url.username().is_empty() && url.password().is_none(),
+                    "Raft peer origins must use HTTPS or loopback HTTP and have no path or credentials");
+                *address = url.origin().ascii_serialization();
+            }
+            let origins: std::collections::BTreeSet<_> = settings.peers.values().collect();
+            ensure!(
+                origins.len() == settings.peers.len(),
+                "each voter must have a distinct origin"
+            );
+        }
+        let voters = if settings.peers.is_empty() {
+            vec![settings.node_id]
+        } else {
+            settings.peers.keys().copied().collect()
+        };
+        let limits = Limits::new(&config, settings.state_bytes);
+        let identity = digest_hex(&serde_json::to_vec(&(
+            "s3-append-tier-v1",
+            &config.prefix,
+            settings.shards,
+            &limits,
+            &voters,
+            &settings.peers,
+            &settings.archive_id,
+        ))?);
+        let directory_lock = settings
+            .directory
+            .as_ref()
+            .map(|directory| -> Result<_> {
+                fs::create_dir_all(directory)?;
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(directory.join("replica.lock"))?;
+                file.try_lock()
+                    .with_context(|| format!("locking {}", directory.display()))?;
+                Ok(Arc::new(file))
+            })
+            .transpose()?;
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .read_timeout(Duration::from_secs(35))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let (outbound, receive) = mpsc::channel(64);
+        let mut groups = Vec::with_capacity(settings.shards);
+        for group in 0..settings.shards {
+            let path = settings
+                .directory
+                .as_ref()
+                .map(|dir| dir.join(format!("shard-{group}.sqlite")));
+            let lock = directory_lock.clone();
+            let identity = format!("{identity}:{}:{group}", settings.node_id);
+            let voters = voters.clone();
+            let limits = limits.clone();
+            let node_id = settings.node_id;
+            let (events, queue) = mpsc::channel(128);
+            let leader = Arc::new(AtomicU64::new(0));
+            let metrics = leader.clone();
+            let outbound = outbound.clone();
+            let (started, wait) = oneshot::channel();
+            std::thread::Builder::new()
+                .name(format!("append-raft-{group}"))
+                .spawn(move || {
+                    let _lock = lock;
+                    let replica =
+                        Store::open(path.as_deref(), voters.clone(), limits.clone(), &identity)
+                            .and_then(|store| Replica::new(node_id, store, &limits));
+                    match replica {
+                        Ok(replica) => {
+                            let _ = started.send(Ok(()));
+                            if let Err(error) = run_group(
+                                replica,
+                                group,
+                                voters.len() == 1,
+                                queue,
+                                &outbound,
+                                &metrics,
+                            ) {
+                                tracing::error!(group, %error, "Raft group stopped");
+                            }
+                            metrics.store(0, Ordering::Relaxed);
+                        }
+                        Err(error) => {
+                            let _ = started.send(Err(error));
+                        }
+                    }
+                })?;
+            wait.await??;
+            groups.push(Arc::new(Group { events, leader }));
+        }
+        let tier = Arc::new(Self {
+            config,
+            recover_from_archive: archive.is_some() && settings.directory.is_none(),
+            archive,
+            groups,
+            node_id: settings.node_id,
+            peers: settings.peers,
+            peer_token: settings.peer_token.map(Into::into),
+            identity,
+            max_rpc_bytes: settings.state_bytes + 8192,
+            rpc_permits: Semaphore::new(8),
+            client,
+        });
+        tokio::spawn(tick(Arc::downgrade(&tier)));
+        tokio::spawn(send_messages(Arc::downgrade(&tier), receive));
+        if tier.archive.is_some() {
+            for group in 0..settings.shards {
+                tokio::spawn(drain(Arc::downgrade(&tier), group));
+            }
+        }
+        Ok(tier)
+    }
+
+    pub(crate) fn config(&self) -> &Config {
+        &self.config
+    }
+
+    fn group(&self, key: &str) -> &Arc<Group> {
+        &self.groups[super::shard_index(key, self.groups.len())]
+    }
+
+    pub(crate) fn target(&self, key: &str) -> Result<Option<u64>, ProxyError> {
+        let leader = self.group(key).leader.load(Ordering::Relaxed);
+        if leader == self.node_id || self.peers.is_empty() {
+            Ok(None)
+        } else if self.peers.contains_key(&leader) {
+            Ok(Some(leader))
+        } else {
+            Err(ProxyError::Unavailable)
+        }
+    }
+
+    async fn import_archived(&self, key: &str) -> Result<(), ProxyError> {
+        let Some(archive) = self.archive.as_ref() else {
+            return Ok(());
+        };
+        let group = self.group(key);
+        if group
+            .ask(self.config.io_timeout, |reply| {
+                Event::Contains(key.to_owned(), reply)
+            })
+            .await?
+        {
+            return Ok(());
+        }
+        match archive.snapshot(key).await {
+            Ok(snapshot) => {
+                group
+                    .ask(self.config.append_timeout, |reply| {
+                        Event::Write(
+                            Command::ImportArchive {
+                                key: key.to_owned(),
+                                manifest: snapshot.manifest,
+                            },
+                            reply,
+                        )
+                    })
+                    .await?;
+            }
+            Err(ProxyError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    pub async fn append(
+        &self,
+        key: &str,
+        request_id: &str,
+        payload: Bytes,
+        expected_offset: Option<u64>,
+    ) -> Result<AppendReply, ProxyError> {
+        validate_object_key(key).map_err(crate::core_error)?;
+        validate_request_id(request_id).map_err(crate::core_error)?;
+        if payload.len() > self.config.max_append_bytes {
+            return Err(ProxyError::TooLarge);
+        }
+        if self.recover_from_archive {
+            self.import_archived(key).await?;
+        }
+        self.group(key)
+            .ask(self.config.append_timeout, |reply| {
+                Event::Write(
+                    Command::Append {
+                        key: key.to_owned(),
+                        request_id: request_id.to_owned(),
+                        payload,
+                        expected_offset,
+                    },
+                    reply,
+                )
+            })
+            .await?
+            .ok_or(ProxyError::Corrupt)
+    }
+
+    pub async fn snapshot(&self, key: &str) -> Result<Manifest, ProxyError> {
+        validate_object_key(key).map_err(crate::core_error)?;
+        if self.recover_from_archive {
+            self.import_archived(key).await?;
+        }
+        self.group(key)
+            .ask(self.config.io_timeout, |reply| {
+                Event::Read(key.to_owned(), reply)
+            })
+            .await
+    }
+
+    pub fn read_manifest(
+        &self,
+        key: &str,
+        manifest: Manifest,
+        range: Option<&str>,
+    ) -> Result<ReadResult, ProxyError> {
+        let group = self.group(key).clone();
+        let key = Arc::<str>::from(key);
+        let archive = self.archive.clone();
+        let io_timeout = self.config.io_timeout;
+        let etag = manifest_etag(&manifest)?;
+        read_manifest(
+            manifest,
+            etag,
+            range,
+            &self.config,
+            move |generation, entry| {
+                let key = key.clone();
+                let group = group.clone();
+                let archive = archive.clone();
+                async move {
+                    let local = group
+                        .ask(io_timeout, |reply| {
+                            Event::Payload(key.to_string(), generation, reply)
+                        })
+                        .await?;
+                    match local {
+                        Some(bytes) => Ok(bytes),
+                        None => {
+                            archive
+                                .ok_or(ProxyError::Corrupt)?
+                                .segment_bytes(&entry.segment)
+                                .await
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    pub fn router(
+        self: Arc<Self>,
+        bearer: Option<String>,
+        max_inflight: usize,
+        replica_only: bool,
+    ) -> Router {
+        let mut router = Router::new();
+        if !replica_only {
+            router = router.merge(crate::tier_routes(
+                self.clone(),
+                bearer,
+                max_inflight,
+                false,
+            ));
+        }
+        if let Some(token) = self.peer_token.as_ref() {
+            router = router
+                .merge(crate::tier_routes(
+                    self.clone(),
+                    Some(token.to_string()),
+                    max_inflight,
+                    true,
+                ))
+                .merge(
+                    Router::new()
+                        .route(PEER_ROUTE, post(receive_message))
+                        .with_state(self),
+                );
+        }
+        router
+    }
+
+    pub(crate) fn check_peer(&self, headers: &HeaderMap) -> Result<(), ProxyError> {
+        authenticate(headers, &self.peer_token)?;
+        if headers
+            .get(IDENTITY_HEADER)
+            .and_then(|header| header.to_str().ok())
+            != Some(&self.identity)
+        {
+            return Err(ProxyError::Unauthorized);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn forward(
+        &self,
+        target: u64,
+        key: &str,
+        request: Request,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<Response, ProxyError> {
+        let (parts, body) = request.into_parts();
+        let path = hex::encode(key);
+        let peer = self.peers.get(&target).ok_or(ProxyError::Unavailable)?;
+        let token = self.peer_token.as_ref().ok_or(ProxyError::Unavailable)?;
+        let mut call = self
+            .client
+            .request(parts.method.clone(), format!("{peer}/_raft/object/{path}"))
+            .bearer_auth(token)
+            .header(IDENTITY_HEADER, &self.identity);
+        for name in ["append-offset", "idempotency-key", "range", "if-none-match"] {
+            if let Some(value) = parts.headers.get(name) {
+                call = call.header(name, value);
+            }
+        }
+        if parts.method == Method::POST {
+            call = call.body(reqwest::Body::wrap_stream(body.into_data_stream()));
+        }
+        let response = call.send().await.map_err(|_| ProxyError::Unavailable)?;
+        let mut output = Response::builder().status(response.status());
+        for name in [
+            header::CONTENT_TYPE,
+            header::CONTENT_LENGTH,
+            header::CONTENT_RANGE,
+            header::ACCEPT_RANGES,
+            header::ETAG,
+            header::RETRY_AFTER,
+        ] {
+            if let Some(value) = response.headers().get(&name) {
+                output = output.header(name, value);
+            }
+        }
+        let body = if parts.method == Method::HEAD {
+            Body::empty()
+        } else {
+            let stream = futures::stream::unfold(
+                (response.bytes_stream().boxed(), permit),
+                |(mut stream, permit)| async {
+                    stream.next().await.map(|next| (next, (stream, permit)))
+                },
+            );
+            Body::from_stream(stream)
+        };
+        output.body(body).map_err(|_| ProxyError::Unavailable)
+    }
+}
+
+type WriteReplies = BTreeMap<Position, Answer<Option<AppendReply>>>;
+type ReadReplies = BTreeMap<u64, (String, Answer<Manifest>)>;
+
+fn run_group(
+    mut replica: Replica,
+    group: usize,
+    standalone: bool,
+    mut events: mpsc::Receiver<Event>,
+    network: &mpsc::Sender<Outbound>,
+    leader: &AtomicU64,
+) -> Result<()> {
+    let mut writes = WriteReplies::new();
+    let mut reads = ReadReplies::new();
+    let mut ticket = 0u64;
+    if standalone {
+        replica.campaign()?;
+    }
+    loop {
+        let output = replica.poll()?;
+        leader.store(replica.leader(), Ordering::Relaxed);
+        for message in output.messages {
+            let to = message.to;
+            let snapshot = message.get_msg_type() == MessageType::MsgSnapshot;
+            if network.try_send(Outbound { group, message }).is_err() {
+                replica.transport_result(to, snapshot, false);
+            }
+        }
+        for (position, result) in output.writes {
+            if let Some(reply) = writes.remove(&position) {
+                let _ = reply.send(result);
+            }
+        }
+        for ticket in output.reads {
+            if let Some((key, reply)) = reads.remove(&ticket) {
+                let manifest = replica.store.manifest(&key)?.ok_or(ProxyError::NotFound);
+                let _ = reply.send(manifest);
+            }
+        }
+        if !replica.is_leader() {
+            writes.clear();
+            reads.clear();
+            replica.discard_reads();
+        } else {
+            writes.retain(|_, reply| !reply.is_closed());
+            reads.retain(|_, (_, reply)| !reply.is_closed());
+        }
+        match events.blocking_recv() {
+            None => return Ok(()),
+            Some(Event::Tick) => replica.tick(),
+            Some(Event::Peer(message)) => {
+                if let Err(error) = replica.step(message) {
+                    tracing::debug!(group, %error, "Raft discarded a peer message");
+                }
+            }
+            Some(Event::Transport {
+                to,
+                snapshot,
+                delivered,
+            }) => replica.transport_result(to, snapshot, delivered),
+            Some(Event::Write(command, reply)) => match replica.propose(command)? {
+                Some(position) => {
+                    writes.insert(position, reply);
+                }
+                None => {
+                    let _ = reply.send(Err(ProxyError::Unavailable));
+                }
+            },
+            Some(Event::Read(key, reply)) => {
+                ticket = ticket
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow!("read ticket exhausted"))?;
+                if replica.begin_read(ticket) {
+                    reads.insert(ticket, (key, reply));
+                } else {
+                    let _ = reply.send(Err(ProxyError::Unavailable));
+                }
+            }
+            Some(Event::Contains(key, reply)) => {
+                let _ = reply.send(Ok(replica.store.contains(&key)?));
+            }
+            Some(Event::Payload(key, generation, reply)) => {
+                let _ = reply.send(Ok(replica.store.pending(&key, generation)?));
+            }
+            Some(Event::Drain(after, reply)) => {
+                let next = if replica.is_leader() {
+                    replica.store.next_drain(&after)?
+                } else {
+                    None
+                };
+                let _ = reply.send(Ok(next));
+            }
+        }
+    }
+}
+
+async fn tick(tier: Weak<Tier>) {
+    let mut clock = interval(TICK);
+    clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        clock.tick().await;
+        let Some(tier) = tier.upgrade() else { return };
+        for group in &tier.groups {
+            let _ = group.events.try_send(Event::Tick);
+        }
+    }
+}
+
+async fn receive_message(
+    State(tier): State<Arc<Tier>>,
+    HttpPath(group): HttpPath<usize>,
+    request: Request,
+) -> Result<impl IntoResponse, ProxyError> {
+    tier.check_peer(request.headers())?;
+    let group = tier.groups.get(group).ok_or(ProxyError::NotFound)?;
+    let _permit = tier
+        .rpc_permits
+        .try_acquire()
+        .map_err(|_| ProxyError::Unavailable)?;
+    let bytes = timeout(
+        RPC_DEADLINE,
+        to_bytes(request.into_body(), tier.max_rpc_bytes),
+    )
+    .await
+    .map_err(|_| ProxyError::RequestTimeout)?
+    .map_err(|_| ProxyError::TooLarge)?;
+    let msg = Message::parse_from_bytes(&bytes)
+        .map_err(|_| ProxyError::Invalid("invalid Raft message".into()))?;
+    if msg.to != tier.node_id || msg.from == tier.node_id || !tier.peers.contains_key(&msg.from) {
+        return Err(ProxyError::Unauthorized);
+    }
+    group
+        .events
+        .try_send(Event::Peer(msg))
+        .map_err(|_| ProxyError::Unavailable)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn send_messages(tier: Weak<Tier>, mut receive: mpsc::Receiver<Outbound>) {
+    let permits = Arc::new(Semaphore::new(32));
+    while let Some(outbound) = receive.recv().await {
+        let Some(tier) = tier.upgrade() else { return };
+        let Outbound { group, message } = outbound;
+        let to = message.to;
+        let snapshot = message.get_msg_type() == MessageType::MsgSnapshot;
+        let Some(peer) = tier.peers.get(&to) else {
+            continue;
+        };
+        let Some(token) = tier.peer_token.as_ref() else {
+            continue;
+        };
+        let events = tier.groups[group].events.clone();
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            let _ = events
+                .send(Event::Transport {
+                    to,
+                    snapshot,
+                    delivered: false,
+                })
+                .await;
+            continue;
+        };
+        let call = tier
+            .client
+            .post(format!("{peer}/_raft/message/{group}"))
+            .bearer_auth(token)
+            .header(IDENTITY_HEADER, &tier.identity)
+            .timeout(RPC_DEADLINE);
+        tokio::spawn(async move {
+            let _permit = permit;
+            let delivered = match message.write_to_bytes() {
+                Ok(body) => call
+                    .body(body)
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.status() == StatusCode::NO_CONTENT),
+                Err(_) => false,
+            };
+            if snapshot || !delivered {
+                let _ = events
+                    .send(Event::Transport {
+                        to,
+                        snapshot,
+                        delivered,
+                    })
+                    .await;
+            }
+        });
+    }
+}
+
+async fn drain(tier: Weak<Tier>, shard: usize) {
+    let mut after = String::new();
+    loop {
+        let delay = {
+            let Some(tier) = tier.upgrade() else { return };
+            drain_next(&tier, shard, &mut after).await
+        };
+        if delay {
+            sleep(IDLE_DRAIN).await;
+        }
+    }
+}
+
+// Rotate through object keys so a mismatched or temporarily failing archive
+// record cannot starve healthy keys in the same shard.
+async fn drain_next(tier: &Tier, shard: usize, after: &mut String) -> bool {
+    let group = &tier.groups[shard];
+    let Some(archive) = tier.archive.as_ref() else {
+        return true;
+    };
+    if group.leader.load(Ordering::Relaxed) != tier.node_id {
+        after.clear();
+        return true;
+    }
+    let Ok(record) = group
+        .ask(tier.config.io_timeout, |reply| {
+            Event::Drain(after.clone(), reply)
+        })
+        .await
+    else {
+        return true;
+    };
+    let Some(record) = record else {
+        let was_at_start = after.is_empty();
+        after.clear();
+        return was_at_start;
+    };
+    after.clone_from(&record.key);
+    match record.publish(archive).await {
+        Ok(command) => group
+            .ask(tier.config.append_timeout, |reply| {
+                Event::Write(command, reply)
+            })
+            .await
+            .is_err(),
+        Err(error) => {
+            tracing::warn!(shard, %error, "S3 drain will retry");
+            true
+        }
+    }
+}

@@ -1,6 +1,6 @@
 # S3 Append Proxy
 
-An asynchronous Rust proxy that provides append-only virtual objects over S3 using immutable payload segments and conditional manifest writes. This repository owns the production implementation, deterministic simulator, contracts, benchmarks, and verification evidence.
+An asynchronous Rust proxy for append-only objects. It can write directly to S3 or stage appends in memory or on SSD and drain them to S3. SSD replicas can serve the same bucket through independent, key-sharded Raft groups. This repository owns the production implementation, deterministic simulator, contracts, benchmarks, and verification evidence.
 
 The reusable verification controller, JSONL protocol, agent skill, and language-neutral examples live in [verify-local](https://github.com/s1liconcow/verify-local).
 
@@ -15,6 +15,7 @@ cargo build --release --workspace --locked
 python3 scripts/install-verifier.py
 python3 scripts/demo.py --skip-build
 python3 scripts/http-demo.py
+python3 scripts/tier-demo.py
 ```
 
 The protocol dependency and verifier installer are pinned to the same immutable `verify-local` revision in [verification/toolchain.json](verification/toolchain.json). The installer puts the controller in ignored `.tools/`; a sibling checkout is unnecessary. The first build requires access to GitHub and the Rust package registry. Cached dependencies and tools support subsequent local runs.
@@ -39,6 +40,10 @@ The demonstration discovers a deliberately unsafe unconditional-write mutant, re
 - [Portable minimized scenario](verification/lost-update-scenario.json) describes the discovered schedule independently of a machine-specific execution identity.
 
 Historical artifacts retain their recorded source, executable, and environment identities. Exact replay requires those identities. Run the demonstration to generate fresh local artifacts for this checkout. Detailed boundary and replay guidance is in [the verification report](docs/verification.md).
+
+## Storage and high availability
+
+Run with `--memory` for ephemeral local staging or `--ssd-dir PATH` for durable local staging. Configure an S3 bucket to drain staged records in the background. In HA mode, SSD replicas use a Raft majority per shard and public proxies forward requests to the appropriate leader. See [local staging and HA setup](docs/local-tier.md) for launch commands and recovery behavior.
 
 ## HTTP API
 
@@ -106,7 +111,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-The application workspace has 22 tests: eight append-core tests, three simulator tests, seven service/HTTP tests, and four tests using the actual S3 client against a local wire-contract emulator. CI builds the release binaries, installs the pinned verifier, runs the verification and HTTP demonstrations, and retains generated evidence as a workflow artifact.
+The integration tests exercise the actual S3 client against a local wire emulator, including local-tier recovery, drain retries after an S3 outage, and a three-voter proxy deployment. CI builds the release binaries, installs the pinned verifier, runs both verification campaigns and the HTTP demonstration, and retains generated evidence as a workflow artifact. See the [local-tier verification report](docs/tier-verification.md) for properties, discovered bugs and fault coverage.
 
 The split moves application ownership out of `verify-local` while retaining the existing append implementation and property oracle. Original source provenance is [verify-local commit ceca480](https://github.com/s1liconcow/verify-local/commit/ceca4806546bb244c1885b96ff5f6eb762099222).
 

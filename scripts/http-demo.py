@@ -2,6 +2,7 @@
 """Exercise the actual HTTP proxy with an ephemeral in-memory backend."""
 import concurrent.futures
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -17,11 +18,16 @@ def main():
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
+    # The smoke test always uses an isolated archive-free instance, even
+    # when launched from a shell configured with a real bucket.
+    environment = os.environ.copy()
+    environment.pop('APPEND_S3_BUCKET', None)
+    environment.pop('APPEND_BEARER_TOKEN', None)
     with tempfile.TemporaryFile() as log:
         process = subprocess.Popen([
             str(ROOT / 'target/release/append-proxy'), '--memory',
             '--listen', f'127.0.0.1:{port}'
-        ], stdout=log, stderr=log)
+        ], stdout=log, stderr=log, env=environment)
         base = f'http://127.0.0.1:{port}/v1/objects/'
         def request(method, key='demo/log', data=None, headers=None):
             req = urllib.request.Request(base + key, data=data, method=method, headers=headers or {})

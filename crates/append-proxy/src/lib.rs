@@ -1,12 +1,13 @@
-//! Virtual append objects backed by immutable S3 segments and a conditional
-//! manifest. The successful manifest CAS is the only commit point.
+//! Virtual append objects with direct S3 and local replicated storage modes.
 //!
 //! Backend requirements: strongly consistent GET, atomic create/update
 //! preconditions, and an exclusively owned prefix. Direct bucket GET returns
 //! the storage representation; the proxy presents concatenated virtual objects.
+pub mod tier;
+
 use append_core::{
     digest_hex, manifest_key, plan_append, validate_object_key, validate_request_id, AppendError,
-    AppendInput, AppendPlan, Manifest, Receipt,
+    AppendInput, AppendPlan, Entry, Manifest, Receipt,
 };
 use axum::{
     body::{to_bytes, Body},
@@ -24,6 +25,7 @@ use futures::{
 use object_store::{path::Path, GetResult, ObjectStore, PutMode, PutOptions, UpdateVersion};
 use serde::Serialize;
 use std::{
+    future::Future,
     ops::Range,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -60,6 +62,31 @@ impl Default for Config {
             io_timeout: Duration::from_secs(10),
             append_timeout: Duration::from_secs(30),
         }
+    }
+}
+
+impl Config {
+    fn validate(&self) -> Result<(), ProxyError> {
+        if self.prefix.trim_matches('/').is_empty()
+            || Path::parse(&self.prefix).is_err()
+            || self.max_append_bytes == 0
+            || self.max_append_bytes > 256 * 1024 * 1024
+            || self.max_manifest_bytes < 1024
+            || self.max_manifest_bytes > 32 * 1024 * 1024
+            || self.max_entries == 0
+            || self.max_entries > 100_000
+            || self.prefetch == 0
+            || self.prefetch > 64
+            || self.max_attempts == 0
+            || self.max_attempts > 1024
+            || self.io_timeout.is_zero()
+            || self.append_timeout.is_zero()
+        {
+            return Err(ProxyError::Invalid(
+                "invalid service limits or storage prefix".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -172,25 +199,7 @@ pub struct AppendService {
 
 impl AppendService {
     pub fn new(store: Arc<dyn ObjectStore>, config: Config) -> Result<Self, ProxyError> {
-        if config.prefix.trim_matches('/').is_empty()
-            || Path::parse(&config.prefix).is_err()
-            || config.max_append_bytes == 0
-            || config.max_append_bytes > 256 * 1024 * 1024
-            || config.max_manifest_bytes < 1024
-            || config.max_manifest_bytes > 32 * 1024 * 1024
-            || config.max_entries == 0
-            || config.max_entries > 100_000
-            || config.prefetch == 0
-            || config.prefetch > 64
-            || config.max_attempts == 0
-            || config.max_attempts > 1024
-            || config.io_timeout.is_zero()
-            || config.append_timeout.is_zero()
-        {
-            return Err(ProxyError::Invalid(
-                "invalid service limits or storage prefix".into(),
-            ));
-        }
+        config.validate()?;
         Ok(Self { store, config })
     }
     pub fn config(&self) -> &Config {
@@ -269,16 +278,33 @@ impl AppendService {
         input.validate().map_err(core_error)?;
         timeout(
             self.config.append_timeout,
-            self.append_inner(key, payload, &input),
+            self.append_inner(key, payload, &input, None),
         )
         .await
         .map_err(|_| ProxyError::Unavailable)?
     }
+    async fn archive(
+        &self,
+        key: &str,
+        payload: Bytes,
+        expected_offset: Option<u64>,
+        committed: &Receipt,
+    ) -> Result<AppendReply, ProxyError> {
+        let input = AppendInput::from_bytes(key, &committed.request_id, &payload, expected_offset);
+        timeout(
+            self.config.append_timeout,
+            self.append_inner(key, payload, &input, Some(committed)),
+        )
+        .await
+        .map_err(|_| ProxyError::Unavailable)?
+    }
+
     async fn append_inner(
         &self,
         key: &str,
         payload: Bytes,
         input: &AppendInput,
+        committed: Option<&Receipt>,
     ) -> Result<AppendReply, ProxyError> {
         let mut uploaded = false;
         for attempt in 0..self.config.max_attempts {
@@ -296,13 +322,15 @@ impl AppendService {
             let (manifest, receipt) =
                 match plan_append(current, input, self.config.max_entries).map_err(core_error)? {
                     AppendPlan::Existing(receipt) => {
+                        check_archive_receipt(committed, &receipt)?;
                         return Ok(AppendReply {
                             receipt,
                             replayed: true,
-                        })
+                        });
                     }
                     AppendPlan::Commit { manifest, receipt } => (manifest, receipt),
                 };
+            check_archive_receipt(committed, &receipt)?;
             let encoded = serde_json::to_vec(&manifest).map_err(|_| ProxyError::Corrupt)?;
             if encoded.len() > self.config.max_manifest_bytes {
                 return Err(ProxyError::Full);
@@ -395,6 +423,7 @@ impl AppendService {
             if let Ok(AppendPlan::Existing(receipt)) =
                 plan_append(&snapshot.manifest, input, self.config.max_entries)
             {
+                check_archive_receipt(committed, &receipt)?;
                 return Ok(AppendReply {
                     receipt,
                     replayed: true,
@@ -416,57 +445,102 @@ impl AppendService {
         snapshot: Snapshot,
         range_header: Option<&str>,
     ) -> Result<ReadResult, ProxyError> {
-        let full_length = snapshot.manifest.length;
-        let range = parse_range(range_header, full_length)?;
-        let partial = range_header.is_some();
-        let selected: Vec<_> = snapshot
-            .manifest
-            .entries
-            .into_iter()
-            .filter_map(|entry| {
-                let start = range.start.max(entry.offset);
-                let end = range.end.min(entry.offset + entry.length);
-                let slice =
-                    (start - entry.offset) as usize..end.saturating_sub(entry.offset) as usize;
-                (start < end).then_some((entry, slice))
-            })
-            .collect();
-        let store = self.store.clone();
-        let prefix = self.config.prefix.trim_end_matches('/').to_string();
-        let max = self.config.max_append_bytes;
-        let duration = self.config.io_timeout;
-        let stream = stream::iter(selected)
-            .map(move |(entry, slice)| {
-                let store = store.clone();
-                let location = Path::from(format!("{prefix}/{}", entry.segment));
-                async move {
-                    let operation = async {
-                        let result = store
-                            .get(&location)
-                            .await
-                            .map_err(|_| ProxyError::Backend)?;
-                        let bytes = read_bounded(result, max).await?;
-                        if bytes.len() as u64 != entry.length || digest_hex(&bytes) != entry.sha256
-                        {
-                            return Err(ProxyError::Corrupt);
-                        }
-                        Ok(bytes.slice(slice))
-                    };
-                    timeout(duration, operation)
-                        .await
-                        .map_err(|_| ProxyError::Backend)?
-                }
-            })
-            .buffered(self.config.prefetch)
-            .boxed();
-        Ok(ReadResult {
-            full_length,
-            range,
-            partial,
-            etag: snapshot.etag,
-            stream,
-        })
+        self.read_manifest(snapshot.manifest, snapshot.etag, range_header)
     }
+
+    fn read_manifest(
+        &self,
+        manifest: Manifest,
+        etag: String,
+        range_header: Option<&str>,
+    ) -> Result<ReadResult, ProxyError> {
+        let service = self.clone();
+        read_manifest(
+            manifest,
+            etag,
+            range_header,
+            &self.config,
+            move |_, entry| {
+                let service = service.clone();
+                async move { service.segment_bytes(&entry.segment).await }
+            },
+        )
+    }
+
+    async fn segment_bytes(&self, segment: &str) -> Result<Bytes, ProxyError> {
+        let result = self
+            .store
+            .get(&self.location(segment))
+            .await
+            .map_err(|_| ProxyError::Backend)?;
+        read_bounded(result, self.config.max_append_bytes).await
+    }
+}
+
+fn check_archive_receipt(expected: Option<&Receipt>, actual: &Receipt) -> Result<(), ProxyError> {
+    if expected.is_some_and(|receipt| receipt != actual) {
+        return Err(ProxyError::Corrupt);
+    }
+    Ok(())
+}
+
+fn manifest_etag(manifest: &Manifest) -> Result<String, ProxyError> {
+    let encoded = serde_json::to_vec(manifest).map_err(|_| ProxyError::Corrupt)?;
+    Ok(format!("\"{}\"", digest_hex(&encoded)))
+}
+
+fn read_manifest<F, Fetch>(
+    manifest: Manifest,
+    etag: String,
+    range_header: Option<&str>,
+    config: &Config,
+    fetch: F,
+) -> Result<ReadResult, ProxyError>
+where
+    F: Fn(u64, Entry) -> Fetch + Send + 'static,
+    Fetch: Future<Output = Result<Bytes, ProxyError>> + Send + 'static,
+{
+    let full_length = manifest.length;
+    let range = parse_range(range_header, full_length)?;
+    let partial = range_header.is_some();
+    let selected: Vec<_> = manifest
+        .entries
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let start = range.start.max(entry.offset);
+            let end = range.end.min(entry.offset + entry.length);
+            (start < end).then(|| {
+                let slice = (start - entry.offset) as usize..(end - entry.offset) as usize;
+                (index as u64 + 1, entry, slice)
+            })
+        })
+        .collect();
+    let duration = config.io_timeout;
+    let stream = stream::iter(selected)
+        .map(move |(generation, entry, slice)| {
+            let length = entry.length;
+            let hash = entry.sha256.clone();
+            let bytes = fetch(generation, entry);
+            async move {
+                let bytes = timeout(duration, bytes)
+                    .await
+                    .map_err(|_| ProxyError::Backend)??;
+                if bytes.len() as u64 != length || digest_hex(&bytes) != hash {
+                    return Err(ProxyError::Corrupt);
+                }
+                Ok(bytes.slice(slice))
+            }
+        })
+        .buffered(config.prefetch)
+        .boxed();
+    Ok(ReadResult {
+        full_length,
+        range,
+        partial,
+        etag,
+        stream,
+    })
 }
 
 async fn read_bounded(result: GetResult, max: usize) -> Result<Bytes, ProxyError> {
@@ -566,25 +640,108 @@ pub fn parse_range(header: Option<&str>, length: u64) -> Result<Range<u64>, Prox
 }
 
 #[derive(Clone)]
+enum Backend {
+    Direct(Arc<AppendService>),
+    Tiered(Arc<tier::Tier>),
+}
+
+impl Backend {
+    fn config(&self) -> &Config {
+        match self {
+            Self::Direct(service) => service.config(),
+            Self::Tiered(service) => service.config(),
+        }
+    }
+
+    async fn append(
+        &self,
+        key: &str,
+        id: &str,
+        payload: Bytes,
+        offset: Option<u64>,
+    ) -> Result<AppendReply, ProxyError> {
+        match self {
+            Self::Direct(service) => service.append(key, id, payload, offset).await,
+            Self::Tiered(service) => service.append(key, id, payload, offset).await,
+        }
+    }
+
+    async fn manifest(&self, key: &str) -> Result<(Manifest, String), ProxyError> {
+        match self {
+            Self::Direct(service) => {
+                let snapshot = service.snapshot(key).await?;
+                Ok((snapshot.manifest, snapshot.etag))
+            }
+            Self::Tiered(service) => {
+                let manifest = service.snapshot(key).await?;
+                let etag = manifest_etag(&manifest)?;
+                Ok((manifest, etag))
+            }
+        }
+    }
+
+    fn read(
+        &self,
+        key: &str,
+        manifest: Manifest,
+        etag: String,
+        range: Option<&str>,
+    ) -> Result<ReadResult, ProxyError> {
+        match self {
+            Self::Direct(service) => service.read_manifest(manifest, etag, range),
+            Self::Tiered(service) => service.read_manifest(key, manifest, range),
+        }
+    }
+}
+
+#[derive(Clone)]
 struct AppState {
-    service: Arc<AppendService>,
+    backend: Backend,
     bearer: Option<Arc<str>>,
     permits: Arc<Semaphore>,
+    internal: bool,
 }
 
 pub fn router(service: Arc<AppendService>, bearer: Option<String>, max_inflight: usize) -> Router {
+    object_routes(Backend::Direct(service), bearer, max_inflight, false)
+}
+
+fn tier_routes(
+    service: Arc<tier::Tier>,
+    bearer: Option<String>,
+    max_inflight: usize,
+    internal: bool,
+) -> Router {
+    object_routes(Backend::Tiered(service), bearer, max_inflight, internal)
+}
+
+fn object_routes(
+    backend: Backend,
+    bearer: Option<String>,
+    max_inflight: usize,
+    internal: bool,
+) -> Router {
     let state = AppState {
-        service,
+        backend,
         bearer: bearer.map(Into::into),
         permits: Arc::new(Semaphore::new(max_inflight.max(1))),
+        internal,
     };
-    Router::new()
-        .route(
+    let mut router = Router::new();
+    if !internal {
+        router = router.route(
             "/healthz",
             get(|| async { Json(serde_json::json!({"status":"ok"})) }),
-        )
+        );
+    }
+    let route = if internal {
+        "/_raft/object/{key}"
+    } else {
+        "/v1/objects/{*key}"
+    };
+    router
         .route(
-            "/v1/objects/{*key}",
+            route,
             get(object_request)
                 .head(object_request)
                 .post(object_request),
@@ -614,10 +771,22 @@ fn authenticate(headers: &HeaderMap, token: &Option<Arc<str>>) -> Result<(), Pro
 
 async fn object_request(
     State(state): State<AppState>,
-    HttpPath(key): HttpPath<String>,
+    HttpPath(mut key): HttpPath<String>,
     request: Request,
 ) -> Result<Response, ProxyError> {
-    authenticate(request.headers(), &state.bearer)?;
+    if state.internal {
+        let Backend::Tiered(tier) = &state.backend else {
+            return Err(ProxyError::Unauthorized);
+        };
+        tier.check_peer(request.headers())?;
+        key = hex::decode(key)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .ok_or_else(|| ProxyError::Invalid("invalid forwarded object key".into()))?;
+    } else {
+        authenticate(request.headers(), &state.bearer)?;
+    }
+    AppendService::validate_key(&key)?;
     // Acquire before reading POST bodies. GET retains its permit until the body
     // is consumed or dropped, bounding aggregate prefetch buffers.
     let permit = state
@@ -625,6 +794,13 @@ async fn object_request(
         .clone()
         .try_acquire_owned()
         .map_err(|_| ProxyError::Unavailable)?;
+    if let Backend::Tiered(tier) = &state.backend {
+        if !state.internal {
+            if let Some(target) = tier.target(&key)? {
+                return tier.forward(target, &key, request, permit).await;
+            }
+        }
+    }
     let (parts, body) = request.into_parts();
     if parts.method == Method::POST {
         let id = parts
@@ -633,7 +809,6 @@ async fn object_request(
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| ProxyError::Invalid("Idempotency-Key is required".into()))?;
         validate_request_id(id).map_err(core_error)?;
-        AppendService::validate_key(&key)?;
         let offset = parts
             .headers
             .get("append-offset")
@@ -647,13 +822,13 @@ async fn object_request(
             })
             .transpose()?;
         let payload = timeout(
-            state.service.config.io_timeout,
-            to_bytes(body, state.service.config.max_append_bytes),
+            state.backend.config().io_timeout,
+            to_bytes(body, state.backend.config().max_append_bytes),
         )
         .await
         .map_err(|_| ProxyError::RequestTimeout)?
         .map_err(|_| ProxyError::TooLarge)?;
-        let result = state.service.append(&key, id, payload, offset).await?;
+        let result = state.backend.append(&key, id, payload, offset).await?;
         let status = if result.replayed {
             StatusCode::OK
         } else {
@@ -661,7 +836,7 @@ async fn object_request(
         };
         return Ok((status, Json(result)).into_response());
     }
-    let snapshot = state.service.snapshot(&key).await?;
+    let (manifest, etag) = state.backend.manifest(&key).await?;
     if parts
         .headers
         .get(header::IF_NONE_MATCH)
@@ -669,13 +844,13 @@ async fn object_request(
         .is_some_and(|v| {
             v.split(',')
                 .map(str::trim)
-                .any(|tag| tag == "*" || tag == snapshot.etag)
+                .any(|tag| tag == "*" || tag == etag)
         })
     {
         let mut response = StatusCode::NOT_MODIFIED.into_response();
         response.headers_mut().insert(
             header::ETAG,
-            HeaderValue::from_str(&snapshot.etag).expect("digest etag"),
+            HeaderValue::from_str(&etag).expect("digest etag"),
         );
         return Ok(response);
     }
@@ -692,7 +867,7 @@ async fn object_request(
             })
             .transpose()?
     };
-    let read = state.service.read_snapshot(snapshot, range_header)?;
+    let read = state.backend.read(&key, manifest, etag, range_header)?;
     let status = if read.partial {
         StatusCode::PARTIAL_CONTENT
     } else {
