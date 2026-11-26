@@ -45,6 +45,16 @@ pub struct Entry {
 pub const PACKED_SEGMENT_PREFIX: &str = "segments/packed/";
 
 impl Entry {
+    fn receipt(&self, generation: u64) -> Receipt {
+        Receipt {
+            request_id: self.request_id.clone(),
+            offset: self.offset,
+            length: self.length,
+            total_length: self.offset + self.length,
+            generation,
+        }
+    }
+
     pub fn packed_segment(&self) -> Option<(&str, std::ops::Range<u64>)> {
         self.segment.strip_prefix(PACKED_SEGMENT_PREFIX)?;
         let (path, offset) = self.segment.rsplit_once('/')?;
@@ -117,6 +127,12 @@ pub enum AppendPlan {
         manifest: Manifest,
         receipt: Receipt,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReceiptPlan {
+    Existing(Receipt),
+    Commit(Receipt),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -229,14 +245,7 @@ impl Manifest {
     }
 
     pub fn receipt(&self, index: usize) -> Receipt {
-        let entry = &self.entries[index];
-        Receipt {
-            request_id: entry.request_id.clone(),
-            offset: entry.offset,
-            length: entry.length,
-            total_length: entry.offset + entry.length,
-            generation: index as u64 + 1,
-        }
+        self.entries[index].receipt(index as u64 + 1)
     }
 }
 
@@ -252,13 +261,42 @@ pub fn plan_append(
     limit: usize,
 ) -> Result<AppendPlan, AppendError> {
     current.validate()?;
-    input.validate()?;
-    if let Some((index, entry)) = current
+    let existing = current
         .entries
         .iter()
         .enumerate()
         .find(|(_, entry)| entry.request_id == input.request_id)
-    {
+        .map(|(index, entry)| (index as u64 + 1, entry));
+    let receipt = match plan_receipt(current.length, current.generation, existing, input, limit)? {
+        ReceiptPlan::Existing(receipt) => return Ok(AppendPlan::Existing(receipt)),
+        ReceiptPlan::Commit(receipt) => receipt,
+    };
+    let mut manifest = current.clone();
+    manifest.entries.push(Entry {
+        request_id: input.request_id.clone(),
+        offset: receipt.offset,
+        length: input.length,
+        sha256: input.sha256.clone(),
+        segment: input.segment.clone(),
+        expected_offset: input.expected_offset,
+    });
+    manifest.length = receipt.total_length;
+    manifest.generation = receipt.generation;
+    Ok(AppendPlan::Commit { manifest, receipt })
+}
+
+/// Resolve an append against an indexed log's committed head and matching entry.
+/// The caller supplies a consistent snapshot and publishes a new receipt and
+/// payload atomically if this returns `Commit`.
+pub fn plan_receipt(
+    length: u64,
+    generation: u64,
+    existing: Option<(u64, &Entry)>,
+    input: &AppendInput,
+    limit: usize,
+) -> Result<ReceiptPlan, AppendError> {
+    input.validate()?;
+    if let Some((committed_generation, entry)) = existing {
         if entry.length != input.length
             || entry.sha256 != input.sha256
             || entry.expected_offset != input.expected_offset
@@ -266,46 +304,30 @@ pub fn plan_append(
         {
             return Err(AppendError::IdempotencyConflict);
         }
-        return Ok(AppendPlan::Existing(current.receipt(index)));
+        return Ok(ReceiptPlan::Existing(entry.receipt(committed_generation)));
     }
     if let Some(expected) = input.expected_offset {
-        if expected != current.length {
+        if expected != length {
             return Err(AppendError::OffsetConflict {
                 expected,
-                actual: current.length,
+                actual: length,
             });
         }
     }
-    if current.entries.len() >= limit {
+    if generation >= limit as u64 {
         return Err(AppendError::Full { limit });
     }
-    let length = current
-        .length
+    let total_length = length
         .checked_add(input.length)
         .ok_or(AppendError::Overflow)?;
-    let generation = current
-        .generation
-        .checked_add(1)
-        .ok_or(AppendError::Overflow)?;
-    let receipt = Receipt {
+    let generation = generation.checked_add(1).ok_or(AppendError::Overflow)?;
+    Ok(ReceiptPlan::Commit(Receipt {
         request_id: input.request_id.clone(),
-        offset: current.length,
+        offset: length,
         length: input.length,
-        total_length: length,
+        total_length,
         generation,
-    };
-    let mut manifest = current.clone();
-    manifest.entries.push(Entry {
-        request_id: input.request_id.clone(),
-        offset: current.length,
-        length: input.length,
-        sha256: input.sha256.clone(),
-        segment: input.segment.clone(),
-        expected_offset: input.expected_offset,
-    });
-    manifest.length = length;
-    manifest.generation = generation;
-    Ok(AppendPlan::Commit { manifest, receipt })
+    }))
 }
 
 pub fn digest_hex(bytes: &[u8]) -> String {

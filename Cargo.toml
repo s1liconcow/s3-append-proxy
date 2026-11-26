@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/append-cloudflare-core",
     "crates/append-core",
     "crates/append-proxy",
     "crates/append-sim",

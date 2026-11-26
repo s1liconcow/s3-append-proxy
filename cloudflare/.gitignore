@@ -1,0 +1,6 @@
+/.cf/
+/.cloudflare/
+/.dev.vars
+/.dev.vars.*
+/generated/
+/node_modules/
