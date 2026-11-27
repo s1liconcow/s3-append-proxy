@@ -1,0 +1,24 @@
+[package]
+name = "s3-proxy-client"
+description = "Pooled, streaming SigV4 client for the native S3 proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository = "https://github.com/s1liconcow/s3-append-proxy"
+
+[dependencies]
+bytes.workspace = true
+chrono = "0.4"
+hex.workspace = true
+http = "1"
+http-body = "1"
+http-body-util.workspace = true
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["native-tokio", "http1", "http2", "ring", "tls12"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
+percent-encoding = "2"
+s3s-sigv4 = "0.17"
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["time"] }

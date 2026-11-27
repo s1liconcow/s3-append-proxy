@@ -35,6 +35,14 @@ struct Args {
         requires = "s3_api_key"
     )]
     s3_api_secret: Option<String>,
+    #[arg(
+        long,
+        env = "APPEND_S3_CACHE_TTL_MS",
+        default_value_t = 0,
+        requires = "s3_api_upstream",
+        help = "Reuse authenticated S3 read responses for up to this many milliseconds"
+    )]
+    s3_cache_ttl_ms: u32,
     #[arg(long, default_value = "127.0.0.1:8787")]
     listen: SocketAddr,
     #[arg(
@@ -117,15 +125,18 @@ async fn main() -> anyhow::Result<()> {
                 (false, Some(directory)) => Some(s3::StorageTier::Ssd(directory)),
                 (false, None) => None,
             };
-            s3::router(s3::GatewayConfig {
-                upstream,
-                region: args.region,
-                frontend_credentials: args.s3_api_key.zip(args.s3_api_secret),
-                storage,
-                local_bytes: args.local_state_bytes,
-                max_inflight: args.max_inflight,
-                allow_http: args.allow_http,
-            })
+            s3::router_with_cache(
+                s3::GatewayConfig {
+                    upstream,
+                    region: args.region,
+                    frontend_credentials: args.s3_api_key.zip(args.s3_api_secret),
+                    storage,
+                    local_bytes: args.local_state_bytes,
+                    max_inflight: args.max_inflight,
+                    allow_http: args.allow_http,
+                },
+                Duration::from_millis(args.s3_cache_ttl_ms.into()),
+            )
             .await?
         }
         None => append_router(args).await?,

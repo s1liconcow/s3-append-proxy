@@ -14,9 +14,11 @@ bytes.workspace = true
 chrono = "0.4"
 clap.workspace = true
 futures.workspace = true
+hashlink = "0.10"
 hex.workspace = true
 http-body = "1"
 http-body-util.workspace = true
+httpdate = "1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["native-tokio", "http1", "ring", "tls12"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
@@ -29,6 +31,7 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 s3s-sigv4 = "0.17"
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 slog = "2"
 subtle = "2"
 tokio.workspace = true
@@ -38,6 +41,7 @@ tempfile = "3"
 verify-protocol.workspace = true
 
 [dev-dependencies]
+s3-proxy-client = { path = "../s3-proxy-client" }
 tower.workspace = true
 
 [[bin]]

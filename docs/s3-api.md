@@ -29,8 +29,26 @@ Omit both gateway credentials to forward upstream credentials, signed Host, requ
 
 ## Local storage and acknowledgment
 
-Use `--memory` for local RAM or `--ssd-dir PATH` for temporary files under that directory. The S3 API's spool and cache share the `--local-state-bytes` budget, which defaults to 64 MiB. Eligible uploads stage locally and drain to S3 during the request. A standard S3 write returns success only after the upstream accepts it. This preserves upstream errors, permissions, conditional writes, and version IDs. Use the append API for pre-S3 acknowledgment backed by its local or replicated state machine.
+Use `--memory` for RAM or `--ssd-dir PATH` for temporary files under that directory. In-flight spool payloads and cached bytes share the `--local-state-bytes` budget, which defaults to 64 MiB. The cache holds at most 1,024 entries and evicts least-recently-used entries under pressure. A response that exceeds capacity, or can't be captured completely, streams through normally. The cache is per-process and starts empty after restart.
 
-Ordinary object downloads fill the local cache while streaming. A staged plain PUT may also warm the cache after S3 accepts it. A cache hit still obtains the current upstream authorization, status, metadata and object validators. The gateway can then serve the bytes, including a validated byte range, from local storage without waiting for the upstream body. Requests that exceed available staging space and requests for operations outside the cache path stream through. The gateway can add an `X-Append-Cache` header to indicate a hit or fill.
+The gateway streams every write to S3 over pooled connections. It can capture a length-known plain object PUT alongside the upload and warm the object cache after a successful upstream response. Upstream acknowledgments, errors, conditional results, version IDs, and multipart result bodies pass through. The append API provides its own local or replicated acknowledgment protocol for append records.
 
-Native S3 mode uses upstream consistency and supports multiple gateway instances with independent caches behind a load balancer. The cache uses temporary storage and starts empty after a restart. An upstream outage prevents fresh S3 acknowledgments and cache revalidation.
+### Live validation
+
+With a local storage tier, ordinary and version-specific object GETs can capture bytes while streaming. For each request the gateway obtains current upstream authorization, status, headers, and validators. A matching strong ETag and representation let the gateway serve the full payload or a validated byte range locally. Every live validation makes an upstream request. Signature-preserving mode always uses live validation.
+
+### Authenticated response reuse
+
+Add `--s3-cache-ttl-ms 1000` (or set `APPEND_S3_CACHE_TTL_MS=1000`) to opt in. A positive TTL requires a local storage tier and gateway SigV4 credentials. The gateway verifies each caller's signature and partitions responses by the active upstream credentials, method, raw path, query, and request headers that affect the result. SDK invocation IDs and the signing envelope can vary between requests.
+
+Eligible GET, HEAD, and OPTIONS operations can return status, headers, and body entirely from the gateway. This includes ListObjectsV2 pages, bucket and object metadata, tags, ACL reads, version-specific responses, and exact range and conditional requests. Successful 200, 206, and 204 responses and 304 responses can be reused. Errors, redirects, customer-provided encryption keys, streaming trailers, and responses marked private or uncacheable go to S3. Use `Cache-Control: no-cache` on a request to force a live upstream check.
+
+Any forwarded PUT, POST, DELETE, or other potentially mutating method invalidates reusable responses across the gateway. Reuse and new response fills are fenced while the mutation is in flight, including its response body. Reads that began before the mutation cannot repopulate the response cache when they finish. This also covers copy, multipart completion, and multi-object deletion, which can report their result in the response body.
+
+The TTL starts when the gateway starts processing the eligible read and is capped by upstream freshness directives. Direct S3 edits, credential policy changes, side effects of an ambiguous write, and writes through other gateway instances may take up to the configured TTL to become visible. An upstream failure cannot extend a stored response's lifetime. Set the TTL to zero for live authorization and consistency on every call.
+
+`X-Append-Cache: MISS` indicates a response the gateway attempted to capture. `X-Append-Cache: HIT` indicates either a live validated payload hit or full response reuse. Full response reuse also sets `Age`. The [interactive simulator](https://s1liconcow.github.io/s3-append-proxy/) shows how the two paths handle repeats, concurrent writes, TTL expiry, and capacity limits.
+
+## Rust client
+
+The [`s3-proxy-client` crate](../crates/s3-proxy-client/) provides pooled, asynchronous SigV4 transport with HTTP/1.1 and HTTP/2 over TLS, byte and streaming bodies, and a raw request API for the full REST surface. Keep using your AWS SDK when you want typed operation models or provider-specific signing.

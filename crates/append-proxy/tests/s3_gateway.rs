@@ -425,3 +425,449 @@ async fn sdk_signatures_and_presigned_urls_are_verified_then_resigned_for_upstre
         Err(object_store::Error::PermissionDenied { .. })
     ));
 }
+
+async fn signed_proxy(
+    upstream: &Server,
+    ttl_ms: u32,
+    capacity: usize,
+) -> (tokio::process::Child, SocketAddr) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let process = tokio::process::Command::new(env!("CARGO_BIN_EXE_append-proxy"))
+        .env("APPEND_S3_API_ACCESS_KEY_ID", "frontend-fixture")
+        .env("APPEND_S3_API_SECRET_ACCESS_KEY", "frontend-secret")
+        .env("AWS_ACCESS_KEY_ID", "upstream-fixture")
+        .env("AWS_SECRET_ACCESS_KEY", "upstream-secret")
+        .args([
+            "--s3-api-upstream",
+            &upstream.origin(),
+            "--s3-cache-ttl-ms",
+            &ttl_ms.to_string(),
+            "--local-state-bytes",
+            &capacity.to_string(),
+            "--allow-http",
+            "--region",
+            "us-east-1",
+            "--listen",
+            &address.to_string(),
+            "--memory",
+        ])
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while TcpStream::connect(address).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    (process, address)
+}
+
+fn signed_client(address: SocketAddr, secret: &str) -> s3_proxy_client::Client {
+    s3_proxy_client::Client::builder(
+        format!("http://{address}").parse().unwrap(),
+        "us-east-1",
+        s3_proxy_client::Credentials::new("frontend-fixture", secret),
+    )
+    .allow_http(true)
+    .header_timeout(Duration::from_secs(3))
+    .build()
+    .unwrap()
+}
+
+#[derive(Default)]
+struct CacheOrigin {
+    value: Mutex<Bytes>,
+    hold_read: AtomicBool,
+    read_started: tokio::sync::Notify,
+    release_read: tokio::sync::Notify,
+    write_started: tokio::sync::Notify,
+    release_write: tokio::sync::Notify,
+}
+
+async fn cached_operations(State(origin): State<Arc<CacheOrigin>>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    assert!(parts.headers[header::AUTHORIZATION]
+        .to_str()
+        .unwrap()
+        .starts_with("AWS4-HMAC-SHA256 Credential=upstream-fixture/"));
+    if parts.headers["x-amz-content-sha256"] == "UNSIGNED-PAYLOAD" {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let query = parts.uri.query().unwrap_or_default();
+    match (parts.method, query) {
+        (Method::GET, "list-type=2" | "list-type=2&prefix=race") => {
+            let payload = origin.value.lock().await.clone();
+            let hold = origin.hold_read.swap(false, Ordering::Relaxed);
+            // List responses often arrive chunked, including on HTTP/1.1.
+            let first = stream::once(async move {
+                if hold {
+                    origin.read_started.notify_one();
+                    origin.release_read.notified().await;
+                }
+                Ok::<_, std::io::Error>(Bytes::from_static(b"<List>"))
+            });
+            let rest = stream::iter([Ok(payload), Ok(Bytes::from_static(b"</List>"))]);
+            use futures::StreamExt;
+            Body::from_stream(first.chain(rest)).into_response()
+        }
+        (Method::GET, "tagging") => {
+            assert_eq!(parts.uri.path(), "/bucket/a//../%E2%98%83");
+            ([(header::CACHE_CONTROL, "private")], "<Tagging/>").into_response()
+        }
+        (Method::GET, "versions") => Body::from_stream(stream::iter([
+            Ok::<_, std::io::Error>(Bytes::from(vec![b'x'; 256])),
+            Ok(Bytes::from(vec![b'y'; 256])),
+        ]))
+        .into_response(),
+        (Method::HEAD, "") => Response::builder()
+            .header(header::CONTENT_LENGTH, "17")
+            .header(header::ETAG, "\"metadata\"")
+            .body(Body::empty())
+            .unwrap(),
+        (Method::GET, "versionId=one") => {
+            if parts.headers.contains_key(header::IF_NONE_MATCH) {
+                return (StatusCode::NOT_MODIFIED, [(header::ETAG, "\"version\"")]).into_response();
+            }
+            let mut reply = Response::builder().header(header::ETAG, "\"version\"");
+            let content = if let Some(range) = parts.headers.get(header::RANGE) {
+                assert_eq!(range, "bytes=1-2");
+                reply = reply
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_RANGE, "bytes 1-2/3");
+                "ne"
+            } else {
+                "one"
+            };
+            reply.body(Body::from(content)).unwrap()
+        }
+        (Method::PUT, "") => {
+            *origin.value.lock().await = body.collect().await.unwrap().to_bytes();
+            (StatusCode::OK, [(header::ETAG, "\"put\"")]).into_response()
+        }
+        (Method::POST, "uploadId=multipart") => {
+            let body = Body::from_stream(stream::once(async move {
+                origin.write_started.notify_one();
+                origin.release_write.notified().await;
+                *origin.value.lock().await = Bytes::from_static(b"multipart");
+                Ok::<_, std::io::Error>(Bytes::from_static(b"<CompleteMultipartUploadResult/>"))
+            }));
+            body.into_response()
+        }
+        (method, query) => panic!("unexpected request {method} {query}"),
+    }
+}
+
+#[tokio::test]
+async fn signed_client_replays_s3_reads_and_fences_complete_s3_mutations() {
+    use http_body_util::Empty;
+    let origin = Arc::new(CacheOrigin::default());
+    *origin.value.lock().await = Bytes::from_static(b"original");
+    let upstream = Server::start(
+        Router::new()
+            .fallback(cached_operations)
+            .with_state(origin.clone()),
+    )
+    .await;
+    let (_proxy, address) = signed_proxy(&upstream, 30_000, 256).await;
+    let client = signed_client(address, "frontend-secret");
+    let list = |target: &'static str| {
+        client.execute(
+            Method::GET,
+            target.parse().unwrap(),
+            HeaderMap::new(),
+            Empty::new(),
+        )
+    };
+    let repeated = "/bucket?list-type=2";
+    let first = list(repeated).await.unwrap();
+    assert_eq!(first.headers()["x-append-cache"], "MISS");
+    assert_eq!(
+        first.into_body().collect().await.unwrap().to_bytes(),
+        "<List>original</List>"
+    );
+    let hit = list(repeated).await.unwrap();
+    assert!(hit.headers().contains_key(header::AGE));
+    assert_eq!(
+        hit.into_body().collect().await.unwrap().to_bytes(),
+        "<List>original</List>"
+    );
+
+    let rejected = signed_client(address, "wrong")
+        .execute(
+            Method::GET,
+            repeated.parse().unwrap(),
+            HeaderMap::new(),
+            Empty::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+    let mut unsigned = HeaderMap::new();
+    unsigned.insert(
+        "x-amz-content-sha256",
+        HeaderValue::from_static("UNSIGNED-PAYLOAD"),
+    );
+    let denied_by_s3 = client
+        .execute(
+            Method::GET,
+            repeated.parse().unwrap(),
+            unsigned,
+            Empty::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied_by_s3.status(), StatusCode::FORBIDDEN);
+
+    for cached in [false, true] {
+        let head = client.head("bucket", "object").await.unwrap();
+        assert_eq!(head.headers()[header::CONTENT_LENGTH], "17");
+        assert_eq!(head.headers().contains_key(header::AGE), cached);
+        assert!(head
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty());
+    }
+    for cached in [false, true] {
+        let version = list("/bucket/object?versionId=one").await.unwrap();
+        assert_eq!(version.headers().contains_key(header::AGE), cached);
+        assert_eq!(
+            version.into_body().collect().await.unwrap().to_bytes(),
+            "one"
+        );
+    }
+    let mut conditions = HeaderMap::new();
+    conditions.insert(
+        header::IF_NONE_MATCH,
+        HeaderValue::from_static("\"version\""),
+    );
+    for cached in [false, true] {
+        let conditional = client
+            .execute(
+                Method::GET,
+                "/bucket/object?versionId=one".parse().unwrap(),
+                conditions.clone(),
+                Empty::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conditional.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(conditional.headers().contains_key(header::AGE), cached);
+    }
+    let mut ranges = HeaderMap::new();
+    ranges.insert(header::RANGE, HeaderValue::from_static("bytes=1-2"));
+    for cached in [false, true] {
+        let range = client
+            .execute(
+                Method::GET,
+                "/bucket/object?versionId=one".parse().unwrap(),
+                ranges.clone(),
+                Empty::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(range.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(range.headers()[header::CONTENT_RANGE], "bytes 1-2/3");
+        assert_eq!(range.headers().contains_key(header::AGE), cached);
+        assert_eq!(range.into_body().collect().await.unwrap().to_bytes(), "ne");
+    }
+    let key = s3_proxy_client::object_target("bucket", "a//../☃").unwrap();
+    for _ in 0..2 {
+        let tags = client
+            .execute(
+                Method::GET,
+                format!("{key}?tagging").parse().unwrap(),
+                HeaderMap::new(),
+                Empty::new(),
+            )
+            .await
+            .unwrap();
+        assert!(!tags.headers().contains_key(header::AGE));
+        assert_eq!(
+            tags.into_body().collect().await.unwrap().to_bytes(),
+            "<Tagging/>"
+        );
+    }
+
+    let race = "/bucket?list-type=2&prefix=race";
+    origin.hold_read.store(true, Ordering::Relaxed);
+    let old = list(race).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), origin.read_started.notified())
+        .await
+        .unwrap();
+    let put = client
+        .put_bytes("bucket", "object", Bytes::from_static(b"changed"))
+        .await
+        .unwrap();
+    assert_eq!(put.status(), StatusCode::OK);
+    origin.release_read.notify_one();
+    assert_eq!(
+        old.into_body().collect().await.unwrap().to_bytes(),
+        "<List>original</List>"
+    );
+    let newer = list(race).await.unwrap();
+    assert!(!newer.headers().contains_key(header::AGE));
+    assert_eq!(
+        newer.into_body().collect().await.unwrap().to_bytes(),
+        "<List>changed</List>"
+    );
+
+    let upload = client
+        .execute(
+            Method::POST,
+            "/bucket/object?uploadId=multipart".parse().unwrap(),
+            HeaderMap::new(),
+            Empty::new(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), origin.write_started.notified())
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let during = list(race).await.unwrap();
+        assert!(!during.headers().contains_key(header::AGE));
+        assert_eq!(
+            during.into_body().collect().await.unwrap().to_bytes(),
+            "<List>changed</List>"
+        );
+    }
+    origin.release_write.notify_one();
+    assert_eq!(
+        upload.into_body().collect().await.unwrap().to_bytes(),
+        "<CompleteMultipartUploadResult/>"
+    );
+    for cached in [false, true] {
+        let response = list(race).await.unwrap();
+        assert_eq!(response.headers().contains_key(header::AGE), cached);
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            "<List>multipart</List>"
+        );
+    }
+
+    for _ in 0..2 {
+        let over_budget = list("/bucket?versions").await.unwrap();
+        assert!(!over_budget.headers().contains_key(header::AGE));
+        assert_eq!(
+            over_budget
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .len(),
+            512
+        );
+    }
+}
+
+#[tokio::test]
+async fn authenticated_replay_expires_and_request_cache_control_bypasses_it() {
+    use http_body_util::Empty;
+    let origin = Arc::new(CacheOrigin::default());
+    *origin.value.lock().await = Bytes::from_static(b"before");
+    let upstream = Server::start(
+        Router::new()
+            .fallback(cached_operations)
+            .with_state(origin.clone()),
+    )
+    .await;
+    let (_proxy, address) = signed_proxy(&upstream, 500, 256).await;
+    let client = signed_client(address, "frontend-secret");
+    let request = |headers| {
+        client.execute(
+            Method::GET,
+            "/bucket?list-type=2".parse().unwrap(),
+            headers,
+            Empty::new(),
+        )
+    };
+    let result = request(HeaderMap::new()).await.unwrap();
+    assert_eq!(
+        result.into_body().collect().await.unwrap().to_bytes(),
+        "<List>before</List>"
+    );
+    *origin.value.lock().await = Bytes::from_static(b"external");
+    let mut bypass = HeaderMap::new();
+    bypass.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    let result = request(bypass).await.unwrap();
+    assert!(!result.headers().contains_key(header::AGE));
+    assert_eq!(
+        result.into_body().collect().await.unwrap().to_bytes(),
+        "<List>external</List>"
+    );
+    let result = request(HeaderMap::new()).await.unwrap();
+    assert!(result.headers().contains_key(header::AGE));
+    assert_eq!(
+        result.into_body().collect().await.unwrap().to_bytes(),
+        "<List>before</List>"
+    );
+    tokio::time::sleep(Duration::from_millis(510)).await;
+    let result = request(HeaderMap::new()).await.unwrap();
+    assert!(!result.headers().contains_key(header::AGE));
+    assert_eq!(
+        result.into_body().collect().await.unwrap().to_bytes(),
+        "<List>external</List>"
+    );
+}
+
+#[tokio::test]
+async fn cacheable_put_streams_before_the_upload_finishes() {
+    use futures::StreamExt;
+    use tokio::sync::Notify;
+
+    async fn receive(State(started): State<Arc<Notify>>, request: Request) -> Response {
+        let mut body = request.into_body();
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(first, "left");
+        started.notify_one();
+        assert_eq!(body.collect().await.unwrap().to_bytes(), "right");
+        (StatusCode::OK, [(header::ETAG, "\"uploaded\"")]).into_response()
+    }
+
+    let started = Arc::new(Notify::new());
+    let finish = Arc::new(Notify::new());
+    let upstream = Server::start(Router::new().fallback(receive).with_state(started.clone())).await;
+    let (_proxy, address) = signed_proxy(&upstream, 1000, 256).await;
+    let client = signed_client(address, "frontend-secret");
+    let final_chunk = finish.clone();
+    let body = StreamBody::new(
+        stream::iter([Ok::<_, std::io::Error>(Frame::data(Bytes::from_static(
+            b"left",
+        )))])
+        .chain(stream::once(async move {
+            final_chunk.notified().await;
+            Ok(Frame::data(Bytes::from_static(b"right")))
+        })),
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("9"));
+    headers.insert(
+        "x-amz-content-sha256",
+        HeaderValue::from_str(&hex::encode(sha2::Sha256::digest(b"leftright"))).unwrap(),
+    );
+    use sha2::Digest;
+    let response = tokio::spawn(async move {
+        client
+            .execute(
+                Method::PUT,
+                "/bucket/object".parse().unwrap(),
+                headers,
+                body,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), started.notified())
+        .await
+        .unwrap();
+    finish.notify_one();
+    let result = response.await.unwrap().unwrap();
+    assert_eq!(result.status(), StatusCode::OK);
+}

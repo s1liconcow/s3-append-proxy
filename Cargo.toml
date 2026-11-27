@@ -5,6 +5,7 @@ members = [
     "crates/append-proxy",
     "crates/append-sim",
     "crates/append-verification",
+    "crates/s3-proxy-client",
 ]
 resolver = "2"
 

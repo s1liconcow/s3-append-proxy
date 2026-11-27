@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Explore how a native S3 gateway caches reads, streams writes, and preserves S3 acknowledgments.">
+  <meta name="color-scheme" content="light">
+  <title>S3 Proxy · Cache and request simulator</title>
+  <link rel="stylesheet" href="./site.css">
+  <script type="module" src="./app.mjs"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="wrap nav">
+      <a class="wordmark" href="./" aria-label="S3 Proxy home"><span class="mark" aria-hidden="true"></span>S3 Proxy</a>
+      <nav aria-label="Main navigation">
+        <a href="#simulator">Simulator</a>
+        <a href="#quickstart">Quick start</a>
+        <a class="source-link" href="https://github.com/s1liconcow/s3-append-proxy">GitHub <span aria-hidden="true">↗</span></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="wrap hero-grid">
+        <div>
+          <h1>A shorter path<br>to S3 reads.</h1>
+          <p>Point an S3 client at the gateway. Cache object bytes, ranges, metadata, and listings in RAM or on SSD. Writes stream through to S3 for acknowledgment.</p>
+          <a class="primary-link" href="#simulator">Run the simulation <span aria-hidden="true">↓</span></a>
+        </div>
+        <figure class="architecture" aria-label="S3 clients connect to the proxy, which checks signatures and serves eligible reads locally or contacts S3">
+          <div class="node"><span class="node-icon" aria-hidden="true">↗</span><div><strong>S3 client</strong><small>AWS SDK, CLI, or Rust client</small></div></div>
+          <span class="connector" aria-hidden="true"></span>
+          <div class="node active-node"><span class="node-icon" aria-hidden="true">⇄</span><div><strong>S3 proxy</strong><small>SigV4 · RAM or SSD cache</small></div></div>
+          <span class="connector" aria-hidden="true"></span>
+          <div class="node"><span class="node-icon" aria-hidden="true">▤</span><div><strong>S3 upstream</strong><small>Authorization, storage, write acknowledgment</small></div></div>
+        </figure>
+      </div>
+    </section>
+
+    <section class="wrap simulator" id="simulator" aria-labelledby="sim-title">
+      <div class="section-intro">
+        <h2 id="sim-title">Request simulator</h2>
+        <p>Compare live S3 validation with a short-lived response cache. Change a setting to replay the same requests against the new policy.</p>
+      </div>
+
+      <div class="lab">
+        <form class="controls" aria-label="Simulation settings">
+          <label class="field">Workload<select id="scenario" name="scenario"></select></label>
+          <label class="field">Read policy
+            <select id="mode" name="mode">
+              <option value="replay">Authenticated response reuse</option>
+              <option value="validate">Live S3 validation</option>
+            </select>
+          </label>
+          <label class="field slider"><span>Response TTL <output for="ttl" id="ttl-value"></output></span>
+            <input id="ttl" name="ttl" type="range" min="100" max="2000" step="50">
+          </label>
+          <label class="field slider"><span>Upstream RTT <output for="rtt" id="rtt-value"></output></span>
+            <input id="rtt" name="rtt" type="range" min="8" max="120" step="1">
+          </label>
+          <label class="field slider"><span>Cache capacity <output for="capacity" id="capacity-value"></output></span>
+            <input id="capacity" name="capacity" type="range" min="1" max="8" step="0.5">
+          </label>
+        </form>
+
+        <div class="results">
+          <p id="scenario-note" class="scenario-note"></p>
+          <dl class="metrics" aria-live="polite" aria-atomic="true">
+            <div><dt>S3 calls</dt><dd><span id="calls"></span><small id="calls-baseline"></small></dd></div>
+            <div><dt>S3 body bytes used</dt><dd><span id="bytes"></span><small id="bytes-baseline"></small></dd></div>
+            <div><dt>Local replies</dt><dd><span id="local"></span><small>Replies served without an S3 call</small></dd></div>
+            <div><dt>Median latency</dt><dd><span id="median"></span><small id="median-baseline"></small></dd></div>
+          </dl>
+
+          <div class="table-header">
+            <h3>Request timeline</h3>
+            <div class="legend" aria-label="Timeline legend">
+              <span><i class="swatch origin"></i>S3</span>
+              <span><i class="swatch validated"></i>Validated bytes</span>
+              <span><i class="swatch local"></i>Local reply</span>
+            </div>
+          </div>
+
+          <div class="table-scroll">
+            <table aria-label="Simulated request timeline">
+              <thead><tr><th scope="col">Request</th><th scope="col">Result</th><th scope="col" class="time-column">Elapsed time</th><th scope="col" class="duration-column">Latency</th></tr></thead>
+              <tbody id="timeline"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+      <details class="model">
+        <summary>Simulation assumptions</summary>
+        <p>The deterministic model uses a 3 ms client round trip, a 20 MiB/s S3 link, 200 MiB/s client throughput, and a 300 MiB/s local cache. The upstream RTT control adds time to receive S3 headers or a write acknowledgment. Transfers overlap with forwarding, and each request uses the configured bandwidth independently. Timings exclude connection setup, queueing, signing, and disk contention.</p>
+        <p>The timeline uses successful, signed requests against one gateway. Local replies use an exact request variant and a TTL measured from the start of the upstream read. A forwarded write invalidates response entries and blocks reuse through the end of its response. Cache entries share a bounded, least-recently-used payload store. S3 body bytes used counts uploads plus the response payloads needed from S3. An origin may already have sent some body bytes before a validated hit discards its stream. These values are model estimates.</p>
+      </details>
+      <noscript><p>Enable JavaScript to run the browser simulation.</p></noscript>
+    </section>
+
+    <section class="policies" aria-labelledby="policies-title">
+      <div class="wrap">
+        <h2 id="policies-title">Two ways to reuse a read</h2>
+        <div class="policy-grid">
+          <article>
+            <p class="policy-label"><i class="swatch validated"></i>Default with local storage</p>
+            <h3>Validate with S3</h3>
+            <p>S3 supplies current authorization, status, range, and metadata. When the object validator matches, the gateway serves the payload from RAM or SSD. A validated hit still makes one upstream call.</p>
+          </article>
+          <article>
+            <p class="policy-label"><i class="swatch local"></i>Opt-in with gateway SigV4</p>
+            <h3>Reuse a full response</h3>
+            <p>Requests are authenticated before lookup. An exact eligible GET, HEAD, or OPTIONS can reuse its status, headers, and body until the TTL expires. Direct S3 changes, policy changes, and writes through other gateways can take up to that TTL to appear.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="wrap quickstart" id="quickstart" aria-labelledby="start-title">
+      <div>
+        <h2 id="start-title">Point your client at the proxy</h2>
+        <p>Set the gateway's frontend signing keys and configure its upstream AWS credentials. Use a path-style endpoint with your existing SDK, or use the pooled Rust client for streaming native S3 requests.</p>
+        <div class="doc-links">
+          <a href="https://github.com/s1liconcow/s3-append-proxy/blob/main/docs/s3-api.md">Gateway setup <span aria-hidden="true">↗</span></a>
+          <a href="https://github.com/s1liconcow/s3-append-proxy/tree/main/crates/s3-proxy-client">Rust client <span aria-hidden="true">↗</span></a>
+        </div>
+      </div>
+      <pre tabindex="0"><code>append-proxy \
+  --s3-api-upstream https://s3.us-west-2.amazonaws.com \
+  --region us-west-2 \
+  --memory \
+  --s3-cache-ttl-ms 1000</code></pre>
+    </section>
+  </main>
+
+  <footer><div class="wrap"><span>S3 Append Proxy</span><a href="https://github.com/s1liconcow/s3-append-proxy">Source on GitHub</a></div></footer>
+</body>
+</html>

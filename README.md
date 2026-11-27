@@ -1,6 +1,6 @@
 # S3 Append Proxy
 
-An asynchronous Rust proxy for append-only objects. It can write directly to S3 or stage appends in memory or on SSD and drain them to S3. SSD replicas can serve the same bucket through independent, key-sharded Raft groups. This repository owns the production implementation, deterministic simulator, contracts, benchmarks, and verification evidence.
+An asynchronous Rust proxy for the native S3 API and append-only objects. The native gateway streams the full S3 REST surface and accelerates eligible reads with RAM or SSD caching. The append service can write directly to S3 or stage appends locally for background drain. SSD append replicas can serve the same bucket through independent, key-sharded Raft groups.
 
 The reusable verification controller, JSONL protocol, agent skill, and language-neutral examples live in [verify-local](https://github.com/s1liconcow/verify-local).
 
@@ -27,6 +27,7 @@ The protocol and async toolbox dependencies and the verifier installer are pinne
 | --- | --- |
 | `append-core` | Pure production append planning, idempotency intent, offsets, receipts, and manifest validation |
 | `append-proxy` | Axum HTTP server, S3 adapter, immutable segments, conditional manifest writes, snapshot reads, and benchmark binary |
+| `s3-proxy-client` | Pooled, streaming SigV4 client for native S3 REST requests |
 | `append-verification` | Production HTTP and S3 client verification with deterministic async scheduling and complete history checks |
 | `append-sim` | Controlled transition adapter calling the production planner and an independent history oracle |
 | `verification/` | Property contract, toolchain pin, reduced scenario, and retained evidence |
@@ -53,7 +54,7 @@ The [Cloudflare R2 experiment](docs/cloudflare-r2.md) runs the append API on Wor
 
 ## Native S3 API
 
-To use an AWS CLI or SDK, run the native S3 listener with `--s3-api-upstream ORIGIN`. It forwards the upstream S3 REST API and can stage uploads and cache object reads in RAM or on SSD. See [native S3 configuration](docs/s3-api.md) for authentication, launch commands and acknowledgment behavior.
+Run the native S3 listener with `--s3-api-upstream ORIGIN` and point a path-style AWS CLI, SDK, or the [Rust client](crates/s3-proxy-client/) at it. With a local storage tier, object reads can reuse bytes after live upstream validation. Opt-in response reuse also eliminates upstream calls for eligible GET, HEAD, and OPTIONS requests, including repeated listings, tags, versions, and ranges. Writes stream upstream and retain S3 acknowledgment semantics. [Gateway setup](docs/s3-api.md) · [Interactive simulator](https://s1liconcow.github.io/s3-append-proxy/)
 
 ## Append HTTP API
 

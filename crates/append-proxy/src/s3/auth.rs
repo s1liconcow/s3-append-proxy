@@ -1,12 +1,13 @@
 use super::{GatewayError, Request};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Uri};
 use chrono::Utc;
-use object_store::aws::AwsCredentialProvider;
+use object_store::aws::{AwsCredential, AwsCredentialProvider};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use s3s_sigv4::{
     calculate_signature, create_canonical_request, create_canonical_request_with_raw_uri_path,
     create_string_to_sign, AmzDate, AuthorizationV4, CredentialV4, Payload, PresignedUrlV4,
 };
+use std::sync::Arc;
 use subtle::ConstantTimeEq;
 
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
@@ -193,16 +194,19 @@ impl Signer {
         Ok(())
     }
 
-    pub(super) async fn sign(
+    pub(super) async fn credentials(&self) -> Result<Arc<AwsCredential>, GatewayError> {
+        self.upstream
+            .get_credential()
+            .await
+            .map_err(|_| GatewayError::Backend)
+    }
+
+    pub(super) fn sign(
         &self,
         req: &mut Request,
         authority: &str,
+        credential: &AwsCredential,
     ) -> Result<(), GatewayError> {
-        let credential = self
-            .upstream
-            .get_credential()
-            .await
-            .map_err(|_| GatewayError::Backend)?;
         let date_string = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
         let date = AmzDate::parse(&date_string).map_err(|_| GatewayError::Backend)?;
         let headers = req.headers_mut();

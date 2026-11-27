@@ -108,9 +108,11 @@ dependencies = [
  "chrono",
  "clap",
  "futures",
+ "hashlink",
  "hex",
  "http-body",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-rustls",
  "hyper-util",
@@ -120,9 +122,11 @@ dependencies = [
  "raft",
  "reqwest",
  "rusqlite",
+ "s3-proxy-client",
  "s3s-sigv4",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "slog",
  "subtle",
  "tempfile",
@@ -1877,6 +1881,26 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
+name = "s3-proxy-client"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "chrono",
+ "hex",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "percent-encoding",
+ "s3s-sigv4",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+]
 
 [[package]]
 name = "s3s-sigv4"

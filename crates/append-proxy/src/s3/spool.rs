@@ -1,10 +1,11 @@
-use axum::{body::Body, http::HeaderMap};
+use super::cache::{Key, Read, Reply};
+use axum::body::Body;
 use bytes::Bytes;
 use futures::stream;
+use hashlink::LinkedHashMap;
 use http_body::{Body as HttpBody, Frame};
 use http_body_util::{BodyExt, StreamBody};
 use std::{
-    collections::VecDeque,
     fs::File,
     io,
     ops::Range,
@@ -16,9 +17,10 @@ use std::{
     },
 };
 use tokio::io::AsyncWriteExt;
+use tokio::time::Instant;
 
 const READ_CHUNK: usize = 128 * 1024;
-const MAX_CACHED_OBJECTS: usize = 1024;
+const MAX_ENTRIES: usize = 1024;
 
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct Validator {
@@ -27,6 +29,7 @@ pub(super) struct Validator {
     pub(super) length: usize,
     pub(super) checksums: Vec<(String, String)>,
     pub(super) last_modified: Option<String>,
+    pub(super) encoding: Vec<axum::http::HeaderValue>,
 }
 
 impl Validator {
@@ -34,11 +37,12 @@ impl Validator {
         self.etag == live.etag
             && self.version == live.version
             && self.length == live.length
-            && self.checksums.iter().all(|(name, expected)| {
-                live.checksums
+            && self.encoding == live.encoding
+            && live.checksums.iter().all(|(name, actual)| {
+                self.checksums
                     .iter()
                     .find(|(other, _)| other == name)
-                    .is_none_or(|(_, actual)| actual == expected)
+                    .is_some_and(|(_, expected)| actual == expected)
             })
             && self
                 .last_modified
@@ -51,13 +55,49 @@ pub(super) struct LocalStorage {
     directory: Option<PathBuf>,
     max_bytes: usize,
     used: Arc<AtomicUsize>,
-    entries: Mutex<VecDeque<CacheEntry>>,
+    cache: Mutex<Cache>,
 }
 
-struct CacheEntry {
-    key: String,
-    validator: Validator,
-    body: Arc<Spool>,
+#[derive(Default)]
+struct Cache {
+    generation: u64,
+    mutations: usize,
+    entries: LinkedHashMap<EntryKey, Entry>,
+}
+
+#[derive(Eq, Hash, PartialEq)]
+enum EntryKey {
+    Object(Key),
+    Response(Key),
+}
+
+enum Entry {
+    Object(Validator, Arc<Spool>),
+    Response(u64, CachedReply),
+}
+
+#[derive(Clone)]
+pub(super) struct CachedReply {
+    pub(super) metadata: Reply,
+    pub(super) body: Arc<Spool>,
+    pub(super) range: Range<usize>,
+}
+
+pub(super) struct Mutation(Arc<LocalStorage>);
+
+impl Drop for Mutation {
+    fn drop(&mut self) {
+        self.0.lock().mutations -= 1;
+    }
+}
+
+impl Cache {
+    fn insert(&mut self, key: EntryKey, entry: Entry) {
+        self.entries.insert(key, entry);
+        if self.entries.len() > MAX_ENTRIES {
+            self.entries.pop_front();
+        }
+    }
 }
 
 struct Lease {
@@ -73,20 +113,20 @@ impl Drop for Lease {
 
 enum Storage {
     Memory(Bytes),
-    File(Arc<File>),
+    File(File),
 }
 
 pub(super) struct Spool {
     storage: Storage,
-    trailers: Option<HeaderMap>,
     lease: Lease,
 }
 
 pub(super) struct Writer {
+    owner: Arc<LocalStorage>,
     storage: WriteStorage,
     lease: Lease,
+    expected: Option<usize>,
     received: usize,
-    trailers: Option<HeaderMap>,
 }
 
 enum WriteStorage {
@@ -100,42 +140,92 @@ impl LocalStorage {
             directory,
             max_bytes,
             used: Arc::new(AtomicUsize::new(0)),
-            entries: Mutex::new(VecDeque::new()),
+            cache: Mutex::new(Cache::default()),
         }
     }
 
-    pub(super) fn lookup(&self, key: &str, validator: &Validator) -> Option<Arc<Spool>> {
-        let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
-        let position = entries
-            .iter()
-            .position(|entry| entry.key == key && entry.validator.matches(validator))?;
-        let entry = entries.remove(position)?;
-        let body = entry.body.clone();
-        entries.push_back(entry);
-        Some(body)
+    fn lock(&self) -> std::sync::MutexGuard<'_, Cache> {
+        self.cache.lock().unwrap_or_else(|err| err.into_inner())
     }
 
-    pub(super) fn remember(&self, key: String, validator: Validator, body: Arc<Spool>) {
-        if body.trailers.is_some() {
+    pub(super) fn lookup(&self, key: Key, validator: &Validator) -> Option<Arc<Spool>> {
+        let mut cache = self.lock();
+        let key = EntryKey::Object(key);
+        match cache.entries.get(&key) {
+            Some(Entry::Object(stored, body)) if stored.matches(validator) => {
+                let body = body.clone();
+                cache.entries.to_back(&key);
+                Some(body)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn remember(&self, key: Key, validator: Validator, body: Arc<Spool>) {
+        self.lock()
+            .insert(EntryKey::Object(key), Entry::Object(validator, body));
+    }
+
+    pub(super) fn begin_read(&self, key: Key) -> Option<(Read, Option<CachedReply>)> {
+        let mut cache = self.lock();
+        if cache.mutations != 0 {
+            return None;
+        }
+        let read = Read {
+            key,
+            generation: cache.generation,
+            started: Instant::now(),
+        };
+        let key = EntryKey::Response(key);
+        let reply = match cache.entries.get(&key) {
+            Some(Entry::Response(generation, reply))
+                if *generation == cache.generation && reply.metadata.fresh() =>
+            {
+                let reply = reply.clone();
+                cache.entries.to_back(&key);
+                Some(reply)
+            }
+            _ => {
+                cache.entries.remove(&key);
+                None
+            }
+        };
+        Some((read, reply))
+    }
+
+    pub(super) fn remember_reply(&self, read: Read, reply: CachedReply) {
+        if !reply.metadata.fresh() {
             return;
         }
-        let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
-        entries.retain(|entry| entry.key != key);
-        if entries.len() >= MAX_CACHED_OBJECTS {
-            entries.pop_front();
+        let mut cache = self.lock();
+        if cache.generation == read.generation && cache.mutations == 0 {
+            let key = EntryKey::Response(read.key);
+            if matches!(
+                cache.entries.get(&key),
+                Some(Entry::Response(generation, current))
+                    if *generation == read.generation && current.metadata.started > read.started
+            ) {
+                return;
+            }
+            cache.insert(key, Entry::Response(read.generation, reply));
         }
-        entries.push_back(CacheEntry {
-            key,
-            validator,
-            body,
-        });
     }
 
-    fn reserve(&self, bytes: usize) -> Option<Lease> {
+    pub(super) fn begin_mutation(self: &Arc<Self>) -> Mutation {
+        let mut cache = self.lock();
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.mutations += 1;
+        Mutation(self.clone())
+    }
+
+    fn reserve(&self, bytes: usize) -> Option<()> {
         if bytes > self.max_bytes {
             return None;
         }
-        let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+        if bytes == 0 {
+            return Some(());
+        }
+        let mut cache = self.lock();
         let available_before = self.max_bytes - bytes;
         loop {
             if self
@@ -145,19 +235,21 @@ impl LocalStorage {
                 })
                 .is_ok()
             {
-                return Some(Lease {
-                    bytes,
-                    used: self.used.clone(),
-                });
+                return Some(());
             }
-            entries.pop_front()?;
+            cache.entries.pop_front()?;
         }
     }
 
-    pub(super) async fn writer(&self, bytes: usize) -> Option<Writer> {
-        let lease = self.reserve(bytes)?;
+    pub(super) async fn writer(self: &Arc<Self>, expected: Option<usize>) -> Option<Writer> {
+        let bytes = expected.unwrap_or_default();
+        self.reserve(bytes)?;
+        let lease = Lease {
+            bytes,
+            used: self.used.clone(),
+        };
         let storage = match &self.directory {
-            Some(directory) => {
+            Some(directory) if expected != Some(0) => {
                 let directory = directory.clone();
                 // Unlinked temporary files release disk space on both normal
                 // eviction and process failure.
@@ -167,55 +259,61 @@ impl LocalStorage {
                     .ok()?;
                 WriteStorage::File(tokio::fs::File::from_std(file))
             }
-            None => {
+            _ => {
                 let mut memory = Vec::new();
                 memory.try_reserve_exact(bytes).ok()?;
                 WriteStorage::Memory(memory)
             }
         };
         Some(Writer {
+            owner: self.clone(),
             storage,
             lease,
+            expected,
             received: 0,
-            trailers: None,
         })
     }
 }
 
 impl Writer {
-    pub(super) async fn capture(mut self, mut body: Body) -> io::Result<Arc<Spool>> {
-        while let Some(frame) = body.frame().await {
-            self.record(&frame.map_err(io::Error::other)?).await?;
-        }
-        self.finish().await
-    }
-
-    pub(super) async fn record(&mut self, frame: &Frame<Bytes>) -> io::Result<()> {
+    async fn record(&mut self, frame: &Frame<Bytes>) -> io::Result<()> {
         if let Some(chunk) = frame.data_ref() {
-            if self.trailers.is_some() || chunk.len() > self.lease.bytes - self.received {
+            if self
+                .expected
+                .is_some_and(|size| chunk.len() > size - self.received)
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "incorrect body framing",
                 ));
+            }
+            if self.expected.is_none() {
+                let available = self.owner.max_bytes - self.received;
+                if chunk.len() > available || self.owner.reserve(chunk.len()).is_none() {
+                    return Err(io::Error::other("cache capacity exceeded"));
+                }
+                self.lease.bytes += chunk.len();
+                if let WriteStorage::Memory(bytes) = &mut self.storage {
+                    bytes
+                        .try_reserve_exact(chunk.len())
+                        .map_err(io::Error::other)?;
+                }
             }
             self.received += chunk.len();
             match &mut self.storage {
                 WriteStorage::Memory(bytes) => bytes.extend_from_slice(chunk),
                 WriteStorage::File(file) => file.write_all(chunk).await?,
             }
-        } else if let Some(trailers) = frame.trailers_ref() {
-            if self.trailers.replace(trailers.clone()).is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "duplicate body trailers",
-                ));
-            }
+        } else if frame.is_trailers() {
+            return Err(io::Error::other(
+                "bodies with trailers are streamed directly",
+            ));
         }
         Ok(())
     }
 
     pub(super) async fn finish(self) -> io::Result<Arc<Spool>> {
-        if self.lease.bytes != self.received {
+        if self.expected.is_some_and(|size| size != self.received) {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "incorrect body length",
@@ -225,51 +323,45 @@ impl Writer {
             WriteStorage::Memory(bytes) => Storage::Memory(bytes.into()),
             WriteStorage::File(mut file) => {
                 file.flush().await?;
-                Storage::File(Arc::new(file.into_std().await))
+                Storage::File(file.into_std().await)
             }
         };
         Ok(Arc::new(Spool {
             storage,
-            trailers: self.trailers,
             lease: self.lease,
         }))
     }
 }
 
-pub(super) fn populate_while_reading(
-    storage: Arc<LocalStorage>,
-    key: String,
-    validator: Validator,
+pub(super) fn capture_while_streaming(
     writer: Writer,
     body: Body,
+    complete: impl FnOnce(Arc<Spool>) + Send + 'static,
 ) -> Body {
-    let state = (body, Some((writer, key, validator)));
+    let state = (body, Some((writer, complete)));
     Body::new(StreamBody::new(stream::unfold(
         state,
-        move |(mut body, mut fill)| {
-            let storage = storage.clone();
-            async move {
-                let frame = body.frame().await;
-                match frame.as_ref() {
-                    Some(Ok(frame)) => {
-                        if let Some((writer, _, _)) = &mut fill {
-                            if writer.record(frame).await.is_err() {
-                                fill = None;
-                            }
-                        }
-                    }
-                    Some(Err(_)) => fill = None,
-                    _ => {}
-                }
-                if frame.is_none() || body.is_end_stream() {
-                    if let Some((writer, key, validator)) = fill.take() {
-                        if let Ok(captured) = writer.finish().await {
-                            storage.remember(key, validator, captured);
+        |(mut body, mut fill)| async move {
+            let frame = body.frame().await;
+            match frame.as_ref() {
+                Some(Ok(frame)) => {
+                    if let Some((writer, _)) = &mut fill {
+                        if writer.record(frame).await.is_err() {
+                            fill = None;
                         }
                     }
                 }
-                frame.map(|frame| (frame, (body, fill)))
+                Some(Err(_)) => fill = None,
+                _ => {}
             }
+            if frame.is_none() || body.is_end_stream() {
+                if let Some((writer, complete)) = fill.take() {
+                    if let Ok(captured) = writer.finish().await {
+                        complete(captured);
+                    }
+                }
+            }
+            frame.map(|frame| (frame, (body, fill)))
         },
     )))
 }
@@ -286,44 +378,40 @@ impl AsRef<[u8]> for MemoryChunk {
 }
 
 impl Spool {
-    pub(super) fn body(self: &Arc<Self>) -> Body {
-        self.read_range(0..self.lease.bytes)
+    pub(super) fn len(&self) -> usize {
+        self.lease.bytes
     }
 
     pub(super) fn read_range(self: &Arc<Self>, range: Range<usize>) -> Body {
+        if range.is_empty() {
+            return Body::empty();
+        }
+        if let Storage::Memory(data) = &self.storage {
+            return Body::from(Bytes::from_owner(MemoryChunk {
+                data: data.slice(range),
+                _spool: self.clone(),
+            }));
+        }
         let end = range.end;
         let stream = stream::try_unfold(
-            (self.clone(), range.start, false),
-            move |(spool, offset, sent_trailers)| async move {
+            (self.clone(), range.start),
+            move |(spool, offset)| async move {
                 if offset == end {
-                    return Ok::<_, io::Error>(match (&spool.trailers, sent_trailers) {
-                        (Some(trailers), false) => {
-                            Some((Frame::trailers(trailers.clone()), (spool, offset, true)))
-                        }
-                        _ => None,
-                    });
+                    return Ok::<_, io::Error>(None);
                 }
-                let length = match &spool.storage {
-                    Storage::Memory(_) => end - offset,
-                    Storage::File(_) => READ_CHUNK.min(end - offset),
-                };
-                let chunk = match &spool.storage {
-                    Storage::Memory(data) => Bytes::from_owner(MemoryChunk {
-                        data: data.slice(offset..offset + length),
-                        _spool: spool.clone(),
-                    }),
-                    Storage::File(file) => {
-                        let file = file.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let mut data = vec![0; length];
-                            file.read_exact_at(&mut data, offset as u64)?;
-                            Ok::<_, io::Error>(Bytes::from(data))
-                        })
-                        .await
-                        .map_err(io::Error::other)??
-                    }
-                };
-                Ok(Some((Frame::data(chunk), (spool, offset + length, false))))
+                let length = READ_CHUNK.min(end - offset);
+                let pinned = spool.clone();
+                let chunk = tokio::task::spawn_blocking(move || {
+                    let Storage::File(file) = &pinned.storage else {
+                        unreachable!("SSD spool")
+                    };
+                    let mut data = vec![0; length];
+                    file.read_exact_at(&mut data, offset as u64)?;
+                    Ok::<_, io::Error>(Bytes::from(data))
+                })
+                .await
+                .map_err(io::Error::other)??;
+                Ok(Some((Frame::data(chunk), (spool, offset + length))))
             },
         );
         Body::new(StreamBody::new(stream))

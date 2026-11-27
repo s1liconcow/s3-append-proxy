@@ -1,5 +1,6 @@
-//! Native S3 REST forwarding with bounded local payload staging.
+//! Native S3 REST forwarding with bounded local caching.
 mod auth;
+mod cache;
 mod spool;
 
 use anyhow::{ensure, Result};
@@ -18,7 +19,7 @@ use hyper_util::{
     rt::TokioExecutor,
 };
 use object_store::aws::AmazonS3Builder;
-use spool::{populate_while_reading, LocalStorage, Validator};
+use spool::{capture_while_streaming, CachedReply, LocalStorage, Mutation, Spool, Validator};
 use std::{
     ops::Range,
     path::PathBuf,
@@ -27,11 +28,10 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
 const UPSTREAM_HEADERS: Duration = Duration::from_secs(120);
-const STAGE_DEADLINE: Duration = Duration::from_secs(60);
 
 pub enum StorageTier {
     Memory,
@@ -54,10 +54,17 @@ struct Gateway {
     client: Client<HttpsConnector<HttpConnector>, Body>,
     signer: Option<Signer>,
     storage: Option<Arc<LocalStorage>>,
+    cache_ttl: Duration,
     permits: Arc<Semaphore>,
 }
 
 pub async fn router(config: GatewayConfig) -> Result<Router> {
+    router_with_cache(config, Duration::ZERO).await
+}
+
+/// Enable bounded response reuse for a single gateway signing principal.
+/// A zero TTL still allows object data reuse after a live upstream response.
+pub async fn router_with_cache(config: GatewayConfig, cache_ttl: Duration) -> Result<Router> {
     let origin = &config.upstream;
     ensure!(
         (origin.scheme_str() == Some("https")
@@ -80,6 +87,10 @@ pub async fn router(config: GatewayConfig) -> Result<Router> {
             "local-state-bytes for the S3 API must be between 1 byte and 512 MiB"
         );
     }
+    ensure!(
+        cache_ttl.is_zero() || (config.frontend_credentials.is_some() && config.storage.is_some()),
+        "a positive S3 cache TTL requires gateway credentials and a local storage tier"
+    );
     let signer = config
         .frontend_credentials
         .map(|(access_key, secret_key)| -> Result<_> {
@@ -121,6 +132,7 @@ pub async fn router(config: GatewayConfig) -> Result<Router> {
     };
     let mut http = HttpConnector::new();
     http.enforce_http(false);
+    http.set_nodelay(true);
     http.set_connect_timeout(Some(Duration::from_secs(5)));
     let connector = HttpsConnectorBuilder::new()
         .with_native_roots()?
@@ -135,6 +147,7 @@ pub async fn router(config: GatewayConfig) -> Result<Router> {
         client,
         signer,
         storage: storage.map(Arc::new),
+        cache_ttl,
         permits: Arc::new(Semaphore::new(config.max_inflight)),
     });
     // Every path and query goes through this handler, including API operations
@@ -151,11 +164,13 @@ async fn handle(
         .clone()
         .try_acquire_owned()
         .map_err(|_| GatewayError::Busy)?;
-    let response = gateway.forward(request).await?;
+    let (response, mutation) = gateway.forward(request).await?;
     Ok(response.map(|body| {
+        let mutation = mutation.filter(|_| !body.is_end_stream());
         Body::new(AdmittedBody {
             body,
             _permit: permit,
+            mutation,
         })
     }))
 }
@@ -163,6 +178,7 @@ async fn handle(
 struct AdmittedBody {
     body: Body,
     _permit: OwnedSemaphorePermit,
+    mutation: Option<Mutation>,
 }
 
 impl HttpBody for AdmittedBody {
@@ -172,7 +188,11 @@ impl HttpBody for AdmittedBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        Pin::new(&mut self.body).poll_frame(cx)
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        if matches!(frame, Poll::Ready(None | Some(Err(_)))) || self.body.is_end_stream() {
+            self.mutation.take();
+        }
+        frame
     }
     fn is_end_stream(&self) -> bool {
         self.body.is_end_stream()
@@ -183,7 +203,10 @@ impl HttpBody for AdmittedBody {
 }
 
 impl Gateway {
-    async fn forward(&self, mut request: Request) -> Result<Response, GatewayError> {
+    async fn forward(
+        &self,
+        mut request: Request,
+    ) -> Result<(Response, Option<Mutation>), GatewayError> {
         if matches!(*request.method(), Method::CONNECT | Method::TRACE) {
             return Err(GatewayError::Invalid);
         }
@@ -202,46 +225,43 @@ impl Gateway {
             })
         });
         strip_hop_by_hop(request.headers_mut());
-        if let Some(signer) = &self.signer {
+        let signing = if let Some(signer) = &self.signer {
             signer.authenticate(&mut request)?;
-        }
-        let read_key = self
-            .storage
-            .as_ref()
-            .and(plain_object(&request, Method::GET));
-        let put_key = self
-            .storage
-            .as_ref()
-            .and(plain_object(&request, Method::PUT));
-        let staged = if let Some(storage) = self
-            .storage
-            .as_ref()
-            .filter(|_| request.method() == Method::PUT)
-        {
-            if let Some(size) = length(request.headers()) {
-                if let Some(writer) = storage.writer(size).await {
-                    let input = std::mem::replace(request.body_mut(), Body::empty());
-                    let body = timeout(STAGE_DEADLINE, writer.capture(input))
-                        .await
-                        .map_err(|_| GatewayError::Timeout)?
-                        .map_err(|_| GatewayError::InvalidBody)?;
-                    *request.body_mut() = body.body();
-                    Some((body, size))
-                } else {
-                    None
+            Some((signer, signer.credentials().await?))
+        } else {
+            None
+        };
+        let storage = self.storage.as_ref();
+        let method = request.method().clone();
+        let read = if !self.cache_ttl.is_zero() && cache::can_replay(&request, accepts_trailers) {
+            let (storage, (_, credentials)) = storage.zip(signing.as_ref()).unwrap();
+            match storage.begin_read(cache::reply_key(&request, credentials)) {
+                Some((_, Some(hit))) => {
+                    let body = hit.body.read_range(hit.range);
+                    return Ok((hit.metadata.serve(body), None));
                 }
-            } else {
-                None
+                Some((read, None)) => Some(read),
+                None => None,
             }
         } else {
             None
         };
+        let read_key = storage
+            .filter(|_| !accepts_trailers)
+            .and_then(|_| object_key(&request, Method::GET));
+        let upload =
+            match storage.and_then(|storage| Some((storage, object_key(&request, Method::PUT)?))) {
+                Some((storage, key)) => prepare_upload(storage, key, &mut request).await,
+                None => None,
+            };
 
         let upstream_uri = target_uri(&self.upstream, request.uri())?;
-        if let Some(signer) = &self.signer {
-            signer
-                .sign(&mut request, self.upstream.authority().unwrap().as_str())
-                .await?;
+        if let Some((signer, credential)) = signing {
+            signer.sign(
+                &mut request,
+                self.upstream.authority().unwrap().as_str(),
+                &credential,
+            )?;
         }
         if accepts_trailers {
             request
@@ -253,6 +273,11 @@ impl Gateway {
         }
         *request.uri_mut() = upstream_uri;
         *request.version_mut() = Version::HTTP_11;
+        // Other methods can change data, listings, or authorization. Fence
+        // them from the moment they are sent until the response body ends.
+        let mutation = storage
+            .filter(|_| !self.cache_ttl.is_zero() && !cache::is_read(&method))
+            .map(|storage| storage.begin_mutation());
         let response = timeout(UPSTREAM_HEADERS, self.client.request(request))
             .await
             .map_err(|_| GatewayError::Timeout)?
@@ -260,48 +285,135 @@ impl Gateway {
         let (mut parts, incoming) = response.into_parts();
         strip_hop_by_hop(&mut parts.headers);
         let body = Body::new(incoming);
-        let Some(storage) = &self.storage else {
-            return Ok(Response::from_parts(parts, body));
+        let Some(storage) = storage else {
+            return Ok((Response::from_parts(parts, body), mutation));
         };
 
-        if parts.status == StatusCode::OK {
-            if let (Some(key), Some((staged, size))) = (put_key, staged) {
-                if let Some(validator) = validator(&parts.headers, size) {
-                    storage.remember(key, validator, staged);
+        if let (StatusCode::OK, Some(upload)) = (parts.status, upload) {
+            upload.remember(storage, &parts.headers);
+        }
+        let replay = read.and_then(|read| {
+            let metadata =
+                cache::Reply::new(parts.status, &parts.headers, read.started, self.cache_ttl)?;
+            Some((read, metadata))
+        });
+        let object = read_key
+            .zip(validated_range(parts.status, &parts.headers))
+            .and_then(|(key, (size, range))| Some((key, validator(&parts.headers, size)?, range)));
+        if let Some((key, validator, range)) = &object {
+            if let Some(cached) = storage.lookup(*key, validator) {
+                if let Some((read, metadata)) = replay {
+                    storage.remember_reply(
+                        read,
+                        CachedReply {
+                            metadata,
+                            body: cached.clone(),
+                            range: range.clone(),
+                        },
+                    );
                 }
+                parts
+                    .headers
+                    .insert("x-append-cache", HeaderValue::from_static("HIT"));
+                return Ok((
+                    Response::from_parts(parts, cached.read_range(range.clone())),
+                    mutation,
+                ));
             }
         }
-        if let Some(key) = read_key {
-            if let Some((size, range)) = validated_range(parts.status, &parts.headers) {
-                if let Some(validator) = validator(&parts.headers, size) {
-                    if let Some(cached) = storage.lookup(&key, &validator) {
-                        // The current upstream response determines authorization,
-                        // status, metadata, and representation before a hit.
-                        parts
-                            .headers
-                            .insert("x-append-cache", HeaderValue::from_static("HIT"));
-                        return Ok(Response::from_parts(parts, cached.read_range(range)));
-                    }
-                    if parts.status == StatusCode::OK {
-                        if let Some(writer) = storage.writer(size).await {
-                            parts
-                                .headers
-                                .insert("x-append-cache", HeaderValue::from_static("MISS"));
-                            let stream = populate_while_reading(
-                                storage.clone(),
-                                key,
-                                validator,
-                                writer,
-                                body,
-                            );
-                            return Ok(Response::from_parts(parts, stream));
-                        }
-                    }
-                }
-            }
+        let object = object
+            .filter(|_| parts.status == StatusCode::OK)
+            .map(|(key, validator, _)| (key, validator));
+        if replay.is_none() && object.is_none() {
+            return Ok((Response::from_parts(parts, body), mutation));
         }
-        Ok(Response::from_parts(parts, body))
+        let expected = if method == Method::HEAD
+            || matches!(
+                parts.status,
+                StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
+            ) {
+            Some(0)
+        } else {
+            length(&parts.headers)
+        };
+        let Some(writer) = storage.writer(expected).await else {
+            return Ok((Response::from_parts(parts, body), mutation));
+        };
+        let storage = storage.clone();
+        let complete = move |captured: Arc<Spool>| {
+            if let Some((key, validator)) = object {
+                storage.remember(key, validator, captured.clone());
+            }
+            if let Some((read, metadata)) = replay {
+                storage.remember_reply(
+                    read,
+                    CachedReply {
+                        metadata,
+                        range: 0..captured.len(),
+                        body: captured,
+                    },
+                );
+            }
+        };
+        let body = if body.is_end_stream() {
+            if let Ok(captured) = writer.finish().await {
+                complete(captured);
+            }
+            body
+        } else {
+            capture_while_streaming(writer, body, complete)
+        };
+        parts
+            .headers
+            .insert("x-append-cache", HeaderValue::from_static("MISS"));
+        Ok((Response::from_parts(parts, body), mutation))
     }
+}
+
+struct Upload {
+    key: cache::Key,
+    encoding: Vec<HeaderValue>,
+    captured: oneshot::Receiver<Arc<Spool>>,
+}
+
+impl Upload {
+    fn remember(mut self, storage: &LocalStorage, headers: &HeaderMap) {
+        if let Ok(body) = self.captured.try_recv() {
+            if let Some(mut validator) = validator(headers, body.len()) {
+                validator.encoding = self.encoding;
+                storage.remember(self.key, validator, body);
+            }
+        }
+    }
+}
+
+async fn prepare_upload(
+    storage: &Arc<LocalStorage>,
+    key: cache::Key,
+    request: &mut Request,
+) -> Option<Upload> {
+    let size = length(request.headers())?;
+    let writer = storage.writer(Some(size)).await?;
+    let (send, captured) = oneshot::channel();
+    let encoding = request
+        .headers()
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .cloned()
+        .collect();
+    if request.body().is_end_stream() {
+        send.send(writer.finish().await.ok()?).ok()?;
+    } else {
+        let body = std::mem::replace(request.body_mut(), Body::empty());
+        *request.body_mut() = capture_while_streaming(writer, body, move |captured| {
+            let _ = send.send(captured);
+        });
+    }
+    Some(Upload {
+        key,
+        encoding,
+        captured,
+    })
 }
 
 fn length(headers: &HeaderMap) -> Option<usize> {
@@ -359,39 +471,48 @@ fn validator(headers: &HeaderMap, length: usize) -> Option<Validator> {
             })
             .collect(),
         last_modified: value("last-modified"),
+        encoding: headers
+            .get_all(header::CONTENT_ENCODING)
+            .iter()
+            .cloned()
+            .collect(),
     })
 }
 
-fn plain_object(request: &Request, method: Method) -> Option<String> {
+fn object_key(request: &Request, method: Method) -> Option<cache::Key> {
     if *request.method() != method {
-        return None;
-    }
-    // AWS SDKs sometimes add an operation identifier to the query. Keep all
-    // other query variants, including versions and subresources, transparent.
-    let permitted_query = if method == Method::GET {
-        "x-id=GetObject"
-    } else {
-        "x-id=PutObject"
-    };
-    if request
-        .uri()
-        .query()
-        .is_some_and(|query| query != permitted_query)
-    {
         return None;
     }
     let (bucket, key) = request.uri().path().strip_prefix('/')?.split_once('/')?;
     if bucket.is_empty() || key.is_empty() {
         return None;
     }
+    let mut version = "";
+    if let Some(query) = request.uri().query() {
+        let operation = if method == Method::GET {
+            "x-id=GetObject"
+        } else {
+            "x-id=PutObject"
+        };
+        let mut found_operation = false;
+        for part in query.split('&') {
+            if part == operation && !found_operation {
+                found_operation = true;
+            } else if method == Method::GET && part.starts_with("versionId=") && version.is_empty()
+            {
+                version = part;
+            } else {
+                return None;
+            }
+        }
+    }
     let headers = request.headers();
     if headers.keys().any(|name| {
         let name = name.as_str();
-        name.starts_with("if-")
-            || name.starts_with("x-amz-server-side-encryption-customer-")
+        name.starts_with("x-amz-server-side-encryption-customer-")
             || matches!(
                 name,
-                "trailer" | "x-amz-write-offset-bytes" | "x-amz-copy-source"
+                "trailer" | "x-amz-trailer" | "x-amz-write-offset-bytes" | "x-amz-copy-source"
             )
     }) {
         return None;
@@ -401,8 +522,7 @@ fn plain_object(request: &Request, method: Method) -> Option<String> {
     {
         return None;
     }
-    let host = headers.get(header::HOST)?.to_str().ok()?;
-    Some(format!("{host}\0{}", request.uri().path()))
+    cache::object_key(request, version)
 }
 
 fn aws_encoded(headers: &HeaderMap) -> bool {
@@ -447,7 +567,6 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
 
 enum GatewayError {
     Invalid,
-    InvalidBody,
     Signature,
     Expired,
     WireSignature,
@@ -463,11 +582,6 @@ impl IntoResponse for GatewayError {
                 StatusCode::BAD_REQUEST,
                 "InvalidRequest",
                 "Invalid S3 request",
-            ),
-            Self::InvalidBody => (
-                StatusCode::BAD_REQUEST,
-                "IncompleteBody",
-                "The request body could not be staged",
             ),
             Self::Signature => (
                 StatusCode::FORBIDDEN,
