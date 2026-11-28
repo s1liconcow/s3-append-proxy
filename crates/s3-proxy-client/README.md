@@ -40,3 +40,5 @@ async fn list() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 `get`, `head`, `get_range`, and `put_bytes` build path-style object requests. `put_bytes` signs a SHA-256 digest and sends the supplied shared buffer. For large bodies, pass an HTTP body to `execute` and consume successful downloads as frames. The raw API signs the encoded target and supplied operation headers. It uses `UNSIGNED-PAYLOAD` for streaming uploads without a supplied hash. The caller handles S3 response codes, XML, retries, and response body deadlines. Plain HTTP requires explicit `.allow_http(true)`.
+
+When [gateway writeback](../../docs/s3-api.md#durable-writeback) is enabled, a successful PUT with `X-Append-Writeback: pending` is durable on the gateway SSD. The upload is still queued for S3. GET and HEAD can return that pending object with its local ETag until the upload completes.

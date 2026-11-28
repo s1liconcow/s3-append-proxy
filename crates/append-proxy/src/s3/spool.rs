@@ -100,7 +100,7 @@ impl Cache {
     }
 }
 
-struct Lease {
+pub(super) struct Lease {
     bytes: usize,
     used: Arc<AtomicUsize>,
 }
@@ -241,13 +241,17 @@ impl LocalStorage {
         }
     }
 
-    pub(super) async fn writer(self: &Arc<Self>, expected: Option<usize>) -> Option<Writer> {
-        let bytes = expected.unwrap_or_default();
+    pub(super) fn reserve_lease(&self, bytes: usize) -> Option<Lease> {
         self.reserve(bytes)?;
-        let lease = Lease {
+        Some(Lease {
             bytes,
             used: self.used.clone(),
-        };
+        })
+    }
+
+    pub(super) async fn writer(self: &Arc<Self>, expected: Option<usize>) -> Option<Writer> {
+        let bytes = expected.unwrap_or_default();
+        let lease = self.reserve_lease(bytes)?;
         let storage = match &self.directory {
             Some(directory) if expected != Some(0) => {
                 let directory = directory.clone();
@@ -392,28 +396,38 @@ impl Spool {
                 _spool: self.clone(),
             }));
         }
-        let end = range.end;
-        let stream = stream::try_unfold(
-            (self.clone(), range.start),
-            move |(spool, offset)| async move {
-                if offset == end {
-                    return Ok::<_, io::Error>(None);
-                }
-                let length = READ_CHUNK.min(end - offset);
-                let pinned = spool.clone();
-                let chunk = tokio::task::spawn_blocking(move || {
-                    let Storage::File(file) = &pinned.storage else {
-                        unreachable!("SSD spool")
-                    };
-                    let mut data = vec![0; length];
-                    file.read_exact_at(&mut data, offset as u64)?;
-                    Ok::<_, io::Error>(Bytes::from(data))
-                })
-                .await
-                .map_err(io::Error::other)??;
-                Ok(Some((Frame::data(chunk), (spool, offset + length))))
-            },
-        );
-        Body::new(StreamBody::new(stream))
+        read_file_range(self.clone(), range, |spool| {
+            let Storage::File(file) = &spool.storage else {
+                unreachable!("SSD spool")
+            };
+            file
+        })
     }
+}
+
+pub(super) fn read_file_range<T: Send + Sync + 'static>(
+    owner: Arc<T>,
+    range: Range<usize>,
+    file: fn(&T) -> &File,
+) -> Body {
+    if range.is_empty() {
+        return Body::empty();
+    }
+    let end = range.end;
+    let stream = stream::try_unfold((owner, range.start), move |(owner, offset)| async move {
+        if offset == end {
+            return Ok::<_, io::Error>(None);
+        }
+        let length = READ_CHUNK.min(end - offset);
+        let pinned = owner.clone();
+        let chunk = tokio::task::spawn_blocking(move || {
+            let mut data = vec![0; length];
+            file(&pinned).read_exact_at(&mut data, offset as u64)?;
+            Ok::<_, io::Error>(Bytes::from(data))
+        })
+        .await
+        .map_err(io::Error::other)??;
+        Ok(Some((Frame::data(chunk), (owner, offset + length))))
+    });
+    Body::new(StreamBody::new(stream))
 }

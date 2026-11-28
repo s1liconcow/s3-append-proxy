@@ -103,6 +103,7 @@ dependencies = [
  "anyhow",
  "append-core",
  "axum",
+ "base64 0.22.1",
  "bincode",
  "bytes",
  "chrono",

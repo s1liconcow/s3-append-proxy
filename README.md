@@ -54,7 +54,7 @@ The [Cloudflare R2 experiment](docs/cloudflare-r2.md) runs the append API on Wor
 
 ## Native S3 API
 
-Run the native S3 listener with `--s3-api-upstream ORIGIN` and point a path-style AWS CLI, SDK, or the [Rust client](crates/s3-proxy-client/) at it. With a local storage tier, object reads can reuse bytes after live upstream validation. Opt-in response reuse also eliminates upstream calls for eligible GET, HEAD, and OPTIONS requests, including repeated listings, tags, versions, and ranges. Writes stream upstream and retain S3 acknowledgment semantics. [Gateway setup](docs/s3-api.md) · [Interactive simulator](https://s1liconcow.github.io/s3-append-proxy/)
+Run the native S3 listener with `--s3-api-upstream ORIGIN` and point a path-style AWS CLI, SDK, or the [Rust client](crates/s3-proxy-client/) at it. A local tier can reuse object bytes after live upstream validation. Opt-in response reuse eliminates upstream calls for eligible GET, HEAD, and OPTIONS requests. Writes acknowledge after S3 accepts them by default. Select `--s3-writeback-bucket BUCKET` with an SSD directory to acknowledge eligible PUTs after durable local staging and upload them in the background. [Gateway setup](docs/s3-api.md) · [Interactive simulator](https://s1liconcow.github.io/s3-append-proxy/)
 
 ## Append HTTP API
 

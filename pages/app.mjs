@@ -6,10 +6,12 @@ for (const [id, { label }] of Object.entries(scenarios)) {
   scenario.add(new Option(label, id));
 }
 const mode = $("mode");
+const writeMode = $("write-mode");
 const ttl = $("ttl");
 const rtt = $("rtt");
 const capacity = $("capacity");
 mode.value = defaults.mode;
+writeMode.value = defaults.writeMode;
 ttl.value = defaults.ttlMs;
 rtt.value = defaults.originMs;
 capacity.value = defaults.capacityMiB;
@@ -20,6 +22,9 @@ const routes = {
   local: "Local reply",
   write: "S3 acknowledgment",
   direct: "Outside gateway",
+  "staged-write": "SSD acknowledgment",
+  "staged-read": "Pending SSD data",
+  retry: "Retry after drain",
 };
 const milliseconds = (number) => `${Math.round(number)} ms`;
 const payload = (bytes) => {
@@ -32,6 +37,7 @@ const set = (id, content) => { $(id).textContent = content; };
 function render() {
   const settings = {
     mode: mode.value,
+    writeMode: writeMode.value,
     ttlMs: Number(ttl.value),
     originMs: Number(rtt.value),
     capacityMiB: Number(capacity.value),
@@ -51,8 +57,9 @@ function render() {
   set("calls-baseline", `Live validation · ${baseline.calls} calls`);
   set("bytes-baseline", `Live validation · ${payload(baseline.bytes)}`);
   set("median-baseline", `Live validation · ${milliseconds(baseline.median)}`);
+  document.querySelector(".writeback-legend").hidden = settings.writeMode !== "writeback";
 
-  const end = Math.max(...rows.map((row) => row.end)) * 1.015;
+  const end = Math.max(...rows.map((row) => Math.max(row.end, row.archivedAt ?? 0))) * 1.015;
   const timeline = $("timeline");
   timeline.replaceChildren(...rows.map((row) => {
     const tr = document.createElement("tr");
@@ -73,7 +80,11 @@ function render() {
     route.textContent = routes[row.route];
     const revision = document.createElement("small");
     revision.className = "revision";
-    revision.textContent = row.status ? `HTTP ${row.status} · ${row.revision}` : `S3 commits ${row.revision}`;
+    revision.textContent = row.revision && row.status ? `HTTP ${row.status} · ${row.revision}`
+      : row.status ? `HTTP ${row.status}` : `S3 commits ${row.revision}`;
+    if (row.archivedAt !== undefined) {
+      revision.textContent += ` · S3 at +${milliseconds(row.archivedAt)}`;
+    }
     result.append(route, revision);
     const trackCell = tr.insertCell();
     trackCell.className = "track-cell";
@@ -84,6 +95,13 @@ function render() {
     bar.className = "trace-bar";
     bar.style.left = `${row.at / end * 100}%`;
     bar.style.width = `${(row.end - row.at) / end * 100}%`;
+    if (row.uploadAt !== undefined) {
+      const background = document.createElement("span");
+      background.className = "trace-bar background-upload";
+      background.style.left = `${row.uploadAt / end * 100}%`;
+      background.style.width = `${(row.archivedAt - row.uploadAt) / end * 100}%`;
+      track.append(background);
+    }
     track.append(bar);
     trackCell.append(track);
     const duration = tr.insertCell();

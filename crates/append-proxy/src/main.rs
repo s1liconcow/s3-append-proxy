@@ -43,6 +43,16 @@ struct Args {
         help = "Reuse authenticated S3 read responses for up to this many milliseconds"
     )]
     s3_cache_ttl_ms: u32,
+    #[arg(
+        long,
+        env = "APPEND_S3_WRITEBACK_BUCKET",
+        value_name = "BUCKET",
+        requires = "s3_api_upstream",
+        requires = "ssd_dir",
+        requires = "s3_api_key",
+        help = "Acknowledge eligible PUTs to this unversioned bucket after durable SSD staging"
+    )]
+    s3_writeback_bucket: Option<String>,
     #[arg(long, default_value = "127.0.0.1:8787")]
     listen: SocketAddr,
     #[arg(
@@ -125,7 +135,7 @@ async fn main() -> anyhow::Result<()> {
                 (false, Some(directory)) => Some(s3::StorageTier::Ssd(directory)),
                 (false, None) => None,
             };
-            s3::router_with_cache(
+            s3::router_with_options(
                 s3::GatewayConfig {
                     upstream,
                     region: args.region,
@@ -135,7 +145,10 @@ async fn main() -> anyhow::Result<()> {
                     max_inflight: args.max_inflight,
                     allow_http: args.allow_http,
                 },
-                Duration::from_millis(args.s3_cache_ttl_ms.into()),
+                s3::GatewayOptions {
+                    cache_ttl: Duration::from_millis(args.s3_cache_ttl_ms.into()),
+                    writeback_bucket: args.s3_writeback_bucket,
+                },
             )
             .await?
         }

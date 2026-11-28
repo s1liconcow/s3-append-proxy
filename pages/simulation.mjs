@@ -5,12 +5,15 @@ const listing = "/demo?list-type=2";
 
 export const defaults = {
   mode: "replay",
+  writeMode: "through",
   ttlMs: 1200,
   originMs: 48,
   capacityMiB: 4,
 };
 
-export const timing = { originMiBps: 20, clientMiBps: 200, localMiBps: 300, clientMs: 3 };
+export const timing = {
+  originMiBps: 20, clientMiBps: 200, localMiBps: 300, clientMs: 3, journalMs: 2, retireMs: 1,
+};
 
 const get = (at, target = object, options = {}) => ({ at, method: "GET", target, ...options });
 const head = (at) => ({ at, method: "HEAD", target: object });
@@ -28,10 +31,10 @@ export const scenarios = {
   },
   write: {
     label: "Write during a read",
-    description: "A PUT starts while a large GET can still be streaming. Watch the next GET and listing observe the new revision.",
+    description: "A PUT overlaps a large GET. Switch the write policy to compare S3 acknowledgment with SSD acknowledgment and see what later reads observe.",
     requests: () => [
       get(0, listing), get(170, listing), get(270), put(335, 256 * KiB),
-      get(350, listing), get(590), get(780), get(925, listing), get(1100, listing),
+      get(350, listing), get(375), get(590), get(780), get(925, listing), get(1100, listing),
     ],
   },
   external: {
@@ -85,6 +88,7 @@ export function simulate(scenario, options = {}) {
   const events = [];
   const entries = new Map();
   const spools = new Set();
+  const journal = [];
   const rows = [];
   let epoch = 0;
   let mutations = 0;
@@ -134,6 +138,31 @@ export function simulate(scenario, options = {}) {
     if (entries.size > 1024) entries.delete(entries.keys().next().value);
   }
 
+  function drain(at) {
+    const entry = journal[0];
+    if (!entry) return;
+    const { job, row, spool } = entry;
+    row.uploadAt = at;
+    row.archivedAt = at + settings.originMs + upstreamTransfer(job.bytes);
+    row.originCalls = 1;
+    row.originBytes = job.bytes;
+    after(row.archivedAt, () => {
+      origin.set(job.target, { bytes: job.bytes, revision: job.commit });
+    });
+    after(row.archivedAt + timing.retireMs, () => {
+      epoch++;
+      spool.pins--;
+      journal.shift();
+      drain(row.archivedAt + timing.retireMs);
+    });
+  }
+
+  function retry(row, start) {
+    Object.assign(row, {
+      route: "retry", originCalls: 0, status: 503, end: start + timing.clientMs / 2,
+    });
+  }
+
   for (const job of jobs) {
     after(job.at, () => {
       const { at, method, target, range } = job;
@@ -146,6 +175,30 @@ export function simulate(scenario, options = {}) {
       rows.push(row);
       const start = at + timing.clientMs / 2;
       if (method === "PUT") {
+        const recordSize = job.bytes + 36 + JSON.stringify({
+          target, headers: [], length: job.bytes, sha256: "0".repeat(64),
+        }).length;
+        if (settings.writeMode === "writeback" && recordSize <= capacity) {
+          const spool = reserve(recordSize);
+          if (!spool) {
+            retry(row, start);
+            return;
+          }
+          const accepted = start + localTransfer(job.bytes) + timing.journalMs;
+          Object.assign(row, {
+            route: "staged-write", status: 200, revision: job.commit, end: accepted + timing.clientMs / 2,
+          });
+          after(accepted, () => {
+            epoch++;
+            journal.push({ job, row, spool });
+            if (journal.length === 1) drain(accepted);
+          });
+          return;
+        }
+        if (journal.length > 0) {
+          retry(row, start);
+          return;
+        }
         epoch++;
         mutations++;
         const spool = reserve(job.bytes);
@@ -163,6 +216,24 @@ export function simulate(scenario, options = {}) {
           }
           mutations--;
         });
+        return;
+      }
+      const pending = journal.findLast((entry) => entry.job.target === target);
+      if (pending) {
+        const bytes = method === "HEAD" ? 0 : range ? Math.min(range[1], pending.job.bytes) - range[0] : pending.job.bytes;
+        Object.assign(row, {
+          route: "staged-read",
+          originCalls: 0,
+          status: range ? 206 : 200,
+          revision: pending.job.commit,
+          end: start + localTransfer(bytes) + timing.clientMs / 2,
+        });
+        pending.spool.pins++;
+        after(row.end, () => { pending.spool.pins--; });
+        return;
+      }
+      if (journal.length > 0 && target.includes("?")) {
+        retry(row, start);
         return;
       }
       const canValidate = method === "GET" && (target === object || target.includes("?versionId=") || !target.includes("?"));
@@ -224,7 +295,8 @@ export function simulate(scenario, options = {}) {
     events.shift().run();
   }
   const requests = rows.filter((row) => row.route !== "direct");
-  const elapsed = requests.map((row) => row.end - row.at).sort((a, b) => a - b);
+  const elapsed = requests.filter((row) => row.status < 400)
+    .map((row) => row.end - row.at).sort((a, b) => a - b);
   const middle = Math.floor(elapsed.length / 2);
   const median = elapsed.length % 2 ? elapsed[middle] : (elapsed[middle - 1] + elapsed[middle]) / 2;
   return {
@@ -232,7 +304,7 @@ export function simulate(scenario, options = {}) {
     stats: {
       calls: requests.reduce((sum, row) => sum + row.originCalls, 0),
       bytes: requests.reduce((sum, row) => sum + row.originBytes, 0),
-      local: requests.filter((row) => row.route === "local").length,
+      local: requests.filter((row) => row.route === "local" || row.route === "staged-read").length,
       median,
     },
   };

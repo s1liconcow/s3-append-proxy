@@ -431,6 +431,15 @@ async fn signed_proxy(
     ttl_ms: u32,
     capacity: usize,
 ) -> (tokio::process::Child, SocketAddr) {
+    signed_proxy_with(upstream, ttl_ms, capacity, &["--memory"]).await
+}
+
+async fn signed_proxy_with(
+    upstream: &Server,
+    ttl_ms: u32,
+    capacity: usize,
+    storage: &[&str],
+) -> (tokio::process::Child, SocketAddr) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);
@@ -451,8 +460,8 @@ async fn signed_proxy(
             "us-east-1",
             "--listen",
             &address.to_string(),
-            "--memory",
         ])
+        .args(storage)
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -870,4 +879,365 @@ async fn cacheable_put_streams_before_the_upload_finishes() {
     finish.notify_one();
     let result = response.await.unwrap().unwrap();
     assert_eq!(result.status(), StatusCode::OK);
+}
+
+#[derive(Default)]
+struct WritebackOrigin {
+    offline: AtomicBool,
+    lose_reply: AtomicBool,
+    commits: Mutex<Vec<Bytes>>,
+}
+
+async fn writeback_origin(
+    State(origin): State<Arc<WritebackOrigin>>,
+    request: Request,
+) -> Response {
+    if origin.offline.load(Ordering::Acquire) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "<Error><Code>SlowDown</Code></Error>",
+        )
+            .into_response();
+    }
+    let (parts, body) = request.into_parts();
+    match (parts.method, parts.uri.query()) {
+        (Method::GET, Some("list-type=2")) => {
+            let count = origin.commits.lock().await.len();
+            format!("<List>{count}</List>").into_response()
+        }
+        (Method::PUT, _) if parts.headers.contains_key(header::IF_NONE_MATCH) => {
+            StatusCode::PRECONDITION_FAILED.into_response()
+        }
+        (Method::PUT, _) => {
+            use sha2::{Digest, Sha256};
+            let content = body.collect().await.unwrap().to_bytes();
+            assert_eq!(
+                parts.headers["x-amz-content-sha256"],
+                hex::encode(Sha256::digest(&content))
+            );
+            origin.commits.lock().await.push(content);
+            if origin.lose_reply.swap(false, Ordering::AcqRel) {
+                let incomplete = stream::once(async {
+                    Err::<Bytes, _>(std::io::Error::other("lost upstream write response"))
+                });
+                return Response::builder()
+                    .header(header::CONTENT_LENGTH, "2")
+                    .body(Body::from_stream(incomplete))
+                    .unwrap();
+            }
+            (StatusCode::OK, [(header::ETAG, "\"upstream-etag\"")]).into_response()
+        }
+        (Method::GET, _) => {
+            let commits = origin.commits.lock().await;
+            match commits.last() {
+                Some(content) => {
+                    ([(header::ETAG, "\"upstream-etag\"")], content.clone()).into_response()
+                }
+                None => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        (Method::DELETE, _) => StatusCode::NO_CONTENT.into_response(),
+        (method, query) => panic!("unexpected method {method} and query {query:?}"),
+    }
+}
+
+#[tokio::test]
+async fn writeback_acknowledges_durably_and_restores_pending_overwrites_in_order() {
+    use http_body_util::Empty;
+    let origin = Arc::new(WritebackOrigin::default());
+    let upstream = Server::start(
+        Router::new()
+            .fallback(writeback_origin)
+            .with_state(origin.clone()),
+    )
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let flags = [
+        "--ssd-dir",
+        directory.path().to_str().unwrap(),
+        "--s3-writeback-bucket",
+        "bucket",
+    ];
+    let (mut proxy, address) = signed_proxy_with(&upstream, 30_000, 4096, &flags).await;
+    let client = signed_client(address, "frontend-secret");
+    let list = |client: s3_proxy_client::Client| async move {
+        client
+            .execute(
+                Method::GET,
+                "/bucket?list-type=2".parse().unwrap(),
+                HeaderMap::new(),
+                Empty::new(),
+            )
+            .await
+            .unwrap()
+    };
+
+    let warmed = list(client.clone()).await;
+    assert_eq!(
+        warmed.into_body().collect().await.unwrap().to_bytes(),
+        "<List>0</List>"
+    );
+    let hit = list(client.clone()).await;
+    assert!(hit.headers().contains_key(header::AGE));
+    let _ = hit.into_body().collect().await.unwrap();
+
+    origin.offline.store(true, Ordering::Release);
+    let first = client
+        .put_bytes("bucket", "a/b", Bytes::from_static(b"first"))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(first.headers()["x-append-writeback"], "pending");
+    let mut headers = HeaderMap::new();
+    headers.insert("x-amz-meta-label", HeaderValue::from_static("latest"));
+    headers.insert(
+        "x-amz-content-sha256",
+        HeaderValue::from_str(&hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+            b"newest",
+        )))
+        .unwrap(),
+    );
+    let second = client
+        .execute(
+            Method::PUT,
+            "/bucket/a%2Fb?x-id=PutObject".parse().unwrap(),
+            headers,
+            http_body_util::Full::new(Bytes::from_static(b"newest")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::OK);
+    let etag = second.headers()[header::ETAG].clone();
+
+    let head = client.head("bucket", "a/b").await.unwrap();
+    assert_eq!(head.headers()[header::CONTENT_LENGTH], "6");
+    assert_eq!(head.headers()["x-amz-meta-label"], "latest");
+    assert_eq!(head.headers()[header::ETAG], etag);
+    assert!(head
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .is_empty());
+    let range = client.get_range("bucket", "a/b", 1..4).await.unwrap();
+    assert_eq!(range.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(range.headers()[header::CONTENT_RANGE], "bytes 1-3/6");
+    assert_eq!(range.into_body().collect().await.unwrap().to_bytes(), "ewe");
+    let wrong = signed_client(address, "wrong")
+        .get("bucket", "a/b")
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
+
+    let lagging = list(client.clone()).await;
+    assert_eq!(lagging.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(lagging.headers()[header::RETRY_AFTER], "1");
+    let remove = |client: s3_proxy_client::Client| async move {
+        client
+            .execute(
+                Method::DELETE,
+                "/bucket/a%2fb".parse().unwrap(),
+                HeaderMap::new(),
+                Empty::new(),
+            )
+            .await
+            .unwrap()
+            .status()
+    };
+    assert_eq!(
+        remove(client.clone()).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(origin.commits.lock().await.is_empty());
+
+    proxy.kill().await.unwrap();
+    let (_restarted, address) = signed_proxy_with(&upstream, 30_000, 4096, &flags).await;
+    let client = signed_client(address, "frontend-secret");
+    let pending = client.get("bucket", "a/b").await.unwrap();
+    assert_eq!(pending.headers()[header::ETAG], etag);
+    assert_eq!(pending.headers()["x-append-writeback"], "pending");
+    assert_eq!(
+        pending.into_body().collect().await.unwrap().to_bytes(),
+        "newest"
+    );
+
+    origin.offline.store(false, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let listing = list(client.clone()).await;
+            if listing.status() == StatusCode::OK {
+                assert_eq!(
+                    listing.into_body().collect().await.unwrap().to_bytes(),
+                    "<List>2</List>"
+                );
+                break;
+            }
+            assert_eq!(listing.status(), StatusCode::SERVICE_UNAVAILABLE);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        &*origin.commits.lock().await,
+        &[Bytes::from_static(b"first"), Bytes::from_static(b"newest")]
+    );
+    let persisted = client.get("bucket", "a/b").await.unwrap();
+    assert_eq!(persisted.headers()[header::ETAG], "\"upstream-etag\"");
+    assert!(!persisted.headers().contains_key("x-append-writeback"));
+    assert_eq!(
+        persisted.into_body().collect().await.unwrap().to_bytes(),
+        "newest"
+    );
+    assert_eq!(remove(client).await, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn writeback_validates_payloads_and_keeps_acknowledged_data_when_full() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use http_body_util::Full;
+    use sha2::{Digest, Sha256};
+    let origin = Arc::new(WritebackOrigin::default());
+    let upstream = Server::start(
+        Router::new()
+            .fallback(writeback_origin)
+            .with_state(origin.clone()),
+    )
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let flags = [
+        "--ssd-dir",
+        directory.path().to_str().unwrap(),
+        "--s3-writeback-bucket",
+        "bucket",
+    ];
+    let (_proxy, address) = signed_proxy_with(&upstream, 0, 2048, &flags).await;
+    let client = signed_client(address, "frontend-secret");
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+    let conditional = client
+        .execute(
+            Method::PUT,
+            "/bucket/conditional".parse().unwrap(),
+            headers,
+            Full::new(Bytes::from_static(b"check upstream")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conditional.status(), StatusCode::PRECONDITION_FAILED);
+
+    origin.offline.store(true, Ordering::Release);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-amz-content-sha256",
+        HeaderValue::from_static(
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        ),
+    );
+    let corrupt = client
+        .execute(
+            Method::PUT,
+            "/bucket/a".parse().unwrap(),
+            headers,
+            Full::new(Bytes::from_static(b"corrupt")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(corrupt.status(), StatusCode::BAD_REQUEST);
+    let error = corrupt.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&error).contains("XAmzContentSHA256Mismatch"));
+
+    let payload = Bytes::from(vec![b'a'; 1100]);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-amz-content-sha256",
+        HeaderValue::from_static("UNSIGNED-PAYLOAD"),
+    );
+    headers.insert(
+        "x-amz-checksum-sha256",
+        HeaderValue::from_str(&STANDARD.encode(Sha256::digest(&payload))).unwrap(),
+    );
+    headers.insert(
+        "x-amz-sdk-checksum-algorithm",
+        HeaderValue::from_static("SHA256"),
+    );
+    let first = client
+        .execute(
+            Method::PUT,
+            "/bucket/a".parse().unwrap(),
+            headers,
+            Full::new(payload.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(first.headers()["x-append-writeback"], "pending");
+    let full = client
+        .put_bytes("bucket", "b", payload.clone())
+        .await
+        .unwrap();
+    assert_eq!(full.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(full.headers()[header::RETRY_AFTER], "1");
+    let preserved = client.get("bucket", "a").await.unwrap();
+    assert_eq!(
+        preserved.into_body().collect().await.unwrap().to_bytes(),
+        payload
+    );
+    assert!(origin.commits.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn writeback_retries_a_lost_upstream_ack_before_advancing_the_queue() {
+    let origin = Arc::new(WritebackOrigin::default());
+    origin.offline.store(true, Ordering::Release);
+    origin.lose_reply.store(true, Ordering::Release);
+    let upstream = Server::start(
+        Router::new()
+            .fallback(writeback_origin)
+            .with_state(origin.clone()),
+    )
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let flags = [
+        "--ssd-dir",
+        directory.path().to_str().unwrap(),
+        "--s3-writeback-bucket",
+        "bucket",
+    ];
+    let (_proxy, address) = signed_proxy_with(&upstream, 0, 4096, &flags).await;
+    let client = signed_client(address, "frontend-secret");
+    for content in [b"first".as_slice(), b"newest".as_slice()] {
+        let ack = client
+            .put_bytes("bucket", "x", Bytes::from_static(content))
+            .await
+            .unwrap();
+        assert_eq!(ack.headers()["x-append-writeback"], "pending");
+    }
+    origin.offline.store(false, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let read = client.get("bucket", "x").await.unwrap();
+            let pending = read.headers().contains_key("x-append-writeback");
+            assert_eq!(
+                read.into_body().collect().await.unwrap().to_bytes(),
+                "newest"
+            );
+            if !pending {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        &*origin.commits.lock().await,
+        &[
+            Bytes::from_static(b"first"),
+            Bytes::from_static(b"first"),
+            Bytes::from_static(b"newest")
+        ]
+    );
 }

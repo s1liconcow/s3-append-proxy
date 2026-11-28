@@ -26,7 +26,7 @@
       <div class="wrap hero-grid">
         <div>
           <h1>A shorter path<br>to S3 reads.</h1>
-          <p>Point an S3 client at the gateway. Cache object bytes, ranges, metadata, and listings in RAM or on SSD. Writes stream through to S3 for acknowledgment.</p>
+          <p>Point an S3 client at the gateway. Cache object bytes, ranges, metadata, and listings in RAM or on SSD. Stream writes through to S3 or acknowledge eligible uploads from a durable local queue.</p>
           <a class="primary-link" href="#simulator">Run the simulation <span aria-hidden="true">↓</span></a>
         </div>
         <figure class="architecture" aria-label="S3 clients connect to the proxy, which checks signatures and serves eligible reads locally or contacts S3">
@@ -42,7 +42,7 @@
     <section class="wrap simulator" id="simulator" aria-labelledby="sim-title">
       <div class="section-intro">
         <h2 id="sim-title">Request simulator</h2>
-        <p>Compare live S3 validation with a short-lived response cache. Change a setting to replay the same requests against the new policy.</p>
+        <p>Compare live validation with response caching and see when each write policy acknowledges a PUT. Change a setting to replay the same requests.</p>
       </div>
 
       <div class="lab">
@@ -52,6 +52,12 @@
             <select id="mode" name="mode">
               <option value="replay">Authenticated response reuse</option>
               <option value="validate">Live S3 validation</option>
+            </select>
+          </label>
+          <label class="field">Write policy
+            <select id="write-mode" name="write-mode">
+              <option value="through">S3 write-through</option>
+              <option value="writeback">Durable writeback</option>
             </select>
           </label>
           <label class="field slider"><span>Response TTL <output for="ttl" id="ttl-value"></output></span>
@@ -70,8 +76,8 @@
           <dl class="metrics" aria-live="polite" aria-atomic="true">
             <div><dt>S3 calls</dt><dd><span id="calls"></span><small id="calls-baseline"></small></dd></div>
             <div><dt>S3 body bytes used</dt><dd><span id="bytes"></span><small id="bytes-baseline"></small></dd></div>
-            <div><dt>Local replies</dt><dd><span id="local"></span><small>Replies served without an S3 call</small></dd></div>
-            <div><dt>Median latency</dt><dd><span id="median"></span><small id="median-baseline"></small></dd></div>
+            <div><dt>Local reads</dt><dd><span id="local"></span><small>Reads served without an S3 call</small></dd></div>
+            <div><dt>Median successful latency</dt><dd><span id="median"></span><small id="median-baseline"></small></dd></div>
           </dl>
 
           <div class="table-header">
@@ -80,6 +86,7 @@
               <span><i class="swatch origin"></i>S3</span>
               <span><i class="swatch validated"></i>Validated bytes</span>
               <span><i class="swatch local"></i>Local reply</span>
+              <span class="writeback-legend" hidden><i class="swatch background-upload"></i>Background upload</span>
             </div>
           </div>
 
@@ -94,7 +101,7 @@
       <details class="model">
         <summary>Simulation assumptions</summary>
         <p>The deterministic model uses a 3 ms client round trip, a 20 MiB/s S3 link, 200 MiB/s client throughput, and a 300 MiB/s local cache. The upstream RTT control adds time to receive S3 headers or a write acknowledgment. Transfers overlap with forwarding, and each request uses the configured bandwidth independently. Timings exclude connection setup, queueing, signing, and disk contention.</p>
-        <p>The timeline uses successful, signed requests against one gateway. Local replies use an exact request variant and a TTL measured from the start of the upstream read. A forwarded write invalidates response entries and blocks reuse through the end of its response. Cache entries share a bounded, least-recently-used payload store. S3 body bytes used counts uploads plus the response payloads needed from S3. An origin may already have sent some body bytes before a validated hit discards its stream. These values are model estimates.</p>
+        <p>The timeline uses signed requests against one gateway. Local responses use an exact request variant and a TTL measured from the start of the upstream read. Write-through blocks cache reuse through the end of its response. Writeback adds an assumed 2 ms to make the local record durable and 1 ms to retire it after S3 acknowledges. Pending records share the cache's byte budget and are retained until S3 succeeds. The model uses successful upstream uploads. S3 body bytes used counts all uploads plus the response payloads needed from S3. S3 may already have sent body bytes before a validated hit discards its stream. These values are model estimates.</p>
       </details>
       <noscript><p>Enable JavaScript to run the browser simulation.</p></noscript>
     </section>
@@ -129,8 +136,9 @@
       <pre tabindex="0"><code>append-proxy \
   --s3-api-upstream https://s3.us-west-2.amazonaws.com \
   --region us-west-2 \
-  --memory \
-  --s3-cache-ttl-ms 1000</code></pre>
+  --ssd-dir .local/s3-gateway \
+  --s3-cache-ttl-ms 1000 \
+  --s3-writeback-bucket my-unversioned-bucket</code></pre>
     </section>
   </main>
 

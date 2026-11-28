@@ -2,23 +2,28 @@
 mod auth;
 mod cache;
 mod spool;
+mod writeback;
 
 use anyhow::{ensure, Result};
 use auth::{target_uri, Signer};
 use axum::{
     body::Body,
     extract::{Request, State},
-    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version},
+    http::{
+        header, HeaderMap, HeaderName, HeaderValue, Method, Response as HttpResponse, StatusCode,
+        Uri, Version,
+    },
     response::{IntoResponse, Response},
     Router,
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
+use hyper::body::Incoming;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
     rt::TokioExecutor,
 };
-use object_store::aws::AmazonS3Builder;
+use object_store::aws::{AmazonS3Builder, AwsCredential};
 use spool::{capture_while_streaming, CachedReply, LocalStorage, Mutation, Spool, Validator};
 use std::{
     ops::Range,
@@ -28,8 +33,9 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{oneshot, OwnedRwLockReadGuard, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
+use writeback::{Action, Journal, Writeback};
 
 const UPSTREAM_HEADERS: Duration = Duration::from_secs(120);
 
@@ -49,12 +55,26 @@ pub struct GatewayConfig {
     pub allow_http: bool,
 }
 
-struct Gateway {
-    upstream: Uri,
+#[derive(Default)]
+pub struct GatewayOptions {
+    /// Maximum age of authenticated response reuse. Zero keeps live validation.
+    pub cache_ttl: Duration,
+    /// Exclusively managed, unversioned bucket for durable PutObject writeback.
+    pub writeback_bucket: Option<String>,
+}
+
+#[derive(Clone)]
+struct Upstream {
+    origin: Uri,
     client: Client<HttpsConnector<HttpConnector>, Body>,
-    signer: Option<Signer>,
+    signer: Option<Arc<Signer>>,
+}
+
+struct Gateway {
+    upstream: Upstream,
     storage: Option<Arc<LocalStorage>>,
     cache_ttl: Duration,
+    writeback: Option<Writeback>,
     permits: Arc<Semaphore>,
 }
 
@@ -65,6 +85,17 @@ pub async fn router(config: GatewayConfig) -> Result<Router> {
 /// Enable bounded response reuse for a single gateway signing principal.
 /// A zero TTL still allows object data reuse after a live upstream response.
 pub async fn router_with_cache(config: GatewayConfig, cache_ttl: Duration) -> Result<Router> {
+    router_with_options(
+        config,
+        GatewayOptions {
+            cache_ttl,
+            ..GatewayOptions::default()
+        },
+    )
+    .await
+}
+
+pub async fn router_with_options(config: GatewayConfig, options: GatewayOptions) -> Result<Router> {
     let origin = &config.upstream;
     ensure!(
         (origin.scheme_str() == Some("https")
@@ -88,8 +119,15 @@ pub async fn router_with_cache(config: GatewayConfig, cache_ttl: Duration) -> Re
         );
     }
     ensure!(
-        cache_ttl.is_zero() || (config.frontend_credentials.is_some() && config.storage.is_some()),
+        options.cache_ttl.is_zero()
+            || (config.frontend_credentials.is_some() && config.storage.is_some()),
         "a positive S3 cache TTL requires gateway credentials and a local storage tier"
+    );
+    ensure!(
+        options.writeback_bucket.is_none()
+            || (config.frontend_credentials.is_some()
+                && matches!(&config.storage, Some(StorageTier::Ssd(_)))),
+        "S3 writeback requires gateway credentials and --ssd-dir"
     );
     let signer = config
         .frontend_credentials
@@ -116,19 +154,40 @@ pub async fn router_with_cache(config: GatewayConfig, cache_ttl: Duration) -> Re
             Ok(Signer {
                 access_key,
                 secret_key,
-                region: config.region,
+                region: config.region.clone(),
                 upstream,
             })
         })
         .transpose()?;
-    let storage = match config.storage {
+    let (storage, journal) = match config.storage {
         Some(StorageTier::Ssd(root)) => {
             let dir = root.join("s3-api-cache");
+            let storage = Arc::new(LocalStorage::new(Some(dir.clone()), config.local_bytes));
+            let queue = root.join(writeback::DIRECTORY);
+            let journal = if let Some(bucket) = options.writeback_bucket {
+                Some(
+                    Journal::open(
+                        queue,
+                        bucket,
+                        &config.upstream,
+                        &config.region,
+                        storage.clone(),
+                        config.local_bytes,
+                    )
+                    .await?,
+                )
+            } else {
+                writeback::require_empty(queue).await?;
+                None
+            };
             tokio::fs::create_dir_all(&dir).await?;
-            Some(LocalStorage::new(Some(dir), config.local_bytes))
+            (Some(storage), journal)
         }
-        Some(StorageTier::Memory) => Some(LocalStorage::new(None, config.local_bytes)),
-        None => None,
+        Some(StorageTier::Memory) => (
+            Some(Arc::new(LocalStorage::new(None, config.local_bytes))),
+            None,
+        ),
+        None => (None, None),
     };
     let mut http = HttpConnector::new();
     http.enforce_http(false);
@@ -142,12 +201,16 @@ pub async fn router_with_cache(config: GatewayConfig, cache_ttl: Duration) -> Re
     let client = Client::builder(TokioExecutor::new())
         .retry_canceled_requests(false)
         .build(connector);
-    let state = Arc::new(Gateway {
-        upstream: config.upstream,
+    let upstream = Upstream {
+        origin: config.upstream,
         client,
-        signer,
-        storage: storage.map(Arc::new),
-        cache_ttl,
+        signer: signer.map(Arc::new),
+    };
+    let state = Arc::new(Gateway {
+        writeback: journal.map(|journal| Writeback::start(journal, upstream.clone())),
+        upstream,
+        storage,
+        cache_ttl: options.cache_ttl,
         permits: Arc::new(Semaphore::new(config.max_inflight)),
     });
     // Every path and query goes through this handler, including API operations
@@ -164,21 +227,26 @@ async fn handle(
         .clone()
         .try_acquire_owned()
         .map_err(|_| GatewayError::Busy)?;
-    let (response, mutation) = gateway.forward(request).await?;
+    let (response, forwarding) = gateway.forward(request).await?;
     Ok(response.map(|body| {
-        let mutation = mutation.filter(|_| !body.is_end_stream());
+        let forwarding = forwarding.filter(|_| !body.is_end_stream());
         Body::new(AdmittedBody {
             body,
             _permit: permit,
-            mutation,
+            forwarding,
         })
     }))
+}
+
+struct ForwardGuard {
+    _mutation: Option<Mutation>,
+    _ordered: Option<OwnedRwLockReadGuard<()>>,
 }
 
 struct AdmittedBody {
     body: Body,
     _permit: OwnedSemaphorePermit,
-    mutation: Option<Mutation>,
+    forwarding: Option<ForwardGuard>,
 }
 
 impl HttpBody for AdmittedBody {
@@ -190,7 +258,7 @@ impl HttpBody for AdmittedBody {
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let frame = Pin::new(&mut self.body).poll_frame(cx);
         if matches!(frame, Poll::Ready(None | Some(Err(_)))) || self.body.is_end_stream() {
-            self.mutation.take();
+            self.forwarding.take();
         }
         frame
     }
@@ -206,7 +274,7 @@ impl Gateway {
     async fn forward(
         &self,
         mut request: Request,
-    ) -> Result<(Response, Option<Mutation>), GatewayError> {
+    ) -> Result<(Response, Option<ForwardGuard>), GatewayError> {
         if matches!(*request.method(), Method::CONNECT | Method::TRACE) {
             return Err(GatewayError::Invalid);
         }
@@ -225,16 +293,22 @@ impl Gateway {
             })
         });
         strip_hop_by_hop(request.headers_mut());
-        let signing = if let Some(signer) = &self.signer {
+        if let Some(signer) = &self.upstream.signer {
             signer.authenticate(&mut request)?;
-            Some((signer, signer.credentials().await?))
+        }
+        let ordered = if let Some(writeback) = &self.writeback {
+            match writeback.route(&mut request, accepts_trailers).await? {
+                Action::Reply(response) => return Ok((response, None)),
+                Action::Forward(ordered) => ordered,
+            }
         } else {
             None
         };
+        let credentials = self.upstream.credentials().await?;
         let storage = self.storage.as_ref();
         let method = request.method().clone();
         let read = if !self.cache_ttl.is_zero() && cache::can_replay(&request, accepts_trailers) {
-            let (storage, (_, credentials)) = storage.zip(signing.as_ref()).unwrap();
+            let (storage, credentials) = storage.zip(credentials.as_ref()).unwrap();
             match storage.begin_read(cache::reply_key(&request, credentials)) {
                 Some((_, Some(hit))) => {
                     let body = hit.body.read_range(hit.range);
@@ -255,38 +329,24 @@ impl Gateway {
                 None => None,
             };
 
-        let upstream_uri = target_uri(&self.upstream, request.uri())?;
-        if let Some((signer, credential)) = signing {
-            signer.sign(
-                &mut request,
-                self.upstream.authority().unwrap().as_str(),
-                &credential,
-            )?;
-        }
-        if accepts_trailers {
-            request
-                .headers_mut()
-                .insert(header::TE, HeaderValue::from_static("trailers"));
-            request
-                .headers_mut()
-                .insert(header::CONNECTION, HeaderValue::from_static("TE"));
-        }
-        *request.uri_mut() = upstream_uri;
-        *request.version_mut() = Version::HTTP_11;
         // Other methods can change data, listings, or authorization. Fence
         // them from the moment they are sent until the response body ends.
         let mutation = storage
             .filter(|_| !self.cache_ttl.is_zero() && !cache::is_read(&method))
             .map(|storage| storage.begin_mutation());
-        let response = timeout(UPSTREAM_HEADERS, self.client.request(request))
-            .await
-            .map_err(|_| GatewayError::Timeout)?
-            .map_err(|_| GatewayError::Backend)?;
+        let forwarding = (mutation.is_some() || ordered.is_some()).then_some(ForwardGuard {
+            _mutation: mutation,
+            _ordered: ordered,
+        });
+        let response = self
+            .upstream
+            .send(request, credentials.as_deref(), accepts_trailers)
+            .await?;
         let (mut parts, incoming) = response.into_parts();
         strip_hop_by_hop(&mut parts.headers);
         let body = Body::new(incoming);
         let Some(storage) = storage else {
-            return Ok((Response::from_parts(parts, body), mutation));
+            return Ok((Response::from_parts(parts, body), forwarding));
         };
 
         if let (StatusCode::OK, Some(upload)) = (parts.status, upload) {
@@ -317,7 +377,7 @@ impl Gateway {
                     .insert("x-append-cache", HeaderValue::from_static("HIT"));
                 return Ok((
                     Response::from_parts(parts, cached.read_range(range.clone())),
-                    mutation,
+                    forwarding,
                 ));
             }
         }
@@ -325,7 +385,7 @@ impl Gateway {
             .filter(|_| parts.status == StatusCode::OK)
             .map(|(key, validator, _)| (key, validator));
         if replay.is_none() && object.is_none() {
-            return Ok((Response::from_parts(parts, body), mutation));
+            return Ok((Response::from_parts(parts, body), forwarding));
         }
         let expected = if method == Method::HEAD
             || matches!(
@@ -337,7 +397,7 @@ impl Gateway {
             length(&parts.headers)
         };
         let Some(writer) = storage.writer(expected).await else {
-            return Ok((Response::from_parts(parts, body), mutation));
+            return Ok((Response::from_parts(parts, body), forwarding));
         };
         let storage = storage.clone();
         let complete = move |captured: Arc<Spool>| {
@@ -366,7 +426,46 @@ impl Gateway {
         parts
             .headers
             .insert("x-append-cache", HeaderValue::from_static("MISS"));
-        Ok((Response::from_parts(parts, body), mutation))
+        Ok((Response::from_parts(parts, body), forwarding))
+    }
+}
+
+impl Upstream {
+    async fn credentials(&self) -> Result<Option<Arc<AwsCredential>>, GatewayError> {
+        match self.signer.as_ref() {
+            Some(signer) => signer.credentials().await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn send(
+        &self,
+        mut request: Request,
+        credential: Option<&AwsCredential>,
+        accepts_trailers: bool,
+    ) -> Result<HttpResponse<Incoming>, GatewayError> {
+        let upstream_uri = target_uri(&self.origin, request.uri())?;
+        if let Some((signer, credential)) = self.signer.as_ref().zip(credential) {
+            signer.sign(
+                &mut request,
+                self.origin.authority().unwrap().as_str(),
+                credential,
+            )?;
+        }
+        if accepts_trailers {
+            request
+                .headers_mut()
+                .insert(header::TE, HeaderValue::from_static("trailers"));
+            request
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("TE"));
+        }
+        *request.uri_mut() = upstream_uri;
+        *request.version_mut() = Version::HTTP_11;
+        timeout(UPSTREAM_HEADERS, self.client.request(request))
+            .await
+            .map_err(|_| GatewayError::Timeout)?
+            .map_err(|_| GatewayError::Backend)
     }
 }
 
@@ -565,6 +664,7 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
     }
 }
 
+#[derive(Debug)]
 enum GatewayError {
     Invalid,
     Signature,
@@ -573,6 +673,11 @@ enum GatewayError {
     Backend,
     Timeout,
     Busy,
+    Pending,
+    Journal,
+    Incomplete,
+    Digest,
+    Range(usize),
 }
 
 impl IntoResponse for GatewayError {
@@ -613,8 +718,48 @@ impl IntoResponse for GatewayError {
                 "SlowDown",
                 "Too many active requests",
             ),
+            Self::Pending => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SlowDown",
+                "The S3 writeback queue is busy or has pending uploads. Retry the request",
+            ),
+            Self::Journal => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "InternalError",
+                "The S3 writeback journal could not complete the request",
+            ),
+            Self::Incomplete => (
+                StatusCode::BAD_REQUEST,
+                "IncompleteBody",
+                "Writeback requires a complete upload of the declared length",
+            ),
+            Self::Digest => (
+                StatusCode::BAD_REQUEST,
+                "XAmzContentSHA256Mismatch",
+                "The uploaded bytes do not match the supplied SHA-256",
+            ),
+            Self::Range(_) => (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "InvalidRange",
+                "The requested byte range cannot be satisfied",
+            ),
         };
         let xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{code}</Code><Message>{message}</Message></Error>");
-        (status, [(header::CONTENT_TYPE, "application/xml")], xml).into_response()
+        let mut response =
+            (status, [(header::CONTENT_TYPE, "application/xml")], xml).into_response();
+        match self {
+            Self::Pending => {
+                response
+                    .headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            }
+            Self::Range(length) => {
+                let value =
+                    HeaderValue::from_str(&format!("bytes */{length}")).expect("numeric range");
+                response.headers_mut().insert(header::CONTENT_RANGE, value);
+            }
+            _ => {}
+        }
+        response
     }
 }

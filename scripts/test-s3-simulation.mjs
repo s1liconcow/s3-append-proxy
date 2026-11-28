@@ -15,7 +15,7 @@ test("exact variants reuse status and body without contacting S3", () => {
 
 test("a response started before a write cannot refill the post-write cache", () => {
   const { rows } = simulate("write");
-  const [, cachedList, oldRead, write, concurrentList, nextRead, hit] = rows;
+  const [, cachedList, oldRead, write, concurrentList, nextRead, , hit] = rows;
   assert.equal(cachedList.route, "local");
   assert.equal(oldRead.revision, "v1");
   assert.ok(write.at < oldRead.end);
@@ -25,6 +25,23 @@ test("a response started before a write cannot refill the post-write cache", () 
   assert.notEqual(nextRead.route, "local");
   assert.equal(hit.route, "local");
   assert.equal(hit.revision, "v2");
+});
+
+test("writeback acknowledges on SSD and serves pending bytes before S3 completes", () => {
+  const staged = simulate("write", { writeMode: "writeback" });
+  const through = simulate("write");
+  const [, , old, write, listing, pending, complete] = staged.rows;
+  assert.equal(write.route, "staged-write");
+  assert.ok(write.end < write.archivedAt);
+  assert.ok(write.end < through.rows[3].end);
+  assert.equal(old.revision, "v1");
+  assert.equal(listing.status, 503);
+  assert.equal(pending.route, "staged-read");
+  assert.equal(pending.revision, "v2");
+  assert.equal(pending.originCalls, 0);
+  assert.equal(complete.route, "origin");
+  assert.equal(complete.revision, "v2");
+  assert.equal(write.originCalls, 1);
 });
 
 test("external edits are visible once the response TTL expires", () => {
