@@ -31,6 +31,8 @@ jobs:
           trap 'kill "$proxy_pid"' EXIT
           curl --fail --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:8787/healthz
           .tools/python/bin/python scripts/client-demo.py
+      - name: Exercise independent clients against RustFS
+        run: .tools/python/bin/python scripts/rustfs-client-test.py
       - run: python3 scripts/tier-demo.py
       - name: Retain verification evidence
         if: always()

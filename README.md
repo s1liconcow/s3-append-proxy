@@ -46,3 +46,5 @@ The demo commits a Python `dict` to the Rust B+ tree, writes prices with a SQLAl
 - [Append planner](docs/verification.md) · [S3 service](docs/service-verification.md) · [SSD replication](docs/tier-verification.md) · [Multi-client B+ tree and SQL](crates/s3-proxy-client/README.md#multi-client-verification)
 
 Run the workspace tests with `cargo test --workspace --locked`. Run `python3 scripts/http-demo.py` after the release build to exercise append over HTTP. [Apache-2.0 license](LICENSE)
+
+Run `python scripts/rustfs-client-test.py` after the release build and Python install. The test uses local Docker and curl with SigV4 support. It starts RustFS and two proxy processes, races B+ tree and SQLAlchemy writes, then starts a fresh proxy to verify recovery from RustFS. [Integration test](scripts/rustfs-client-test.py)
