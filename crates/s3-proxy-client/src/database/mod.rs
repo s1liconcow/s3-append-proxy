@@ -9,9 +9,12 @@ mod table;
 use crate::{append::AppendClient, store::Store};
 
 pub use crate::{btree::Entry, store::Error};
-pub use rusqlite::{params, types::Value, Params};
+pub use rusqlite::{
+    params, params_from_iter, types::Value, version as sqlite_version, Error as SqlError,
+    ErrorCode as SqlErrorCode, Params,
+};
 pub(crate) use sql::import_legacy_index;
-pub use sql::{BTree, QueryResult, Transaction};
+pub use sql::{BTree, QueryResult, StatementResult, Transaction};
 
 /// A handle to the same named store used by `AppendClient::btree`.
 pub struct Database {

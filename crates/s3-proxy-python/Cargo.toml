@@ -1,0 +1,19 @@
+[package]
+name = "s3-proxy-python"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+ouroboros = "0.18"
+pyo3 = { version = "0.28", features = ["abi3-py310", "extension-module"] }
+s3-proxy-client = { path = "../s3-proxy-client", features = ["database"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }

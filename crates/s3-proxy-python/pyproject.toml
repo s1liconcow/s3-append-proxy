@@ -1,0 +1,19 @@
+[build-system]
+requires = ["maturin>=1.8,<2"]
+build-backend = "maturin"
+
+[project]
+name = "s3-append-proxy"
+requires-python = ">=3.10"
+dynamic = ["version"]
+
+[project.optional-dependencies]
+orm = ["SQLAlchemy>=2.0,<2.1"]
+
+[project.entry-points."sqlalchemy.dialects"]
+"sqlite.append" = "s3_append_proxy.sqlalchemy:AppendDialect"
+
+[tool.maturin]
+python-source = "python"
+module-name = "s3_append_proxy._native"
+locked = true

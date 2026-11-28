@@ -100,7 +100,29 @@ A successful write appends one record containing the transaction's key edits and
 
 Each commit can encode up to 1 MiB, and the in-memory SQLite image can hold up to 64 MiB. New handles replay the object's history. Open handles fetch only the appended suffix. The `database` feature also reads earlier SQLite-only logs to recover their original keys. The append service's payload and record limits apply to both APIs. Reserve the `s3-proxy-client/db/v1/` object prefix for their records. [Append service semantics](../../docs/s3-semantics.md)
 
-### Multi-client verification
+## Python
+
+Install the bindings from the repository root with `python -m pip install './crates/s3-proxy-python[orm]'`. The `orm` extra installs SQLAlchemy. Use `AppendClient(endpoint, bearer_token=...)` to connect to the append listener. Pass `allow_http=True` for a local HTTP endpoint.
+
+```python
+from s3_append_proxy import AppendClient, BTree
+from sqlalchemy import create_engine
+
+client = AppendClient("http://127.0.0.1:8787", allow_http=True)
+tree = BTree(client, "catalog")
+with tree.transaction() as entries:
+    entries.update({b"A-100": b"Travel mug"})
+
+engine = create_engine("sqlite+append://", connect_args={"client": client, "name": "catalog"})
+with engine.connect() as conn:
+    labels = conn.exec_driver_sql("SELECT key, value FROM shared_btree").all()
+```
+
+The tree mapping accepts byte keys and values. It commits on normal context exit and rolls back on an exception. Use SQLAlchemy's `Session` for ORM queries and transactions. The example dialect supports ordinary SQLite queries and mapped tables with positional parameters. The Rust client's restrictions on PRAGMAs, savepoints, and attached databases also apply to the dialect. [SQLAlchemy ORM example](../../scripts/client-demo.py)
+
+On `ConflictError`, start a fresh transaction and reapply the changes. On `CommitUnknownError`, keep the same `BTree` or DB-API connection and call `retry_commit()` to resolve the original append. SQLAlchemy exposes the driver connection through `connection.connection.driver_connection` and wraps driver errors with the original error in `.orig`.
+
+## Multi-client verification
 
 The verify-local campaign opens two standalone B+ tree clients and two SQL clients on one named log. Each starts from the same 64-key snapshot, removes a key, overwrites a shared key, and inserts a unique key. Each SQL writer also increments a relational counter. Independent readers compare point lookups, ordered scans, and the SQL join between that counter and the shared key against a reference map and an integer accumulator. The verifier checks the append manifest generation after every outcome to detect duplicate or missing commits.
 

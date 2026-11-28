@@ -22,6 +22,15 @@ jobs:
       - run: python3 scripts/service-demo.py
       - run: python3 scripts/demo.py --skip-build
       - run: python3 scripts/http-demo.py
+      - name: Exercise the Python client
+        run: |
+          python3 -m venv .tools/python
+          .tools/python/bin/python -m pip install './crates/s3-proxy-python[orm]'
+          target/release/append-proxy --memory --listen 127.0.0.1:8787 &
+          proxy_pid=$!
+          trap 'kill "$proxy_pid"' EXIT
+          curl --fail --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:8787/healthz
+          .tools/python/bin/python scripts/client-demo.py
       - run: python3 scripts/tier-demo.py
       - name: Retain verification evidence
         if: always()

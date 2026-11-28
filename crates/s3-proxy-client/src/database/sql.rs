@@ -3,7 +3,7 @@ use rusqlite::{
     config::DbConfig,
     hooks::{AuthAction, AuthContext, Authorization},
     types::{Value, ValueRef},
-    Connection, Params, MAIN_DB,
+    Connection, Params, Statement, MAIN_DB,
 };
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -28,6 +28,14 @@ pub struct Transaction<'db> {
 pub struct QueryResult {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Value>>,
+}
+
+/// Rows or a change count from a single SQL statement, with SQLite's last
+/// inserted row ID for this connection.
+pub struct StatementResult {
+    pub rows: Option<QueryResult>,
+    pub changed: Option<usize>,
+    pub last_insert_rowid: i64,
 }
 
 impl<'db> Transaction<'db> {
@@ -69,26 +77,26 @@ impl<'db> Transaction<'db> {
     /// results from a write with a RETURNING clause.
     pub fn query(&self, sql: &str, params: impl Params) -> Result<QueryResult, Error> {
         ensure_active(&self.connection)?;
-        let mut statement = self.connection.prepare(sql)?;
-        let columns: Vec<_> = statement
-            .column_names()
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        if columns.is_empty() {
+        let statement = self.connection.prepare(sql)?;
+        if statement.column_count() == 0 {
             return Err(rusqlite::Error::InvalidQuery.into());
         }
-        let rows = statement.query_map(params, |row| {
-            (0..columns.len())
-                .map(|index| match row.get_ref(index)? {
-                    ValueRef::Text(_) => row.get(index).map(Value::Text),
-                    value => Ok(value.into()),
-                })
-                .collect()
-        })?;
-        Ok(QueryResult {
-            rows: rows.collect::<Result<_, _>>()?,
-            columns,
+        collect_rows(statement, params)
+    }
+
+    /// Run a statement whose result shape is unknown until it is prepared.
+    pub fn run(&self, sql: &str, params: impl Params) -> Result<StatementResult, Error> {
+        ensure_active(&self.connection)?;
+        let mut statement = self.connection.prepare(sql)?;
+        let (rows, changed) = if statement.column_count() == 0 {
+            (None, Some(statement.execute(params)?))
+        } else {
+            (Some(collect_rows(statement, params)?), None)
+        };
+        Ok(StatementResult {
+            rows,
+            changed,
+            last_insert_rowid: self.connection.last_insert_rowid(),
         })
     }
 
@@ -122,6 +130,26 @@ impl<'db> Transaction<'db> {
         database.retry_commit().await?;
         Ok(())
     }
+}
+
+fn collect_rows(mut statement: Statement<'_>, params: impl Params) -> Result<QueryResult, Error> {
+    let columns: Vec<_> = statement
+        .column_names()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let rows = statement.query_map(params, |row| {
+        (0..columns.len())
+            .map(|index| match row.get_ref(index)? {
+                ValueRef::Text(_) => row.get(index).map(Value::Text),
+                value => Ok(value.into()),
+            })
+            .collect()
+    })?;
+    Ok(QueryResult {
+        rows: rows.collect::<Result<_, _>>()?,
+        columns,
+    })
 }
 
 /// The B+ tree as seen by the current SQL transaction.
