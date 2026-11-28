@@ -56,3 +56,24 @@ jobs:
       - run: python3 redis/tests/recovery.py --rustfs
       - run: python3 scripts/install-verifier.py
       - run: .tools/bin/verify-local run verify.redis.json --out .verify/redis --runs 12 --steps 16 --seconds 120 --timeout 8 --seed 73
+  kafka:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install NBD tools
+        run: sudo apt-get update -qq && sudo apt-get install -y nbdkit nbd-client python3-libnbd kcat
+      - run: cargo build --release --locked -p kafka-volume -p append-proxy
+      - run: /usr/bin/python3 kafka/tests/volume_io.py
+      - run: python3 scripts/install-verifier.py
+      - name: Replay Kafka volume fault schedules
+        run: PATH=/usr/bin:$PATH .tools/bin/verify-local run verify.kafka-volume.json --out .verify/kafka --runs 24 --steps 12 --seconds 90 --timeout 8 --seed 17
+      - name: Compare stock Kafka and recover from RustFS
+        run: |
+          sudo modprobe nbd
+          export KAFKA_HOME="$(kafka/fetch)"
+          python3 kafka/tests/broker_integration.py --device /dev/nbd0

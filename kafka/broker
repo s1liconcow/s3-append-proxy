@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Format or start Apache Kafka on a mounted s3-append volume."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("format", "start"))
+    parser.add_argument("mount", type=Path, help="Mount point of the append-backed filesystem")
+    parser.add_argument("--config", type=Path,
+                        default=Path(__file__).with_name("single-node.properties"))
+    parser.add_argument("--kafka-home", type=Path, default=os.environ.get("KAFKA_HOME"))
+    parser.add_argument("--cluster-id", help="KRaft cluster ID for first-time formatting")
+    controllers = parser.add_mutually_exclusive_group()
+    controllers.add_argument("--initial-controllers", help="Kafka initial controller voter set")
+    controllers.add_argument("--no-initial-controllers", action="store_true",
+                             help="Format a node joining an existing cluster")
+    args = parser.parse_args()
+    if not args.kafka_home:
+        parser.error("set KAFKA_HOME or pass --kafka-home")
+    root = args.mount.resolve()
+    if root == Path("/") or not root.is_mount():
+        parser.error(f"{root} must be a dedicated, mounted filesystem")
+    config = args.config.resolve(strict=True)
+    tools = args.kafka_home.resolve() / "bin"
+    directories = {"log.dirs": str(root / "data"), "metadata.log.dir": str(root / "metadata")}
+    if args.action == "start":
+        if args.cluster_id or args.initial_controllers or args.no_initial_controllers:
+            parser.error("cluster initialization options apply to format")
+        if not all((Path(path) / "meta.properties").is_file() for path in directories.values()):
+            parser.error("mounted volume is missing formatted Kafka directories")
+        server = tools / "kafka-server-start.sh"
+        overrides = [arg for key, path in directories.items() for arg in ("--override", key + "=" + path)]
+        os.execv(server, [str(server), str(config), *overrides])
+
+    if (args.initial_controllers or args.no_initial_controllers) and not args.cluster_id:
+        parser.error("--cluster-id is required for a multi-node cluster")
+    storage = tools / "kafka-storage.sh"
+    cluster_id = args.cluster_id or subprocess.check_output([storage, "random-uuid"], text=True).strip()
+    mode = ["--standalone"]
+    if args.initial_controllers:
+        mode = ["--initial-controllers", args.initial_controllers]
+    elif args.no_initial_controllers:
+        mode = ["--no-initial-controllers"]
+    # Kafka's format tool reads Java properties. Retain the caller's original
+    # configuration and escape the two absolute paths in a private temp file.
+    with tempfile.NamedTemporaryFile(suffix=".properties") as props:
+        props.write(config.read_bytes() + b"\n\n")
+        for key, path in directories.items():
+            escaped = json.dumps(path, ensure_ascii=True)[1:-1]
+            props.write(f"{key}={escaped}\n".encode("ascii"))
+        props.flush()
+        subprocess.run([storage, "format", "--cluster-id", cluster_id, "--config", props.name, *mode],
+                       check=True)
+    print(f"Formatted Kafka cluster {cluster_id} on {root}")
+
+
+if __name__ == "__main__":
+    main()

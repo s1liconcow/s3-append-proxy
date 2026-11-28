@@ -1,0 +1,10 @@
+{
+  "disk_bytes": 16777216,
+  "observation_bytes": 16384,
+  "properties": {
+    "volume.bytes": "Reading the observed disk prefix returns the last acknowledged byte at every address, initially zero. Discard and write-zeroes clear precisely the requested range.",
+    "volume.recovery": "A fresh exporter with an empty cache reconstructs the entire observed prefix after an abrupt exporter exit.",
+    "volume.publication": "An isolated write fitting one batch publishes exactly one journal record, including after a failure before publication or a lost reply after publication.",
+    "volume.fencing": "After a successor opens the volume, writes and flushes from a displaced writer fail once its next publication conflicts, and cannot change the successor's data."
+  }
+}

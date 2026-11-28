@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "name": "Kafka append volume",
+  "adapter": [
+    "python3",
+    "kafka/tests/verify_volume.py",
+    "--drop-fence"
+  ],
+  "identity_files": [
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    "verification/toolchain.json",
+    "target/release/append-proxy",
+    "target/release/libkafka_volume.so",
+    "kafka/tests/contract.json",
+    "kafka/tests/verify_volume.py",
+    "crates/kafka-volume/Cargo.toml",
+    "crates/kafka-volume/src/index.rs",
+    "crates/kafka-volume/src/journal.rs",
+    "crates/kafka-volume/src/lib.rs",
+    "crates/kafka-volume/src/plugin.rs",
+    "crates/s3-proxy-client/src/append.rs",
+    "crates/s3-proxy-client/src/lib.rs",
+    "crates/append-core/src/lib.rs",
+    "crates/append-proxy/src/lib.rs"
+  ],
+  "contract_files": [
+    "kafka/tests/contract.json",
+    "kafka/tests/verify_volume.py"
+  ],
+  "required_properties": [
+    "volume.bytes",
+    "volume.recovery",
+    "volume.publication",
+    "volume.fencing"
+  ],
+  "require_terminal": true,
+  "required_witnesses": [
+    "cold-reopen",
+    "stale-writer",
+    "range-cleared",
+    "retry-before",
+    "retry-after"
+  ],
+  "boundary": {
+    "controlled": [
+      "Nine ordered stages per trace with bounded byte ranges, write/trim choices, HTTP failures before and after journal publication, abrupt exporter death, and stale-writer takeover.",
+      "The production NBD plugin, append client and HTTP proxy run locally; durable effects are observed independently through the append HTTP API."
+    ],
+    "uncontrolled": [
+      "In-memory append tier survives exporter termination; host power failure, live object-store latency, OS scheduling, package versions of nbdkit/libnbd and Kafka client behavior are outside this campaign."
+    ]
+  }
+}

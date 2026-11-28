@@ -1,0 +1,17 @@
+#!/bin/sh
+# Install the exact Apache Kafka distribution used for compatibility tests.
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+release=kafka_2.13-4.4.0
+digest=f5ceba8a265ab6bb2d68362b1f6859a95e15d60ef92ba83b43fdf065b557dc18e98d6383c15b9977320e25b3a2c8b6f11decb17b0fa6c0f163423793a0eb95cb
+install="$root/.tools/$release"
+if [ ! -x "$install/bin/kafka-server-start.sh" ]; then
+  mkdir -p "$root/.tools"
+  tmp=$(mktemp -d "$root/.tools/kafka-download.XXXXXXXX")
+  trap 'rm -rf -- "$tmp"' EXIT
+  curl -fsSL --retry 3 "https://archive.apache.org/dist/kafka/4.4.0/$release.tgz" -o "$tmp/kafka.tgz"
+  (cd "$tmp" && printf '%s  kafka.tgz\n' "$digest" | sha512sum -c - >&2)
+  tar -xzf "$tmp/kafka.tgz" -C "$tmp" --no-same-owner
+  mv -T -- "$tmp/$release" "$install"
+fi
+printf '%s\n' "$install"

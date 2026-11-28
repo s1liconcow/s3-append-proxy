@@ -8,6 +8,8 @@ S3 Append Proxy accelerates Amazon S3 and compatible object stores and adds **AP
 
 - **Redis server.** The Redis OSS 7.2.17 engine serves RESP2/RESP3 and commits its append-only log through the append service. Live differential tests exercise 224 of 241 top-level commands (92.95%). [Build, compatibility, recovery and benchmarks](redis/README.md)
 
+- **Kafka broker.** Apache Kafka 4.4.0 stores partition logs, group and transaction state, and KRaft metadata on an s3-append volume. Both broker and controller listeners matched the upstream API version ranges. [Run Kafka, compatibility tests and benchmarks](kafka/README.md)
+
 ## Quick start
 
 Build with the repository's pinned Rust toolchain and start an in-memory append service.

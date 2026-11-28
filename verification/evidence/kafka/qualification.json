@@ -1,0 +1,608 @@
+{
+  "apache_kafka": {
+    "version": "4.4.0",
+    "distribution": "kafka_2.13-4.4.0.tgz",
+    "source_commit_prefix": "1156b2752aaa28ea",
+    "sha512": "f5ceba8a265ab6bb2d68362b1f6859a95e15d60ef92ba83b43fdf065b557dc18e98d6383c15b9977320e25b3a2c8b6f11decb17b0fa6c0f163423793a0eb95cb"
+  },
+  "environment": {
+    "host_architecture": "x86_64",
+    "guest_kernel": "Debian 6.12.117+deb13-amd64",
+    "broker_jvm": "OpenJDK 21.0.13",
+    "emulator": "QEMU 10.0.13 TCG",
+    "benchmark_vcpus": 2,
+    "filesystem": "ext4",
+    "exporter": "nbdkit 1.42.3",
+    "storage": "s3-append direct to a local RustFS 1.0.7 container",
+    "rustfs_image": "rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c"
+  },
+  "compatibility": {
+    "method": "Compare ApiVersions v0 key -> inclusive version range on separate unmodified reference and append-backed listeners.",
+    "broker": {
+      "matching_keys": 77,
+      "advertised_key_version_pairs": 285,
+      "ranges": {
+        "0": [
+          0,
+          13
+        ],
+        "1": [
+          4,
+          18
+        ],
+        "2": [
+          1,
+          11
+        ],
+        "3": [
+          0,
+          13
+        ],
+        "8": [
+          2,
+          10
+        ],
+        "9": [
+          1,
+          10
+        ],
+        "10": [
+          0,
+          6
+        ],
+        "11": [
+          0,
+          9
+        ],
+        "12": [
+          0,
+          4
+        ],
+        "13": [
+          0,
+          5
+        ],
+        "14": [
+          0,
+          5
+        ],
+        "15": [
+          0,
+          6
+        ],
+        "16": [
+          0,
+          5
+        ],
+        "17": [
+          0,
+          1
+        ],
+        "18": [
+          0,
+          5
+        ],
+        "19": [
+          2,
+          7
+        ],
+        "20": [
+          1,
+          6
+        ],
+        "21": [
+          0,
+          2
+        ],
+        "22": [
+          0,
+          5
+        ],
+        "23": [
+          2,
+          4
+        ],
+        "24": [
+          0,
+          5
+        ],
+        "25": [
+          0,
+          4
+        ],
+        "26": [
+          0,
+          5
+        ],
+        "27": [
+          1,
+          2
+        ],
+        "28": [
+          0,
+          6
+        ],
+        "29": [
+          1,
+          3
+        ],
+        "30": [
+          1,
+          3
+        ],
+        "31": [
+          1,
+          3
+        ],
+        "32": [
+          1,
+          4
+        ],
+        "33": [
+          0,
+          2
+        ],
+        "34": [
+          1,
+          2
+        ],
+        "35": [
+          1,
+          5
+        ],
+        "36": [
+          0,
+          2
+        ],
+        "37": [
+          0,
+          3
+        ],
+        "38": [
+          1,
+          3
+        ],
+        "39": [
+          1,
+          2
+        ],
+        "40": [
+          1,
+          2
+        ],
+        "41": [
+          1,
+          3
+        ],
+        "42": [
+          0,
+          3
+        ],
+        "43": [
+          0,
+          2
+        ],
+        "44": [
+          0,
+          1
+        ],
+        "45": [
+          0,
+          1
+        ],
+        "46": [
+          0,
+          0
+        ],
+        "47": [
+          0,
+          0
+        ],
+        "48": [
+          0,
+          1
+        ],
+        "49": [
+          0,
+          1
+        ],
+        "50": [
+          0,
+          0
+        ],
+        "51": [
+          0,
+          0
+        ],
+        "55": [
+          0,
+          2
+        ],
+        "57": [
+          0,
+          2
+        ],
+        "60": [
+          0,
+          2
+        ],
+        "61": [
+          0,
+          0
+        ],
+        "64": [
+          0,
+          0
+        ],
+        "65": [
+          0,
+          0
+        ],
+        "66": [
+          0,
+          2
+        ],
+        "68": [
+          0,
+          1
+        ],
+        "69": [
+          0,
+          1
+        ],
+        "74": [
+          0,
+          1
+        ],
+        "75": [
+          0,
+          0
+        ],
+        "76": [
+          1,
+          1
+        ],
+        "77": [
+          1,
+          1
+        ],
+        "78": [
+          1,
+          2
+        ],
+        "79": [
+          1,
+          2
+        ],
+        "80": [
+          0,
+          1
+        ],
+        "81": [
+          0,
+          0
+        ],
+        "83": [
+          0,
+          0
+        ],
+        "84": [
+          0,
+          0
+        ],
+        "85": [
+          0,
+          1
+        ],
+        "86": [
+          0,
+          0
+        ],
+        "87": [
+          0,
+          1
+        ],
+        "88": [
+          0,
+          1
+        ],
+        "89": [
+          0,
+          1
+        ],
+        "90": [
+          0,
+          1
+        ],
+        "91": [
+          0,
+          0
+        ],
+        "92": [
+          0,
+          0
+        ],
+        "93": [
+          0,
+          0
+        ],
+        "94": [
+          0,
+          0
+        ]
+      }
+    },
+    "controller": {
+      "matching_keys": 42,
+      "advertised_key_version_pairs": 118,
+      "ranges": {
+        "1": [
+          4,
+          18
+        ],
+        "17": [
+          0,
+          1
+        ],
+        "18": [
+          0,
+          5
+        ],
+        "19": [
+          2,
+          7
+        ],
+        "20": [
+          1,
+          6
+        ],
+        "29": [
+          1,
+          3
+        ],
+        "30": [
+          1,
+          3
+        ],
+        "31": [
+          1,
+          3
+        ],
+        "32": [
+          1,
+          4
+        ],
+        "33": [
+          0,
+          2
+        ],
+        "36": [
+          0,
+          2
+        ],
+        "37": [
+          0,
+          3
+        ],
+        "38": [
+          1,
+          3
+        ],
+        "39": [
+          1,
+          2
+        ],
+        "40": [
+          1,
+          2
+        ],
+        "41": [
+          1,
+          3
+        ],
+        "43": [
+          0,
+          2
+        ],
+        "44": [
+          0,
+          1
+        ],
+        "45": [
+          0,
+          1
+        ],
+        "46": [
+          0,
+          0
+        ],
+        "49": [
+          0,
+          1
+        ],
+        "50": [
+          0,
+          0
+        ],
+        "51": [
+          0,
+          0
+        ],
+        "52": [
+          0,
+          2
+        ],
+        "53": [
+          0,
+          1
+        ],
+        "54": [
+          0,
+          1
+        ],
+        "55": [
+          0,
+          2
+        ],
+        "56": [
+          2,
+          3
+        ],
+        "57": [
+          0,
+          2
+        ],
+        "58": [
+          0,
+          0
+        ],
+        "59": [
+          0,
+          1
+        ],
+        "60": [
+          0,
+          2
+        ],
+        "62": [
+          0,
+          4
+        ],
+        "63": [
+          0,
+          2
+        ],
+        "64": [
+          0,
+          0
+        ],
+        "67": [
+          0,
+          0
+        ],
+        "70": [
+          0,
+          0
+        ],
+        "73": [
+          0,
+          0
+        ],
+        "80": [
+          0,
+          1
+        ],
+        "81": [
+          0,
+          0
+        ],
+        "82": [
+          0,
+          0
+        ],
+        "94": [
+          0,
+          0
+        ]
+      }
+    },
+    "distinct_keys": 89,
+    "client_tests": "Representative admin, producer and consumer requests, including transactions, Zstandard compression, binary records, errors, group offsets and restart. Negotiation counts do not represent exhaustive behavioral tests.",
+    "clients": [
+      "Apache Kafka Java 4.4.0",
+      "kcat 1.7.1 / librdkafka 2.8.0"
+    ]
+  },
+  "recovery": {
+    "backend": "real RustFS retained across fresh append-proxy, exporter, guest kernel and Kafka broker processes",
+    "write": [
+      "PASS transactions, isolation, record headers, group offsets, admin metadata (write)",
+      "PASS librdkafka write"
+    ],
+    "reopen": [
+      "PASS transactions, isolation, record headers, group offsets, admin metadata (recover)",
+      "PASS librdkafka recover"
+    ],
+    "additional_reopened_topic_end_offsets": [
+      24696,
+      24948,
+      25156,
+      25200
+    ]
+  },
+  "replication": {
+    "brokers": 3,
+    "controllers": 1,
+    "volume_count": 3,
+    "replication_factor": 3,
+    "min_insync_replicas": 2,
+    "acks": "all",
+    "initial_leader": 2,
+    "fault": "SIGKILL to broker 2",
+    "results": [
+      "PASS replicated Kafka partition (seed)",
+      "PASS replicated Kafka partition (failover)",
+      "PASS replicated Kafka partition (rejoin)"
+    ]
+  },
+  "performance": {
+    "client": "Apache Kafka ProducerPerformance on the host",
+    "mode": "one broker in QEMU with NBD backing, host-side exporter and RustFS on the same machine",
+    "partitions": 4,
+    "replication_factor": 1,
+    "acks": "all",
+    "enable_idempotence": true,
+    "record_bytes": 1024,
+    "batch_bytes": 131072,
+    "linger_ms": 5,
+    "compression": "none",
+    "topic_flush_policy": "Kafka default",
+    "warmup_percent": 10,
+    "runs": [
+      {
+        "rate_limit": -1,
+        "records": 100000,
+        "steady_records": 90000,
+        "steady_records_per_sec": 11171.797418,
+        "steady_MiB_per_sec": 10.91,
+        "latency_ms": {
+          "mean": 2324.65,
+          "max": 3284.0,
+          "p50": 2262,
+          "p95": 2934,
+          "p99": 3160,
+          "p999": 3284
+        },
+        "verified_end_offsets_total": 100000
+      },
+      {
+        "rate_limit": 2000,
+        "records": 40000,
+        "steady_records": 36000,
+        "steady_records_per_sec": 1997.780244,
+        "steady_MiB_per_sec": 1.95,
+        "latency_ms": {
+          "mean": 8.98,
+          "max": 66.0,
+          "p50": 7,
+          "p95": 22,
+          "p99": 44,
+          "p999": 59
+        },
+        "verified_end_offsets_total": 40000
+      }
+    ]
+  },
+  "storage_checks": {
+    "io": "PASS large requests, binary inline data, page rollover, concurrent FUA writes and ambiguous recovery",
+    "campaign": "campaign.json",
+    "counterexample": "fence-original.json",
+    "minimized": "fence-minimized.json",
+    "regression": "fence-regression.json"
+  },
+  "boundaries": [
+    "Append history and superseded extents remain in the physical backend. Cold open scans journal pages.",
+    "The throughput and latency figures cover the tested local topology and Kafka settings. Native hardware and AWS S3 performance have not been measured.",
+    "The three-node test exercised partition leadership and replica rejoin with one KRaft controller."
+  ]
+}
