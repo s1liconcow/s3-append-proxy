@@ -34,7 +34,7 @@ async fn open_disk() -> anyhow::Result<Volume> {
 }
 ```
 
-`size`, `read_at`, `write_at`, `zero` and `flush` work in bytes. The default library build has no nbdkit dependency.
+`size`, `read_at`, `write_at`, `zero` and `flush` use byte offsets and lengths where applicable. Only the Linux exporter depends on nbdkit.
 
 ## Writes, reads and recovery
 

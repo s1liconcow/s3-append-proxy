@@ -101,11 +101,11 @@ class Rig:
         self.exporters = 0
         self.child, self.disk = self.open(create=True)
 
-    def open(self, create=False, batch_us=0, *, plugin=RELEASE / "libappend_nbdkit.so", namespace=None):
+    def open(self, create=False, batch_us=0, *, namespace=None):
         self.exporters += 1
         socket_path = self.directory / f"{self.exporters}.sock"
         args = ["nbdkit", "-f", "--exit-with-parent", "-t", "4", "-U", socket_path,
-                plugin,
+                RELEASE / "libappend_nbdkit.so",
                 f"endpoint=http://127.0.0.1:{self.gate.server_port}", "allow-http=true",
                 "volume=verified", "cache=8K", f"batch-us={batch_us}"]
         if namespace is not None:

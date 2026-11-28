@@ -112,6 +112,8 @@ def exercise(work, device, origin, kafka):
                     args += ["--create-size", "1G", "--cluster-id", cluster]
                 candidate = stack.enter_context(child(args, work / f"{phase}-broker.log", env))
                 wait(candidate, lambda: versions(broker))
+                run("curl", "-fsSI", f"http://{endpoint}/v1/objects/kafka/volumes/v1/{name}/format",
+                    stdout=subprocess.DEVNULL)
                 if [versions(broker), versions(controller)] != expected:
                     raise AssertionError("broker/controller API version ranges differ from Apache Kafka")
                 run("java", "-cp", f"{work}:{kafka}/libs/*", "ClientChecks", broker, "append-check", phase)

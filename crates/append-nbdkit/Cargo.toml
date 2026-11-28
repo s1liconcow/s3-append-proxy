@@ -10,5 +10,8 @@ description = "Linux nbdkit plugin for s3-append block volumes"
 crate-type = ["cdylib"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
-append-nbd = { path = "../append-nbd", features = ["nbdkit-plugin"] }
+anyhow.workspace = true
+append-nbd = { path = "../append-nbd" }
+libc = "0.2"
 nbdkit = "0.3"
+tokio.workspace = true

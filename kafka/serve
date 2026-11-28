@@ -21,9 +21,9 @@ def stop(process):
 
 
 def serve(args):
-    plugin = ROOT / "target/release/libkafka_volume.so"
+    plugin = ROOT / "target/release/libappend_nbdkit.so"
     if not plugin.is_file():
-        raise ValueError(f"build the kafka-volume release plugin first: {plugin}")
+        raise ValueError(f"build the append-nbdkit release plugin first: {plugin}")
     if not re.fullmatch(r"/dev/nbd\d+", str(args.device)) or not args.device.is_block_device():
         raise ValueError("--device requires an unused Linux /dev/nbdN block device")
     if (Path("/sys/class/block") / args.device.name / "pid").exists():
@@ -52,7 +52,7 @@ def serve(args):
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, request_stop)
-    private = Path(tempfile.mkdtemp(prefix="kafka-volume-"))
+    private = Path(tempfile.mkdtemp(prefix="kafka-serve-"))
     mount = private / "disk"
     mount.mkdir()
     sock, pidfile = private / "nbd.sock", private / "nbd.pid"
@@ -60,7 +60,7 @@ def serve(args):
     broker = exporter = None
     try:
         export = ["nbdkit", "-f", "-t", "16", "-U", sock, "-P", pidfile, plugin,
-                  f"endpoint={args.endpoint}", f"volume={args.volume}",
+                  f"endpoint={args.endpoint}", "namespace=kafka", f"volume={args.volume}",
                   f"cache={args.cache}", f"batch-us={args.batch_us}"]
         if args.allow_http:
             export.append("allow-http=true")

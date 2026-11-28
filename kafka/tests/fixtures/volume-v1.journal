@@ -1,4 +1,0 @@
-{"sequence":0,"writer":"04fd788fdbcaf20e237b6131236ed369","changes":[],"inline":0}
-{"sequence":1,"writer":"04fd788fdbcaf20e237b6131236ed369","changes":[{"offset":512,"length":17,"data":true}],"inline":17}
-Kafka v1 fixture
-{"sequence":2,"writer":"04fd788fdbcaf20e237b6131236ed369","changes":[{"offset":4096,"length":131072,"data":true}],"inline":0}

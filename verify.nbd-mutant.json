@@ -20,7 +20,6 @@
     "crates/append-nbd/src/index.rs",
     "crates/append-nbd/src/journal.rs",
     "crates/append-nbd/src/lib.rs",
-    "crates/append-nbd/src/plugin.rs",
     "crates/append-nbdkit/Cargo.toml",
     "crates/append-nbdkit/src/lib.rs",
     "crates/s3-proxy-client/src/append.rs",

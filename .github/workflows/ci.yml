@@ -19,11 +19,10 @@ jobs:
       - run: cargo build --release --workspace --locked
       - name: Install pinned verification toolbox
         run: python3 scripts/install-verifier.py
-      - name: Exercise the standalone NBD disk and Kafka volume compatibility
+      - name: Exercise the standalone NBD disk
         run: |
           sudo apt-get update -qq && sudo apt-get install -y nbdkit python3-libnbd
           /usr/bin/python3 crates/append-nbd/tests/volume_io.py
-          /usr/bin/python3 kafka/tests/volume_compat.py
           PATH=/usr/bin:$PATH .tools/bin/verify-local run verify.nbd.json --out .verify/nbd --runs 24 --steps 12 --seconds 90 --timeout 8 --seed 17
       - run: python3 scripts/service-demo.py
       - run: python3 scripts/demo.py --skip-build
@@ -73,7 +72,7 @@ jobs:
           java-version: '21'
       - name: Install NBD tools
         run: sudo apt-get update -qq && sudo apt-get install -y nbdkit nbd-client kcat
-      - run: cargo build --release --locked -p kafka-volume -p append-proxy
+      - run: cargo build --release --locked -p append-nbdkit -p append-proxy
       - name: Compare stock Kafka and recover from RustFS
         run: |
           sudo modprobe nbd

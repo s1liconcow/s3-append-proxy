@@ -71,8 +71,15 @@ def run():
             rig.child.wait()
             rig.child, disk = rig.open()
             check(disk.pread(len(expected), 0), expected, "unknown commit recovery")
+        _, other = rig.open(create=True, namespace="other")
+        check(other.pread(512, 0), bytes(512), "new namespace should start empty")
+        other.pwrite(b"other", 0)
+        disk.pwrite(b"default", 0)
+        check(other.pread(5, 0), b"other", "write crossed namespaces")
+        check(disk.pread(7, 0), b"default", "default namespace write")
+        other.shutdown()
         disk.shutdown()
-    print("PASS large requests, binary inline data, page rollover, concurrent FUA writes and ambiguous recovery")
+    print("PASS large requests, binary inline data, page rollover, concurrent FUA writes, ambiguous recovery and namespace isolation")
 
 
 if __name__ == "__main__":

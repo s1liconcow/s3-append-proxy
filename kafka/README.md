@@ -9,7 +9,7 @@ Use Linux with the kernel NBD module, Java 17 or newer, Python 3.10 or newer for
 From the repository root, build the exporter and download the checksum-pinned Apache Kafka distribution.
 
 ```sh
-cargo build --release --locked -p kafka-volume -p append-proxy
+cargo build --release --locked -p append-nbdkit -p append-proxy
 export KAFKA_HOME="$(kafka/fetch)"
 sudo modprobe nbd
 ```
@@ -60,13 +60,13 @@ For an existing VM or a separately managed mount, run the nbdkit plugin directly
 ```sh
 install -d -m 700 .local/kafka
 nbdkit -f -t 16 -U "$PWD/.local/kafka/node.sock" \
-  "$PWD/target/release/libkafka_volume.so" volume=broker-1 \
+  "$PWD/target/release/libappend_nbdkit.so" namespace=kafka volume=broker-1 \
   endpoint=http://127.0.0.1:8787 allow-http=true
 ```
 
 ## Write, read and recovery behavior
 
-The Kafka plugin uses the shared `append-nbd` disk with the `kafka` namespace. Existing volumes reopen in place under `kafka/volumes/v1/<volume>/`. The standalone plugin can open the same disk with `namespace=kafka`. Stop the old filesystem user before attaching another exporter.
+The launcher runs `append-nbdkit` with `namespace=kafka`. Each volume's objects live under `kafka/volumes/v1/<volume>/`. Stop the old filesystem user before attaching another exporter.
 
 Each Kafka node's volume has its own journal. The launcher forwards `--cache` (default `64M`) and `--batch-us` (default 200) to its exporter. Kafka producer acknowledgments follow Kafka's replication and filesystem flush semantics. [Disk write batching, recovery and storage limits](../crates/append-nbd/README.md#writes-reads-and-recovery)
 
@@ -101,12 +101,7 @@ python3 kafka/benchmark.py 127.0.0.1:9092 --records 40000 --rate 2000
 
 ## Verification
 
-Install `python3-libnbd` for the storage tests. The compatibility test opens a disk image captured before the NBD extraction. It checks inline and external payloads, writer fencing between plugins, and isolation from a standalone disk of the same name. [Standalone disk and fault tests](../crates/append-nbd/README.md#verify-the-standalone-disk)
-
-```sh
-cargo build --release --locked -p kafka-volume -p append-nbdkit -p append-proxy
-/usr/bin/python3 kafka/tests/volume_compat.py
-```
+The standalone disk tests cover writes, namespace isolation, recovery and writer fencing. [Run the disk tests](../crates/append-nbd/README.md#verify-the-standalone-disk)
 
 The original disk fault campaign completed 32 traces and replayed all 288 actions. Removing the expected offset from a displaced writer's publication produced a durable fencing violation. The same nine-action scenario passed and replayed with the normal conditional write. [Campaign](../verification/evidence/kafka/campaign.json) · [Retained counterexample](../verification/evidence/kafka/fence-minimized.json) · [Regression](../verification/evidence/kafka/fence-regression.json)
 

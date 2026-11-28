@@ -111,8 +111,6 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "hex",
- "libc",
- "nbdkit",
  "s3-proxy-client",
  "serde",
  "serde_json",
@@ -123,8 +121,11 @@ dependencies = [
 name = "append-nbdkit"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "append-nbd",
+ "libc",
  "nbdkit",
+ "tokio",
 ]
 
 [[package]]
@@ -1229,15 +1230,6 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "kafka-volume"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "append-nbd",
- "nbdkit",
 ]
 
 [[package]]

@@ -1,8 +1,6 @@
 #![doc = include_str!("../README.md")]
 mod index;
 mod journal;
-#[cfg(all(target_os = "linux", feature = "nbdkit-plugin"))]
-pub mod plugin;
 
 use anyhow::{anyhow, ensure, Context, Result};
 use bytes::{Bytes, BytesMut};
