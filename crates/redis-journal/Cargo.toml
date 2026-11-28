@@ -1,0 +1,21 @@
+[package]
+name = "redis-journal"
+description = "s3-append persistence for the Redis command engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+futures.workspace = true
+getrandom = "0.4"
+hex.workspace = true
+http = "1"
+s3-proxy-client = { path = "../s3-proxy-client" }
+sha2.workspace = true
+tokio.workspace = true

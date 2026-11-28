@@ -1,0 +1,2 @@
+# A unified diff prefixes an empty context line with a space.
+engine.patch whitespace=-blank-at-eol

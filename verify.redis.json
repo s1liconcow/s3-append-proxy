@@ -1,0 +1,57 @@
+{
+  "version": 1,
+  "name": "redis-journal",
+  "adapter": [
+    "python3",
+    "redis/tests/verify.py"
+  ],
+  "identity_files": [
+    "Cargo.lock",
+    "Cargo.toml",
+    "crates/redis-journal/Cargo.toml",
+    "crates/redis-journal/src/lib.rs",
+    "crates/redis-journal/src/journal.rs",
+    "crates/s3-proxy-client/src/append.rs",
+    "redis/build.sh",
+    "redis/engine.patch",
+    "redis/tests/support.py",
+    "redis/tests/verify.py",
+    "redis/tests/contract.json",
+    "target/release/s3-redis-server",
+    "target/release/append-proxy",
+    "verification/toolchain.json",
+    "rust-toolchain.toml"
+  ],
+  "contract_files": [
+    "redis/tests/verify.py",
+    "redis/tests/contract.json"
+  ],
+  "required_properties": [
+    "redis.ack",
+    "redis.recovery",
+    "redis.fence"
+  ],
+  "required_witnesses": [
+    "increment",
+    "transaction",
+    "restart",
+    "ack-then-crash",
+    "lost-receipt",
+    "commit-then-kill",
+    "refused-before-commit",
+    "takeover"
+  ],
+  "boundary": {
+    "controlled": [
+      "increment and transaction requests",
+      "native process restarts",
+      "offset fencing and HTTP faults before publication and after commit",
+      "in-memory append service"
+    ],
+    "uncontrolled": [
+      "OS scheduling, sockets and elapsed time",
+      "real S3 provider durability",
+      "external routing during takeover"
+    ]
+  }
+}

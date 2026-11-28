@@ -1,0 +1,8 @@
+{
+  "properties": {
+    "redis.ack": "A successful increment reply contains the value after exactly one execution. A refused or interrupted commit sends no success reply.",
+    "redis.recovery": "The served counter equals all committed increments, including a commit whose client connection was lost.",
+    "redis.fence": "After a second primary claims the journal, the previous primary cannot acknowledge a write."
+  },
+  "boundary": "One counter in DB 0, one or two native server processes, controlled HTTP append receipts and process kills. Wall clock, OS scheduling, real S3, and external routing are outside the model."
+}

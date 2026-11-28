@@ -5,6 +5,7 @@ members = [
     "crates/append-proxy",
     "crates/append-sim",
     "crates/append-verification",
+    "crates/redis-journal",
     "crates/s3-proxy-client",
     "crates/s3-proxy-python",
 ]

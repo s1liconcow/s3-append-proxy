@@ -1805,6 +1805,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "redis-journal"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "futures",
+ "getrandom 0.4.3",
+ "hex",
+ "http",
+ "s3-proxy-client",
+ "sha2 0.10.9",
+ "tokio",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"

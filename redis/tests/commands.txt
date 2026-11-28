@@ -1,0 +1,229 @@
+# Each line is one request on a persistent connection. Both servers start empty.
+PING
+ECHO "hello redis"
+SELECT 4
+FLUSHALL
+DBSIZE
+SET solo value
+RANDOMKEY
+OBJECT ENCODING solo
+TYPE solo
+KEYS solo
+SCAN 0 MATCH solo COUNT 10000
+GET solo
+APPEND solo 123
+STRLEN solo
+GETRANGE solo 0 4
+SUBSTR solo 0 4
+SETRANGE solo 2 XX
+GETSET solo replacement
+GETEX solo EX 60
+TTL solo
+PTTL solo
+PERSIST solo
+SETNX solo ignored
+MSET a 5 b 8
+MGET a b missing
+MSETNX a x c y
+INCR a
+INCRBY a 4
+DECR a
+DECRBY a 2
+INCRBYFLOAT b 0.125
+GETDEL b
+PSETEX millis 60000 val
+SETEX seconds 60 val
+EXPIRE seconds 50 XX
+PEXPIRE millis 52000 GT
+EXPIREAT seconds 4102444800
+PEXPIREAT millis 4102444800000
+EXPIRETIME seconds
+PEXPIRETIME millis
+EXISTS seconds millis missing
+TOUCH solo millis
+COPY solo copy
+RENAME copy renamed
+RENAMENX renamed destination
+MOVE destination 5
+SWAPDB 5 6
+SET bits A
+SETBIT bits 2 1
+GETBIT bits 2
+BITCOUNT bits
+BITPOS bits 1
+BITFIELD bits INCRBY u3 0 1
+BITFIELD_RO bits GET u3 0
+BITOP XOR xbits bits bits
+SET lcs1 abcdef
+SET lcs2 abefg
+LCS lcs1 lcs2
+UNLINK lcs1 lcs2
+DEL xbits
+HSET h only v
+HSETNX h only nope
+HEXISTS h only
+HGET h only
+HSTRLEN h only
+HKEYS h
+HVALS h
+HGETALL h
+HSCAN h 0
+HRANDFIELD h
+HMSET h a 1 b 2
+HLEN h
+HMGET h a b absent
+HINCRBY h a 3
+HINCRBYFLOAT h b 1.25
+HDEL h b
+LPUSH l b a
+RPUSH l c d
+LPUSHX l first
+RPUSHX l last
+LLEN l
+LINDEX l 1
+LINSERT l BEFORE c inserted
+LPOS l c
+LRANGE l 0 -1
+LSET l 0 new
+LTRIM l 0 -2
+LREM l 1 inserted
+RPOPLPUSH l l2
+BRPOPLPUSH l l2 1
+LMOVE l l2 LEFT RIGHT
+BLMOVE l l2 LEFT RIGHT 1
+LPUSH l 3 1 2
+SORT_RO l ALPHA
+SORT l ALPHA STORE sorted
+LMPOP 1 l LEFT COUNT 1
+BLMPOP 1 1 l RIGHT COUNT 1
+LPOP l2
+RPOP l2
+BLPOP l2 1
+BRPOP l2 1
+SADD s one
+SISMEMBER s one
+SMISMEMBER s one two
+SCARD s
+SMEMBERS s
+SSCAN s 0
+SRANDMEMBER s
+SADD t one two
+SDIFF t s
+SDIFFSTORE diff t s
+SINTER s t
+SINTERCARD 2 s t
+SINTERSTORE inter s t
+SUNION s s
+SUNIONSTORE union s t
+SMOVE t moved two
+SPOP moved
+SREM t one
+ZADD z 1 a 2 b 3 c
+ZCARD z
+ZCOUNT z 1 2
+ZSCORE z b
+ZMSCORE z a absent
+ZINCRBY z 2 a
+ZRANGE z 0 -1 WITHSCORES
+ZRANGEBYSCORE z 1 3
+ZREVRANGE z 0 -1
+ZREVRANGEBYSCORE z 4 0
+ZRANK z a
+ZREVRANK z a
+ZADD lex 0 a 0 b 0 c
+ZLEXCOUNT lex "[a" "[b"
+ZRANGEBYLEX lex - +
+ZREVRANGEBYLEX lex + -
+ZRANGESTORE zcopy z 0 -1
+ZDIFF 2 z zcopy
+ZDIFFSTORE zd 2 z zcopy
+ZINTER 2 z zcopy
+ZINTERCARD 2 z zcopy
+ZINTERSTORE zi 2 z zcopy
+ZUNION 2 z zcopy
+ZUNIONSTORE zu 2 z zcopy
+ZREMRANGEBYLEX lex "[a" "[b"
+ZSCAN lex 0
+ZRANDMEMBER lex
+ZREMRANGEBYSCORE zi 0 4
+ZREMRANGEBYRANK zu 0 1
+ZREM zcopy a
+ZPOPMAX zcopy
+ZPOPMIN zcopy
+ZADD pop 1 a 2 b 3 c 4 d
+BZPOPMAX pop 1
+BZPOPMIN pop 1
+ZMPOP 1 pop MIN COUNT 1
+BZMPOP 1 1 pop MAX COUNT 1
+PFADD visitors alice bob alice
+PFCOUNT visitors
+PFMERGE visitors2 visitors
+GEOADD places 13.36 38.11 Palermo 15.09 37.50 Catania
+GEOPOS places Palermo
+GEOHASH places Palermo
+GEODIST places Palermo Catania km
+GEORADIUS places 13.36 38.11 1000 km ASC
+GEORADIUS_RO places 13.36 38.11 1000 km ASC
+GEORADIUSBYMEMBER places Palermo 1000 km ASC
+GEORADIUSBYMEMBER_RO places Palermo 1000 km ASC
+GEOSEARCH places FROMMEMBER Palermo BYRADIUS 1000 km ASC
+GEOSEARCHSTORE nearby places FROMMEMBER Palermo BYRADIUS 1000 km ASC
+XADD stream 1-0 entry a
+XADD stream 2-0 entry b
+XLEN stream
+XRANGE stream - +
+XREVRANGE stream + -
+XREAD COUNT 1 STREAMS stream 0
+XINFO STREAM stream
+XGROUP CREATE stream group 0
+XREADGROUP GROUP group reader COUNT 1 STREAMS stream >
+XPENDING stream group
+XCLAIM stream group second 0 1-0 JUSTID
+XAUTOCLAIM stream group reader 0 0-0 JUSTID
+XACK stream group 1-0
+XDEL stream 1-0
+XTRIM stream MAXLEN 1
+XSETID stream 3-0
+WATCH a
+MULTI
+GET a
+INCR a
+EXEC
+WATCH a
+UNWATCH
+MULTI
+SET discarded yes
+DISCARD
+SCRIPT LOAD "return 42"
+EVAL "return redis.call('incr',KEYS[1])" 1 a
+EVAL_RO "return redis.call('get',KEYS[1])" 1 a
+FUNCTION LOAD "#!lua name=testlib\nredis.register_function{function_name='rofn', callback=function() return 42 end, flags={'no-writes'}}"
+FCALL rofn 0
+FCALL_RO rofn 0
+PUBLISH chan hello
+SPUBLISH shard hello
+PUBSUB NUMSUB chan
+CLIENT SETNAME comparison
+CLIENT GETNAME
+CONFIG GET databases
+CONFIG SET slowlog-log-slower-than -1
+SLOWLOG RESET
+SLOWLOG LEN
+LATENCY LATEST
+MEMORY USAGE solo
+COMMAND INFO get
+ACL WHOAMI
+ACL SETUSER testprobe on >testpass ~* &* +@all
+AUTH testprobe testpass
+LOLWUT VERSION 99
+MODULE LIST
+ROLE
+INFO server
+TIME
+LASTSAVE
+WAIT 0 100
+WAITAOF 1 0 100
+SAVE
+BGSAVE
+FLUSHDB
+RESET

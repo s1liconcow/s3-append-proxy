@@ -1,0 +1,230 @@
+use anyhow::{bail, ensure, Context, Result};
+use bytes::{Buf, Bytes, BytesMut};
+use futures::{stream, StreamExt, TryStreamExt};
+use s3_proxy_client::append::{AppendClient, AppendReply, Error};
+use sha2::{Digest, Sha256};
+use std::{io::Write, time::Duration};
+
+// These are on-storage format constants. A full part always has exactly this
+// many frames, so advancing to the next object never needs a second CAS.
+const FRAMES_PER_PART: u64 = 128;
+const INLINE: usize = 256 * 1024;
+const CHUNK: usize = 1024 * 1024;
+const HEADER: usize = 4 + 1 + 8 + 16 + 32;
+const MAGIC: &[u8; 4] = b"RJL1";
+const CLAIM: u8 = 0;
+const DATA: u8 = 1;
+const BLOB: u8 = 2;
+
+#[derive(Default)]
+struct Cursor {
+    part: u64,
+    frames: u64,
+    offset: u64,
+}
+
+impl Cursor {
+    fn advance(&mut self, bytes: usize) -> Result<()> {
+        self.offset = self
+            .offset
+            .checked_add(bytes as u64)
+            .context("journal offset overflow")?;
+        self.frames += 1;
+        if self.frames == FRAMES_PER_PART {
+            self.part = self.part.checked_add(1).context("journal part overflow")?;
+            self.frames = 0;
+            self.offset = 0;
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Journal {
+    client: AppendClient,
+    prefix: String,
+    cursor: Cursor,
+}
+
+impl Journal {
+    pub(super) fn new(client: AppendClient, name: &str) -> Result<Self> {
+        ensure!(
+            !name.is_empty()
+                && name.len() <= 128
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+            "S3_REDIS_NAME must be 1 to 128 ASCII letters, digits, dots, underscores or dashes"
+        );
+        Ok(Self {
+            client,
+            prefix: format!("redis-aof/v1/{name}"),
+            cursor: Cursor::default(),
+        })
+    }
+
+    fn part_key(&self) -> String {
+        format!("{}/log/{:016x}", self.prefix, self.cursor.part)
+    }
+
+    fn chunk_key(&self, id: &[u8], index: u64) -> String {
+        format!("{}/blob/{}/{index:016x}", self.prefix, hex::encode(id))
+    }
+
+    // Native AOF bytes already encode absolute expiries, selected databases,
+    // resolved randomness and transaction boundaries. Treat them as opaque.
+    pub(super) async fn commit(&mut self, data: &[u8]) -> Result<()> {
+        let mut id = [0; 16];
+        getrandom::fill(&mut id).context("cannot allocate journal intent")?;
+        let kind = if data.is_empty() {
+            CLAIM
+        } else if data.len() <= INLINE {
+            DATA
+        } else {
+            BLOB
+        };
+        let size = HEADER + if kind == DATA { data.len() } else { 0 };
+        let mut frame = Vec::with_capacity(size);
+        frame.extend_from_slice(MAGIC);
+        frame.push(kind);
+        frame.extend_from_slice(&(data.len() as u64).to_be_bytes());
+        frame.extend_from_slice(&id);
+        frame.extend_from_slice(&Sha256::digest(data));
+        if kind == DATA {
+            frame.extend_from_slice(data);
+        } else if kind == BLOB {
+            let journal = &*self;
+            stream::iter(data.chunks(CHUNK).enumerate())
+                .map(|(i, bytes)| async move {
+                    let key = journal.chunk_key(&id, i as u64);
+                    post(&journal.client, &key, &id, 0, Bytes::copy_from_slice(bytes)).await?;
+                    Ok::<_, anyhow::Error>(())
+                })
+                .buffer_unordered(4)
+                .try_collect::<()>()
+                .await?;
+        }
+        // Only this CAS publishes the flush, including when payload chunks
+        // were staged successfully by a writer that subsequently crashed.
+        let receipt = post(
+            &self.client,
+            &self.part_key(),
+            &id,
+            self.cursor.offset,
+            frame.into(),
+        )
+        .await?;
+        ensure!(
+            receipt.receipt.generation == self.cursor.frames + 1,
+            "unexpected journal generation"
+        );
+        self.cursor.advance(size)
+    }
+
+    pub(super) async fn recover_and_claim(&mut self, output: &mut impl Write) -> Result<()> {
+        loop {
+            let part = self.cursor.part;
+            let key = self.part_key();
+            let Some(end) = self.client.length(&key).await? else {
+                break;
+            };
+            ensure!(
+                end > 0 && end <= FRAMES_PER_PART * (HEADER + INLINE) as u64,
+                "invalid journal part length"
+            );
+            let mut read = 0;
+            let mut buffer = BytesMut::new();
+            while read < end {
+                let next = end.min(read + CHUNK as u64);
+                buffer.extend_from_slice(&self.client.read_range(&key, read..next).await?);
+                read = next;
+                while buffer.len() >= HEADER {
+                    ensure!(
+                        self.cursor.part == part,
+                        "extra records in a sealed journal part"
+                    );
+                    let kind = buffer[4];
+                    let length = u64::from_be_bytes(buffer[5..13].try_into()?);
+                    ensure!(&buffer[..4] == MAGIC, "unknown journal format");
+                    let stored = match kind {
+                        CLAIM if length == 0 => 0,
+                        DATA if (1..=INLINE as u64).contains(&length) => length as usize,
+                        BLOB if length > INLINE as u64 && length <= isize::MAX as u64 => 0,
+                        _ => bail!("invalid journal frame"),
+                    };
+                    if buffer.len() < HEADER + stored {
+                        break;
+                    }
+                    let payload = &buffer[HEADER..HEADER + stored];
+                    let mut hash = Sha256::new();
+                    if kind == BLOB {
+                        let id = &buffer[13..29];
+                        let mut chunks = stream::iter(0..length.div_ceil(CHUNK as u64))
+                            .map(|i| {
+                                let n = (length - i * CHUNK as u64).min(CHUNK as u64);
+                                let key = self.chunk_key(id, i);
+                                let client = &self.client;
+                                async move { client.read_range(&key, 0..n).await }
+                            })
+                            .buffered(4);
+                        while let Some(chunk) = chunks.try_next().await? {
+                            hash.update(&chunk);
+                            output.write_all(&chunk)?;
+                        }
+                    } else {
+                        hash.update(payload);
+                        output.write_all(payload)?;
+                    }
+                    ensure!(
+                        hash.finalize()[..] == buffer[29..HEADER],
+                        "journal checksum mismatch"
+                    );
+                    buffer.advance(HEADER + stored);
+                    self.cursor.advance(HEADER + stored)?;
+                }
+            }
+            ensure!(buffer.is_empty(), "incomplete journal frame");
+            if self.cursor.part == part {
+                break;
+            }
+        }
+        output.flush()?;
+        self.commit(&[])
+            .await
+            .context("could not claim journal for this primary")
+    }
+}
+
+async fn post(
+    client: &AppendClient,
+    key: &str,
+    id: &[u8; 16],
+    offset: u64,
+    data: Bytes,
+) -> Result<AppendReply> {
+    let intent = hex::encode(id);
+    for attempt in 0..3 {
+        match client
+            .append(key, &intent, data.clone(), Some(offset))
+            .await
+        {
+            Ok(receipt) => return Ok(receipt),
+            Err(Error::Status(status)) if status.as_u16() == 409 => {
+                bail!("journal offset conflict: another primary advanced this database")
+            }
+            Err(error) => {
+                let transient = match &error {
+                    Error::Status(status) => {
+                        matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
+                    }
+                    Error::Timeout | Error::Transport(_) | Error::Response => true,
+                    _ => false,
+                };
+                if !transient || attempt == 2 {
+                    return Err(error).context("append did not return a valid receipt");
+                }
+                tokio::time::sleep(Duration::from_millis(25 << attempt)).await;
+            }
+        }
+    }
+    unreachable!()
+}

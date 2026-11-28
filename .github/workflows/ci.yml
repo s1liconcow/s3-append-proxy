@@ -43,3 +43,16 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 14
+  redis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: redis/build.sh --reference
+      - run: cargo build --release --locked -p append-proxy
+      - run: python3 redis/tests/compatibility.py
+      - run: python3 redis/tests/barriers.py
+      - run: python3 redis/tests/recovery.py
+      - run: python3 redis/tests/recovery.py --rustfs
+      - run: python3 scripts/install-verifier.py
+      - run: .tools/bin/verify-local run verify.redis.json --out .verify/redis --runs 12 --steps 16 --seconds 120 --timeout 8 --seed 73

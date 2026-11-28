@@ -1,0 +1,24 @@
+{
+  "reference": "Redis OSS 7.2.17",
+  "redis_commit": "83937c51afb53e1c69661c8e1533e0e19b896fe1",
+  "harness": "Redis upstream runtest, external server, one test client",
+  "backend": "s3-append memory",
+  "tag_exclusions": [
+    "needs:debug",
+    "needs:repl",
+    "slow",
+    "needs:pfdebug"
+  ],
+  "suites": [
+    "unit/type/incr",
+    "unit/bitfield",
+    "unit/bitops",
+    "unit/type/string",
+    "unit/multi",
+    "unit/type/hash",
+    "unit/geo",
+    "unit/pubsub"
+  ],
+  "passed": 391,
+  "failed": 0
+}
