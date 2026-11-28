@@ -43,9 +43,20 @@ async fn list() -> Result<(), Box<dyn std::error::Error>> {
 
 When [gateway writeback](../../docs/s3-api.md#durable-writeback) is enabled, a successful PUT with `X-Append-Writeback: pending` is durable on the gateway SSD. The upload is still queued for S3. GET and HEAD can return that pending object with its local ETag until the upload completes.
 
-## Shared B-tree and SQL
+## Shared B+ tree and SQL
 
-Enable the `database` feature and point `AppendClient` at the append service's origin. This endpoint serves `/v1/objects/` and uses a bearer token where configured. The append client also exposes `append`, `length`, and `read_range` directly.
+Point `AppendClient` at the append service's origin. This endpoint serves `/v1/objects/` and uses a bearer token where configured. The append client also exposes `append`, `length`, and `read_range` directly.
+
+Open a named B+ tree with `AppendClient::btree` in the default build. Its leaves hold byte keys and values. Branches route point lookups and ordered scans, and each transaction uses a stable snapshot.
+
+```rust
+let mut tree = client.btree("catalog")?;
+let mut tx = tree.begin().await?;
+tx.insert(b"A-100", b"Travel mug");
+tx.commit().await?;
+```
+
+Enable the `database` feature to use SQLite with the same named store. SQL reads the B+ tree through the read-only `shared_btree` virtual table, which uses the tree for key lookups and range predicates. Edit the tree with `tx.btree()` and use SQL to read or write relational tables.
 
 ```bash
 cargo add --git https://github.com/s1liconcow/s3-append-proxy.git s3-proxy-client --features database
@@ -83,8 +94,8 @@ async fn update_catalog() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Handles at the same origin with the same database name see committed changes on the next `begin`. Each transaction pins its own snapshot. B-tree keys and values are SQLite BLOBs. Scans use byte order, an inclusive start, and an exclusive end. Dropping a transaction discards its local writes. SQL accepts one parameterized statement per call. The client manages transaction control and connection settings and reserves the `shared_btree` table schema.
+Handles at the same origin with the same name see committed changes on the next `begin`. Tree scans use byte order, an inclusive start, and an exclusive end. SQL reads byte keys and values as SQLite BLOBs and accepts one parameterized statement per call. Dropping a transaction discards its local writes.
 
-A successful write appends one record of changed SQLite pages for the whole transaction. If another writer commits first, `commit` returns `database::Error::Conflict`. Start a fresh transaction and reapply the operation. If a commit times out, loses its reply, or is cancelled, keep the handle and call `retry_commit` to resolve the original idempotency key, offset, and bytes.
+A successful write appends one record containing the transaction's key edits and any changed SQLite pages. If another writer commits first, `commit` returns `Error::Conflict`. Start a fresh transaction and reapply the operation. If a commit times out, loses its reply, or is cancelled, keep the handle and call `retry_commit` to resolve the original idempotency key, offset, and bytes.
 
-Each commit can encode up to 1 MiB of changes, and the in-memory SQLite image can hold up to 64 MiB. New handles replay the object's history. Open handles fetch only the appended suffix. The append service's configured payload and per-object record limits also apply. Reserve the `s3-proxy-client/db/v1/` object prefix for database records. [Append service semantics](../../docs/s3-semantics.md)
+Each commit can encode up to 1 MiB, and the in-memory SQLite image can hold up to 64 MiB. New handles replay the object's history. Open handles fetch only the appended suffix. The `database` feature also reads earlier SQLite-only logs to recover their original keys. The append service's payload and record limits apply to both APIs. Reserve the `s3-proxy-client/db/v1/` object prefix for their records. [Append service semantics](../../docs/s3-semantics.md)

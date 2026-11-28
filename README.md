@@ -27,7 +27,7 @@ The protocol and async toolbox dependencies and the verifier installer are pinne
 | --- | --- |
 | `append-core` | Pure production append planning, idempotency intent, offsets, receipts, and manifest validation |
 | `append-proxy` | Axum HTTP server, S3 adapter, immutable segments, conditional manifest writes, snapshot reads, and benchmark binary |
-| `s3-proxy-client` | Pooled S3 and append clients with optional shared B-tree and SQL |
+| `s3-proxy-client` | Pooled S3 and append clients with a shared B+ tree and optional SQL |
 | `append-verification` | Production HTTP and S3 client verification with deterministic async scheduling and complete history checks |
 | `append-sim` | Controlled transition adapter calling the production planner and an independent history oracle |
 | `verification/` | Property contract, toolchain pin, reduced scenario, and retained evidence |

@@ -16,6 +16,7 @@ use s3_proxy_client::{
     append::{self, AppendClient},
     database::{params, Error, Value},
 };
+use sha2::{Digest, Sha256};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -160,6 +161,145 @@ async fn independent_handles_share_btree_and_sql_with_pinned_reads() {
     assert_eq!(
         tx.query("SELECT cents FROM prices", []).unwrap().rows,
         vec![vec![Value::Integer(1599)]]
+    );
+}
+
+#[tokio::test]
+async fn standalone_tree_commits_are_queryable_by_sql() {
+    let server = Server::start(app(Arc::new(InMemory::new()))).await;
+    let mut tree = server.client().btree("data").unwrap();
+    let mut peer = server.client().btree("data").unwrap();
+    let pinned = peer.begin().await.unwrap();
+    let mut change = tree.begin().await.unwrap();
+    change.insert(b"a", b"small");
+    change.insert(b"b", b"medium");
+    change.insert(b"c", b"large");
+    change.commit().await.unwrap();
+    assert_eq!(pinned.get(b"b"), None);
+    drop(pinned);
+    assert_eq!(peer.begin().await.unwrap().get(b"b").unwrap(), b"medium");
+
+    let mut database = server.client().database("data").unwrap();
+    let tx = database.begin().await.unwrap();
+    let query = "SELECT value FROM shared_btree WHERE key > x'61' AND key <= x'63' ORDER BY key";
+    let plan = tx
+        .query(&format!("EXPLAIN QUERY PLAN {query}"), [])
+        .unwrap();
+    assert!(plan
+        .rows
+        .iter()
+        .flatten()
+        .any(|value| { matches!(value, Value::Text(text) if text.contains("key range")) }));
+    assert_eq!(
+        tx.query(query, []).unwrap().rows,
+        [
+            vec![Value::Blob(b"medium".to_vec())],
+            vec![Value::Blob(b"large".to_vec())]
+        ]
+    );
+    tx.btree().insert(b"b", b"updated").unwrap();
+    tx.execute("CREATE TABLE items (id BLOB PRIMARY KEY)", [])
+        .unwrap();
+    tx.execute("INSERT INTO items VALUES (x'62')", []).unwrap();
+    assert_eq!(
+        tx.query(
+            "SELECT b.value FROM items i JOIN shared_btree b ON i.id = b.key",
+            [],
+        )
+        .unwrap()
+        .rows,
+        [vec![Value::Blob(b"updated".to_vec())]]
+    );
+    tx.commit().await.unwrap();
+    let mut change = tree.begin().await.unwrap();
+    assert_eq!(change.get(b"b").unwrap(), b"updated");
+    assert!(!change.remove(b"missing"));
+    assert!(change.remove(b"c"));
+    change.commit().await.unwrap();
+
+    let tx = database.begin().await.unwrap();
+    assert!(tx
+        .query("SELECT value FROM shared_btree WHERE key = x'63'", [])
+        .unwrap()
+        .rows
+        .is_empty());
+    assert_eq!(
+        tx.query("SELECT count(*) FROM items", []).unwrap().rows,
+        [vec![Value::Integer(1)]]
+    );
+    tx.execute("UPDATE items SET id = x'64'", []).unwrap();
+    let mut change = tree.begin().await.unwrap();
+    change.insert(b"d", b"new");
+    change.commit().await.unwrap();
+    assert!(matches!(tx.commit().await, Err(Error::Conflict)));
+    let tx = database.begin().await.unwrap();
+    assert_eq!(
+        tx.query("SELECT id FROM items", []).unwrap().rows,
+        [vec![Value::Blob(b"b".to_vec())]]
+    );
+    assert_eq!(tx.btree().get(b"d").unwrap().unwrap(), b"new");
+}
+
+#[tokio::test]
+async fn legacy_sqlite_records_replay_into_the_btree() {
+    let server = Server::start(app(Arc::new(InMemory::new()))).await;
+    let client = server.client();
+    let legacy = {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "PRAGMA page_size = 4096;
+             CREATE TABLE shared_btree (key BLOB PRIMARY KEY, value BLOB NOT NULL) STRICT, WITHOUT ROWID;
+             INSERT INTO shared_btree VALUES (x'61', x'31'), (x'62', x'32');
+             CREATE TABLE inventory (count INTEGER NOT NULL);
+             INSERT INTO inventory VALUES (18)",
+        )
+        .unwrap();
+        let image = connection.serialize(rusqlite::MAIN_DB).unwrap();
+        let (pages, remainder) = image.as_chunks::<4096>();
+        assert!(remainder.is_empty());
+        let count = (pages.len() as u32).to_be_bytes();
+        let mut record = b"S3DBv1\0\0".to_vec();
+        record.extend_from_slice(&count);
+        record.extend_from_slice(&count);
+        for (index, page) in pages.iter().enumerate() {
+            record.extend_from_slice(&(index as u32).to_be_bytes());
+            record.extend_from_slice(page);
+        }
+        let checksum = Sha256::digest(&record);
+        record.extend_from_slice(&checksum);
+        Bytes::from(record)
+    };
+    client
+        .append(DB_LOG, "legacy-import", legacy, Some(0))
+        .await
+        .unwrap();
+    let mut standalone = client.btree("data").unwrap();
+    let mut tx = standalone.begin().await.unwrap();
+    assert_eq!(tx.get(b"a").unwrap(), b"1");
+    assert!(tx.remove(b"b"));
+    tx.insert(b"c", b"3");
+    tx.commit().await.unwrap();
+
+    let mut database = client.database("data").unwrap();
+    let tx = database.begin().await.unwrap();
+    assert_eq!(
+        tx.query("SELECT key, value FROM shared_btree ORDER BY key", [])
+            .unwrap()
+            .rows,
+        [
+            vec![Value::Blob(b"a".to_vec()), Value::Blob(b"1".to_vec())],
+            vec![Value::Blob(b"c".to_vec()), Value::Blob(b"3".to_vec())]
+        ]
+    );
+    tx.execute("UPDATE inventory SET count = count + 1", [])
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut reopened = server.client().database("data").unwrap();
+    let tx = reopened.begin().await.unwrap();
+    assert_eq!(tx.btree().get(b"c").unwrap().unwrap(), b"3");
+    assert_eq!(
+        tx.query("SELECT count FROM inventory", []).unwrap().rows,
+        [vec![Value::Integer(19)]]
     );
 }
 

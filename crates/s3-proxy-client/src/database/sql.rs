@@ -1,14 +1,16 @@
+use bytes::Bytes;
 use rusqlite::{
     config::DbConfig,
     hooks::{AuthAction, AuthContext, Authorization},
-    params,
     types::{Value, ValueRef},
-    Connection, OptionalExtension, Params, MAIN_DB,
+    Connection, Params, MAIN_DB,
 };
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use super::{
-    pages::{MAX_IMAGE_PAGES, PAGE_BYTES},
-    Database, Error,
+use super::{table, Database, Entry, Error};
+use crate::{
+    btree::{index::Index, Edits},
+    store::pages::{MAX_IMAGE_PAGES, PAGE_BYTES},
 };
 
 const BTREE_TABLE: &str = "shared_btree";
@@ -18,6 +20,7 @@ const BTREE_TABLE: &str = "shared_btree";
 pub struct Transaction<'db> {
     database: &'db mut Database,
     connection: Connection,
+    edits: Arc<Mutex<Edits>>,
     initial_image: Option<Vec<u8>>,
 }
 
@@ -28,22 +31,22 @@ pub struct QueryResult {
 }
 
 impl<'db> Transaction<'db> {
-    pub(super) fn begin(database: &'db mut Database) -> Result<Self, Error> {
-        let mut connection = Connection::open_in_memory()?;
-        let image = &database.snapshot.image;
-        let initial_image = if image.is_empty() {
-            connection.pragma_update(None, "page_size", PAGE_BYTES as i64)?;
-            connection.execute_batch(
-                "CREATE TABLE shared_btree (key BLOB PRIMARY KEY, value BLOB NOT NULL)
-                 STRICT, WITHOUT ROWID",
-            )?;
+    pub(super) fn begin(database: &'db mut Database, edits: Edits) -> Result<Self, Error> {
+        let image = database.store.image();
+        let connection = open_image(image)?;
+        let edits = Arc::new(Mutex::new(edits));
+        table::register(&connection, edits.clone())?;
+        if database.store.has_legacy_table() {
+            connection.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, false)?;
+            connection.execute_batch("DROP TABLE main.shared_btree")?;
+        }
+        connection
+            .execute_batch("CREATE VIRTUAL TABLE IF NOT EXISTS shared_btree USING append_btree")?;
+        let initial_image = if image.is_empty() || database.store.has_legacy_table() {
             Some(connection.serialize(MAIN_DB)?.to_vec())
         } else {
-            connection.deserialize_read_exact(MAIN_DB, image.as_slice(), image.len(), false)?;
             None
         };
-        connection.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
-        connection.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
         connection.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, true)?;
         connection.pragma_update(None, "max_page_count", MAX_IMAGE_PAGES as i64)?;
         connection.execute_batch("BEGIN")?;
@@ -51,6 +54,7 @@ impl<'db> Transaction<'db> {
         Ok(Self {
             database,
             connection,
+            edits,
             initial_image,
         })
     }
@@ -88,10 +92,11 @@ impl<'db> Transaction<'db> {
         })
     }
 
-    /// Access the ordered key-value table within this transaction.
+    /// Access the shared B+ tree within this transaction.
     pub fn btree(&self) -> BTree<'_> {
         BTree {
             connection: &self.connection,
+            edits: &self.edits,
         }
     }
 
@@ -101,16 +106,17 @@ impl<'db> Transaction<'db> {
         let Self {
             database,
             connection,
+            edits,
             initial_image,
         } = self;
         ensure_active(&connection)?;
         connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         connection.execute_batch("COMMIT")?;
+        let edits = std::mem::take(&mut *edits.lock().map_err(|_| Error::Aborted)?);
         {
             let image = connection.serialize(MAIN_DB)?;
-            if initial_image.as_deref() != Some(&*image) {
-                database.prepare_commit(&image)?;
-            }
+            let updated_image = (initial_image.as_deref() != Some(&*image)).then_some(&*image);
+            database.store.prepare_commit(edits, updated_image)?;
         }
         drop(connection);
         database.retry_commit().await?;
@@ -118,48 +124,26 @@ impl<'db> Transaction<'db> {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct Entry {
-    pub key: Vec<u8>,
-    pub value: Vec<u8>,
-}
-
-/// Byte-keyed B-tree stored in the SQL table `shared_btree`.
+/// The B+ tree as seen by the current SQL transaction.
 pub struct BTree<'tx> {
     connection: &'tx Connection,
+    edits: &'tx Mutex<Edits>,
 }
 
 impl BTree<'_> {
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-        ensure_active(self.connection)?;
-        Ok(self
-            .connection
-            .query_row(
-                "SELECT value FROM main.shared_btree WHERE key = ?1",
-                [key],
-                |row| row.get(0),
-            )
-            .optional()?)
+        Ok(self.edits()?.get(key))
     }
 
     /// Insert a key or replace its value.
     pub fn insert(&self, key: &[u8], value: &[u8]) -> Result<(), Error> {
-        ensure_active(self.connection)?;
-        self.connection.execute(
-            "INSERT INTO main.shared_btree (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, value],
-        )?;
+        self.edits()?.insert(key, value);
         Ok(())
     }
 
     /// Return whether the key was removed.
     pub fn remove(&self, key: &[u8]) -> Result<bool, Error> {
-        ensure_active(self.connection)?;
-        Ok(self
-            .connection
-            .execute("DELETE FROM main.shared_btree WHERE key = ?1", [key])?
-            != 0)
+        Ok(self.edits()?.remove(key))
     }
 
     /// Return up to `limit` entries in byte order, starting at the inclusive
@@ -170,24 +154,38 @@ impl BTree<'_> {
         end: Option<&[u8]>,
         limit: u32,
     ) -> Result<Vec<Entry>, Error> {
-        ensure_active(self.connection)?;
-        let predicate = match (start, end) {
-            (Some(_), Some(_)) => "WHERE key >= ?1 AND key < ?2",
-            (Some(_), None) => "WHERE key >= ?1",
-            (None, Some(_)) => "WHERE key < ?2",
-            (None, None) => "",
-        };
-        let mut statement = self.connection.prepare(&format!(
-            "SELECT key, value FROM main.shared_btree {predicate} ORDER BY key LIMIT ?3"
-        ))?;
-        let rows = statement.query_map(params![start, end, limit], |row| {
-            Ok(Entry {
-                key: row.get(0)?,
-                value: row.get(1)?,
-            })
-        })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        Ok(self.edits()?.scan(start, end, limit))
     }
+
+    fn edits(&self) -> Result<MutexGuard<'_, Edits>, Error> {
+        ensure_active(self.connection)?;
+        self.edits.lock().map_err(|_| Error::Aborted)
+    }
+}
+
+fn open_image(image: &[u8]) -> Result<Connection, Error> {
+    let mut connection = Connection::open_in_memory()?;
+    if image.is_empty() {
+        connection.pragma_update(None, "page_size", PAGE_BYTES as i64)?;
+    } else {
+        connection.deserialize_read_exact(MAIN_DB, image, image.len(), false)?;
+    }
+    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
+    Ok(connection)
+}
+
+pub(crate) fn import_legacy_index(image: &[u8]) -> Result<Index, Error> {
+    let connection = open_image(image)?;
+    let mut statement = connection.prepare("SELECT key, value FROM main.shared_btree")?;
+    let mut rows = statement.query([])?;
+    let mut index = Index::default();
+    while let Some(row) = rows.next()? {
+        let key: Vec<u8> = row.get(0)?;
+        let value: Vec<u8> = row.get(1)?;
+        index.insert(Bytes::from(key), Bytes::from(value));
+    }
+    Ok(index)
 }
 
 fn ensure_active(connection: &Connection) -> Result<(), Error> {
@@ -211,6 +209,7 @@ fn authorize(context: AuthContext<'_>) -> Authorization {
         | AuthAction::CreateVtable { .. }
         | AuthAction::DropVtable { .. } => Authorization::Deny,
         AuthAction::AlterTable { table_name, .. }
+        | AuthAction::CreateTable { table_name }
         | AuthAction::DropTable { table_name }
         | AuthAction::CreateIndex { table_name, .. }
         | AuthAction::CreateTrigger { table_name, .. }

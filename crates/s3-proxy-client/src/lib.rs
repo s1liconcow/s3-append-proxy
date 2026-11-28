@@ -3,12 +3,14 @@
 //! Clone one [Client] to share its connection pool. [Client::execute] accepts
 //! arbitrary S3 REST targets and streams both bodies. The caller owns S3
 //! status and XML handling, body deadlines, and retries.
-//! [append::AppendClient] uses the separate append API. The `database` feature
-//! adds a shared SQLite database on top of that API.
+//! [append::AppendClient] uses the separate append API. It can open a shared
+//! [B+ tree](btree). The `database` feature adds SQLite transactions and queries.
 
 pub mod append;
+pub mod btree;
 #[cfg(feature = "database")]
 pub mod database;
+mod store;
 
 use bytes::Bytes;
 use chrono::Utc;

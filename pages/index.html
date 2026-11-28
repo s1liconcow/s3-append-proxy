@@ -133,14 +133,14 @@
       <div class="policy-grid">
         <article>
           <h3>Key-value</h3>
-          <p>Store byte keys and values in a shared B-tree. Look up a product by key or scan a range of keys to find every product ID starting with <code>A-</code>.</p>
+          <p>Use the shared B+ tree directly to store byte keys and values. Look up a product by key or scan a range for every product ID starting with <code>A-</code>.</p>
         </article>
         <article>
           <h3>SQL</h3>
-          <p>Create tables, update rows, and run queries with SQLite in the client. For example, join product labels from the B-tree with prices in a SQL table.</p>
+          <p>SQLite can query the B+ tree as a table. For example, join product labels from the tree with prices in a SQL table.</p>
         </article>
       </div>
-      <p class="append-commit">Clients build a local SQLite snapshot by replaying the shared log. A transaction appends its changed pages in one record, so key-value and SQL updates become visible together. If the reply is lost, retry with the same idempotency key, offset, and bytes to recover the original receipt.</p>
+      <p class="append-commit">Clients replay the shared log to rebuild the B+ tree and any SQLite pages. A transaction appends its key edits and changed SQL pages in one record, so both become visible together. If the reply is lost, retry with the same idempotency key, offset, and bytes to recover the original receipt.</p>
       <div class="doc-links">
         <a href="https://github.com/s1liconcow/s3-append-proxy/blob/main/crates/s3-proxy-client/README.md#shared-b-tree-and-sql">Rust database example <span aria-hidden="true">↗</span></a>
         <a href="https://github.com/s1liconcow/s3-append-proxy/blob/main/docs/s3-semantics.md#commit-and-retry-protocol">Append protocol <span aria-hidden="true">↗</span></a>
