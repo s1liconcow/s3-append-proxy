@@ -1,8 +1,14 @@
-//! Asynchronous SigV4 transport for the native S3 gateway.
+//! Asynchronous clients for the native S3 gateway and append service.
 //!
 //! Clone one [Client] to share its connection pool. [Client::execute] accepts
 //! arbitrary S3 REST targets and streams both bodies. The caller owns S3
 //! status and XML handling, body deadlines, and retries.
+//! [append::AppendClient] uses the separate append API. The `database` feature
+//! adds a shared SQLite database on top of that API.
+
+pub mod append;
+#[cfg(feature = "database")]
+pub mod database;
 
 use bytes::Bytes;
 use chrono::Utc;
@@ -27,7 +33,8 @@ use std::{error::Error as StdError, ops::Range, sync::Arc, time::Duration};
 use thiserror::Error;
 
 type BoxError = Box<dyn StdError + Send + Sync>;
-type Transport = HttpClient<HttpsConnector<HttpConnector>, UnsyncBoxBody<Bytes, BoxError>>;
+type RequestBody = UnsyncBoxBody<Bytes, BoxError>;
+type Transport = HttpClient<HttpsConnector<HttpConnector>, RequestBody>;
 const PAYLOAD_HASH: &str = "x-amz-content-sha256";
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const QUERY_ESCAPE: &AsciiSet = &NON_ALPHANUMERIC
@@ -100,15 +107,7 @@ impl ClientBuilder {
     }
 
     pub fn build(self) -> Result<Client, Error> {
-        let scheme = self.endpoint.scheme_str();
-        let authority = self.endpoint.authority().ok_or(Error::Endpoint)?;
-        if !(scheme == Some("https") || (self.allow_http && scheme == Some("http")))
-            || self.endpoint.path() != "/"
-            || self.endpoint.query().is_some()
-            || authority.as_str().contains('@')
-        {
-            return Err(Error::Endpoint);
-        }
+        let host = endpoint_host(&self.endpoint, self.allow_http)?;
         if self.region.is_empty()
             || !self
                 .region
@@ -122,23 +121,6 @@ impl ClientBuilder {
         {
             return Err(Error::Identity);
         }
-        let host = HeaderValue::from_str(authority.as_str()).map_err(|_| Error::Endpoint)?;
-        let mut tcp = HttpConnector::new();
-        tcp.enforce_http(false);
-        tcp.set_nodelay(true);
-        tcp.set_connect_timeout(Some(Duration::from_secs(5)));
-        let connector = HttpsConnectorBuilder::new()
-            .with_native_roots()
-            .map_err(Error::Tls)?
-            .https_or_http()
-            .enable_http1()
-            .enable_http2()
-            .wrap_connector(tcp);
-        let http = HttpClient::builder(TokioExecutor::new())
-            .pool_timer(TokioTimer::new())
-            .pool_idle_timeout(Duration::from_secs(90))
-            .retry_canceled_requests(false)
-            .build(connector);
         Ok(Client {
             config: Arc::new(Config {
                 endpoint: self.endpoint,
@@ -147,7 +129,7 @@ impl ClientBuilder {
                 credentials: self.credentials,
                 header_timeout: self.header_timeout,
             }),
-            http,
+            http: new_transport()?,
         })
     }
 }
@@ -276,21 +258,68 @@ impl Client {
                 },
             ));
         self.config.sign(&method, &target, &mut headers)?;
-        let uri = Uri::builder()
-            .scheme(self.config.endpoint.scheme().unwrap().clone())
-            .authority(self.config.endpoint.authority().unwrap().clone())
-            .path_and_query(target)
-            .build()
-            .map_err(|_| Error::Target)?;
-        let mut request = Request::new(body.map_err(Into::into).boxed_unsync());
-        *request.method_mut() = method;
-        *request.uri_mut() = uri;
-        *request.headers_mut() = headers;
+        let request = request(&self.config.endpoint, method, target, headers, body)?;
         tokio::time::timeout(self.config.header_timeout, self.http.request(request))
             .await
             .map_err(|_| Error::Timeout)?
             .map_err(Error::Transport)
     }
+}
+
+fn endpoint_host(endpoint: &Uri, allow_http: bool) -> Result<HeaderValue, Error> {
+    let scheme = endpoint.scheme_str();
+    let authority = endpoint.authority().ok_or(Error::Endpoint)?;
+    if !(scheme == Some("https") || (allow_http && scheme == Some("http")))
+        || endpoint.path() != "/"
+        || endpoint.query().is_some()
+        || authority.as_str().contains('@')
+    {
+        return Err(Error::Endpoint);
+    }
+    HeaderValue::from_str(authority.as_str()).map_err(|_| Error::Endpoint)
+}
+
+fn new_transport() -> Result<Transport, Error> {
+    let mut tcp = HttpConnector::new();
+    tcp.enforce_http(false);
+    tcp.set_nodelay(true);
+    tcp.set_connect_timeout(Some(Duration::from_secs(5)));
+    let connector = HttpsConnectorBuilder::new()
+        .with_native_roots()
+        .map_err(Error::Tls)?
+        .https_or_http()
+        .enable_http1()
+        .enable_http2()
+        .wrap_connector(tcp);
+    Ok(HttpClient::builder(TokioExecutor::new())
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(Duration::from_secs(90))
+        .retry_canceled_requests(false)
+        .build(connector))
+}
+
+fn request<B>(
+    endpoint: &Uri,
+    method: Method,
+    target: PathAndQuery,
+    headers: HeaderMap,
+    body: B,
+) -> Result<Request<RequestBody>, Error>
+where
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    let uri = Uri::builder()
+        .scheme(endpoint.scheme().unwrap().clone())
+        .authority(endpoint.authority().unwrap().clone())
+        .path_and_query(target)
+        .build()
+        .map_err(|_| Error::Target)?;
+    let mut request = Request::new(body.map_err(Into::into).boxed_unsync());
+    *request.method_mut() = method;
+    *request.uri_mut() = uri;
+    *request.headers_mut() = headers;
+    Ok(request)
 }
 
 impl Config {

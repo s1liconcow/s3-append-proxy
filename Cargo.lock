@@ -1887,8 +1887,10 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 name = "s3-proxy-client"
 version = "0.1.0"
 dependencies = [
+ "append-core",
  "bytes",
  "chrono",
+ "getrandom 0.4.3",
  "hex",
  "http",
  "http-body",
@@ -1897,7 +1899,10 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "percent-encoding",
+ "rusqlite",
  "s3s-sigv4",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",

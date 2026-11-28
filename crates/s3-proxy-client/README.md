@@ -42,3 +42,49 @@ async fn list() -> Result<(), Box<dyn std::error::Error>> {
 `get`, `head`, `get_range`, and `put_bytes` build path-style object requests. `put_bytes` signs a SHA-256 digest and sends the supplied shared buffer. For large bodies, pass an HTTP body to `execute` and consume successful downloads as frames. The raw API signs the encoded target and supplied operation headers. It uses `UNSIGNED-PAYLOAD` for streaming uploads without a supplied hash. The caller handles S3 response codes, XML, retries, and response body deadlines. Plain HTTP requires explicit `.allow_http(true)`.
 
 When [gateway writeback](../../docs/s3-api.md#durable-writeback) is enabled, a successful PUT with `X-Append-Writeback: pending` is durable on the gateway SSD. The upload is still queued for S3. GET and HEAD can return that pending object with its local ETag until the upload completes.
+
+## Shared B-tree and SQL
+
+Enable the `database` feature and point `AppendClient` at the append service's origin. This endpoint serves `/v1/objects/` and uses a bearer token where configured. The append client also exposes `append`, `length`, and `read_range` directly.
+
+```bash
+cargo add --git https://github.com/s1liconcow/s3-append-proxy.git s3-proxy-client --features database
+```
+
+```rust
+use s3_proxy_client::{append::AppendClient, database::params};
+
+async fn update_catalog() -> Result<(), Box<dyn std::error::Error>> {
+    let client = AppendClient::builder("https://append.example.com".parse()?)
+        .bearer_token(std::env::var("APPEND_BEARER_TOKEN")?)
+        .build()?;
+    let mut catalog = client.database("catalog")?;
+    let tx = catalog.begin().await?;
+    tx.execute(
+        "CREATE TABLE IF NOT EXISTS products (sku BLOB PRIMARY KEY, price_cents INTEGER)",
+        [],
+    )?;
+    tx.execute(
+        "INSERT INTO products VALUES (?1, ?2) ON CONFLICT(sku) DO UPDATE SET price_cents = excluded.price_cents",
+        params![b"A-100".as_slice(), 1299],
+    )?;
+    tx.btree().insert(b"A-100", b"Travel mug")?;
+    tx.commit().await?;
+
+    let mut reader = client.database("catalog")?;
+    let tx = reader.begin().await?;
+    let entries = tx.btree().scan(Some(b"A"), Some(b"B"), 10)?;
+    let prices = tx.query(
+        "SELECT b.key, b.value, p.price_cents FROM shared_btree b JOIN products p ON p.sku = b.key",
+        [],
+    )?;
+    println!("{entries:?} {prices:?}");
+    Ok(())
+}
+```
+
+Handles at the same origin with the same database name see committed changes on the next `begin`. Each transaction pins its own snapshot. B-tree keys and values are SQLite BLOBs. Scans use byte order, an inclusive start, and an exclusive end. Dropping a transaction discards its local writes. SQL accepts one parameterized statement per call. The client manages transaction control and connection settings and reserves the `shared_btree` table schema.
+
+A successful write appends one record of changed SQLite pages for the whole transaction. If another writer commits first, `commit` returns `database::Error::Conflict`. Start a fresh transaction and reapply the operation. If a commit times out, loses its reply, or is cancelled, keep the handle and call `retry_commit` to resolve the original idempotency key, offset, and bytes.
+
+Each commit can encode up to 1 MiB of changes, and the in-memory SQLite image can hold up to 64 MiB. New handles replay the object's history. Open handles fetch only the appended suffix. The append service's configured payload and per-object record limits also apply. Reserve the `s3-proxy-client/db/v1/` object prefix for database records. [Append service semantics](../../docs/s3-semantics.md)
