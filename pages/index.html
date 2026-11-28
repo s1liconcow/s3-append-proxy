@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Explore how a native S3 gateway caches reads, streams writes, and preserves S3 acknowledgments.">
+  <meta name="description" content="Explore how the S3 proxy caches reads, streams writes, and uses append logs to share key-value and SQL transactions.">
   <meta name="color-scheme" content="light">
-  <title>S3 Proxy · Cache and request simulator</title>
+  <title>S3 Proxy · Request simulator and append API</title>
   <link rel="stylesheet" href="./site.css">
   <script type="module" src="./app.mjs"></script>
 </head>
@@ -15,6 +15,7 @@
       <a class="wordmark" href="./" aria-label="S3 Proxy home"><span class="mark" aria-hidden="true"></span>S3 Proxy</a>
       <nav aria-label="Main navigation">
         <a href="#simulator">Simulator</a>
+        <a href="#append">Append</a>
         <a href="#quickstart">Quick start</a>
         <a class="source-link" href="https://github.com/s1liconcow/s3-append-proxy">GitHub <span aria-hidden="true">↗</span></a>
       </nav>
@@ -121,6 +122,28 @@
             <p>Requests are authenticated before lookup. An exact eligible GET, HEAD, or OPTIONS can reuse its status, headers, and body until the TTL expires. Direct S3 changes, policy changes, and writes through other gateways can take up to that TTL to appear.</p>
           </article>
         </div>
+      </div>
+    </section>
+
+    <section class="wrap append-explainer" id="append" aria-labelledby="append-title">
+      <div class="section-intro">
+        <h2 id="append-title">Key-value and SQL on <code>append()</code></h2>
+        <p>Each append adds a record to the end of a named object. Supplying the expected byte offset makes the append conditional, so only one writer can commit a new record at that offset.</p>
+      </div>
+      <div class="policy-grid">
+        <article>
+          <h3>Key-value</h3>
+          <p>Store byte keys and values in a shared B-tree. Look up a product by key or scan a range of keys to find every product ID starting with <code>A-</code>.</p>
+        </article>
+        <article>
+          <h3>SQL</h3>
+          <p>Create tables, update rows, and run queries with SQLite in the client. For example, join product labels from the B-tree with prices in a SQL table.</p>
+        </article>
+      </div>
+      <p class="append-commit">Clients build a local SQLite snapshot by replaying the shared log. A transaction appends its changed pages in one record, so key-value and SQL updates become visible together. If the reply is lost, retry with the same idempotency key, offset, and bytes to recover the original receipt.</p>
+      <div class="doc-links">
+        <a href="https://github.com/s1liconcow/s3-append-proxy/blob/main/crates/s3-proxy-client/README.md#shared-b-tree-and-sql">Rust database example <span aria-hidden="true">↗</span></a>
+        <a href="https://github.com/s1liconcow/s3-append-proxy/blob/main/docs/s3-semantics.md#commit-and-retry-protocol">Append protocol <span aria-hidden="true">↗</span></a>
       </div>
     </section>
 
