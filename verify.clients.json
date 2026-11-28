@@ -1,0 +1,84 @@
+{
+  "version": 1,
+  "name": "shared-btree-and-sql-clients",
+  "adapter": [
+    "target/release/examples/verify-clients"
+  ],
+  "identity_files": [
+    "Cargo.lock",
+    "Cargo.toml",
+    "rust-toolchain.toml",
+    "verification/toolchain.json",
+    "crates/append-core/Cargo.toml",
+    "crates/append-core/src/lib.rs",
+    "crates/append-proxy/Cargo.toml",
+    "crates/append-proxy/src/lib.rs",
+    "crates/s3-proxy-client/Cargo.toml",
+    "crates/s3-proxy-client/src/append.rs",
+    "crates/s3-proxy-client/src/btree/index.rs",
+    "crates/s3-proxy-client/src/btree/mod.rs",
+    "crates/s3-proxy-client/src/database/mod.rs",
+    "crates/s3-proxy-client/src/database/sql.rs",
+    "crates/s3-proxy-client/src/database/table.rs",
+    "crates/s3-proxy-client/src/lib.rs",
+    "crates/s3-proxy-client/src/store/frame.rs",
+    "crates/s3-proxy-client/src/store/mod.rs",
+    "crates/s3-proxy-client/src/store/pages.rs",
+    "crates/append-proxy/examples/verify-clients/clients.rs",
+    "crates/append-proxy/examples/verify-clients/main.rs",
+    "crates/append-proxy/examples/verify-clients/oracle.rs"
+  ],
+  "contract_files": [
+    "crates/append-proxy/examples/verify-clients/clients.rs",
+    "crates/append-proxy/examples/verify-clients/main.rs",
+    "crates/append-proxy/examples/verify-clients/oracle.rs",
+    "verification/toolchain.json"
+  ],
+  "required_properties": [
+    "client.tree.snapshot",
+    "client.sql.snapshot",
+    "client.tree.visible",
+    "client.sql.visible",
+    "client.commit",
+    "client.publications",
+    "client.pending",
+    "client.retry",
+    "client.retry_cleared",
+    "client.race_winner",
+    "client.race_loser",
+    "client.tree.reopened",
+    "client.sql.reopened"
+  ],
+  "require_terminal": true,
+  "required_witnesses": [
+    "tree_tree_conflict",
+    "sql_sql_conflict",
+    "cross_api_conflict",
+    "sql_snapshot_after_peer_commit",
+    "tree_snapshot_after_peer_commit",
+    "sql_drop",
+    "tree_drop",
+    "sql_lost_reply_resolved",
+    "tree_lost_reply_resolved",
+    "peer_published_before_receipt_retry",
+    "precommit_failure_retry_published",
+    "precommit_failure_retry_conflicted",
+    "tree_tree_overlapping_posts",
+    "sql_sql_overlapping_posts",
+    "tree_sql_overlapping_posts",
+    "cold_readers_replayed_log"
+  ],
+  "boundary": {
+    "controlled": [
+      "four independent HTTP clients on one named store, two B+ tree and two SQLite, two waves of four pinned write transactions over 64 initial keys; seed zero runs the overlapping POST pair alone",
+      "per-transaction ordering, drops, stale writes, rebase, pre-publication failure and post-publication reply loss; one pair of actual overlapping POSTs per trace with controlled release order",
+      "production SQLite engine, B+ tree, append client, HTTP router, conditional publication and independently inspected manifest generation",
+      "two warm observers after each outcome and two cold observers after the final race; sorted reference map and integer accumulator"
+    ],
+    "uncontrolled": [
+      "strongly consistent in-memory object storage; physical durability, live S3, TLS and process or network outages outside injected POST fault windows",
+      "native socket scheduling, OS randomness for commit IDs and ephemeral ports; responses compare normalized API results and durable generation counts",
+      "finite transaction templates, fixed schema and bounded key space; internal B+ tree operations and SQLite statement execution run to completion"
+    ]
+  }
+}

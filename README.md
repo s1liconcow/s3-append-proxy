@@ -36,6 +36,8 @@ The protocol and async toolbox dependencies and the verifier installer are pinne
 
 The [direct S3 service campaign](docs/service-verification.md) drives the production HTTP router and S3 client under explicit scheduling. It injects failures at the transport boundary and checks complete POST, GET, and HEAD histories for linearizability and durable effects.
 
+The multi-client campaign checks the shared B+ tree and SQLite against an independent reference model under overlapping writes, dropped transactions, and lost replies. [Client verification and reproduction](crates/s3-proxy-client/README.md#multi-client-verification)
+
 The planner demonstration discovers a deliberately unsafe unconditional-write mutant, replays its failure exactly, reduces the action tape, applies the reduced scenario to the correct CAS implementation, and completes a fresh 100-run, 10,000-action campaign. The original defect reduced from 29 actions to six; the final stale writer would erase another writer's committed append.
 
 - [Verification report](docs/verification.md) explains the properties, exact commands, model boundary, and results.

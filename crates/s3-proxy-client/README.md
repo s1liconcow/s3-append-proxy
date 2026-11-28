@@ -99,3 +99,28 @@ Handles at the same origin with the same name see committed changes on the next 
 A successful write appends one record containing the transaction's key edits and any changed SQLite pages. If another writer commits first, `commit` returns `Error::Conflict`. Start a fresh transaction and reapply the operation. If a commit times out, loses its reply, or is cancelled, keep the handle and call `retry_commit` to resolve the original idempotency key, offset, and bytes.
 
 Each commit can encode up to 1 MiB, and the in-memory SQLite image can hold up to 64 MiB. New handles replay the object's history. Open handles fetch only the appended suffix. The `database` feature also reads earlier SQLite-only logs to recover their original keys. The append service's payload and record limits apply to both APIs. Reserve the `s3-proxy-client/db/v1/` object prefix for their records. [Append service semantics](../../docs/s3-semantics.md)
+
+### Multi-client verification
+
+The verify-local campaign opens two standalone B+ tree clients and two SQL clients on one named log. Each starts from the same 64-key snapshot, removes a key, overwrites a shared key, and inserts a unique key. Each SQL writer also increments a relational counter. Independent readers compare point lookups, ordered scans, and the SQL join between that counter and the shared key against a reference map and an integer accumulator. The verifier checks the append manifest generation after every outcome to detect duplicate or missing commits.
+
+The scheduler controls commit order, dropped transactions, failures before publication, lost replies after publication, and retries after another client has committed. Each full schedule also holds one HTTP POST while a competing POST completes, then checks the final state with newly opened handles. The campaign uses the production clients and HTTP router over loopback with in-memory object storage.
+
+Run from the repository root. Each campaign requires a fresh output directory.
+
+```bash
+python3 scripts/install-verifier.py
+cargo build --release --locked -p append-proxy --example verify-clients
+mkdir -p .verify
+out=$(mktemp -d .verify/clients-XXXXXX)
+.tools/bin/verify-local run verify.clients.json --out "$out/baseline" --runs 96 --steps 32 --seconds 180 --seed 1
+```
+
+To check that the campaign catches stale writes, the fault-injection manifest strips the expected-offset header before forwarding a POST. Seed zero isolates two overlapping requests. The first command returns `FOUND` (exit 1). The second runs the same schedule against the ordinary client and router.
+
+```bash
+.tools/bin/verify-local run verify.clients-mutant.json --out "$out/fault" --runs 1 --steps 32 --seconds 30 --seed 0
+.tools/bin/verify-local regression verify.clients.json "$out/fault/failure-0001.json" --out "$out/regression.json"
+```
+
+The retained campaign completed 96 schedules and replayed all 1,546 actions exactly. Across the campaign, all 13 properties passed and all 16 required scenarios occurred. Removing the offset header let a stale B+ tree writer publish after a SQL writer in a two-action schedule. The separate overlapping-POST regression reproduced the injected failure and passed with the offset check active. [Recorded evidence](../../verification/evidence/clients/)
