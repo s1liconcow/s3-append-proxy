@@ -7,7 +7,10 @@
     "build": "cf build",
     "dev": "cf dev",
     "deploy": "cf deploy",
-    "test:batch": "node tests/batch.mjs"
+    "test:batch": "node tests/batch.mjs",
+    "build:native": "APPEND_NATIVE_S3=1 cf build",
+    "deploy:native": "APPEND_NATIVE_S3=1 cf deploy",
+    "test:native": "node tests/native.mjs"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "2.0.0-rc.5",

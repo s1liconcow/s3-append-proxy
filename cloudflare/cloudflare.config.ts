@@ -1,8 +1,9 @@
 import { bindings, defineConfig, exports } from "cf/config";
+import native from "./native/config.ts";
 
 const name = "s3-append-proxy-r2-experiment";
 
-export default defineConfig({
+const append = defineConfig({
   worker: {
     name,
     entrypoint: "./worker.mjs",
@@ -20,3 +21,5 @@ export default defineConfig({
     },
   },
 });
+
+export default process.env.APPEND_NATIVE_S3 === "1" ? native : append;

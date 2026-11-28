@@ -52,6 +52,8 @@ Run with `--memory` for ephemeral local staging or `--ssd-dir PATH` for durable 
 
 The [Cloudflare R2 experiment](docs/cloudflare-r2.md) runs the append API on Workers, uses the Rust receipt planner through WebAssembly, and stages writes in per-object Durable Object SQLite before batching them to R2. For records already available together, `POST /v1/batches/{key}` returns individual idempotent receipts from a single SQLite transaction. The experiment includes live measurements against individual appends, fresh-key PUTs, and growing-object PUTs.
 
+A separate Cloudflare Worker serves native S3 object reads, listings, and uploads over a private R2 bucket. It uses Durable Object SQLite for writeback. [Cloudflare deployment and TTFB benchmark](docs/cloudflare-native.md)
+
 ## Native S3 API
 
 Run the native S3 listener with `--s3-api-upstream ORIGIN` and point a path-style AWS CLI, SDK, or the [Rust client](crates/s3-proxy-client/) at it. A local tier can reuse object bytes after live upstream validation. Opt-in response reuse eliminates upstream calls for eligible GET, HEAD, and OPTIONS requests. Writes acknowledge after S3 accepts them by default. Select `--s3-writeback-bucket BUCKET` with an SSD directory to acknowledge eligible PUTs after durable local staging and upload them in the background. [Gateway setup](docs/s3-api.md) · [Interactive simulator](https://s1liconcow.github.io/s3-append-proxy/)
