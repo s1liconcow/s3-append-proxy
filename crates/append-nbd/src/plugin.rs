@@ -1,8 +1,10 @@
+//! Shared Linux nbdkit server. See [`export_nbdkit!`](crate::export_nbdkit).
 use crate::Volume;
 use anyhow::{ensure, Context};
-use nbdkit::{plugin, Error, Flags, FuaFlags, Result, Server, ThreadModel};
+use nbdkit::{Error, Flags, FuaFlags, Result, Server, ThreadModel};
 use s3_proxy_client::append::AppendClient;
 use std::{
+    marker::PhantomData,
     sync::{Mutex, OnceLock},
     time::Duration,
 };
@@ -11,6 +13,7 @@ use tokio::runtime::{Builder, Runtime};
 #[derive(Default)]
 struct Config {
     endpoint: Option<String>,
+    namespace: Option<String>,
     name: Option<String>,
     create_size: Option<u64>,
     cache: Option<usize>,
@@ -29,7 +32,7 @@ fn io_error(error: anyhow::Error) -> Error {
     Error::new(libc::EIO, format!("{error:#}"))
 }
 
-fn start(config: Config) -> anyhow::Result<(Runtime, Volume)> {
+fn start(config: Config, default_namespace: &str) -> anyhow::Result<(Runtime, Volume)> {
     let endpoint = config.endpoint.context("endpoint is required")?;
     let name = config.name.context("volume is required")?;
     let mut builder = AppendClient::builder(endpoint.parse()?).allow_http(config.allow_http);
@@ -48,6 +51,7 @@ fn start(config: Config) -> anyhow::Result<(Runtime, Volume)> {
         .build()?;
     let volume = runtime.block_on(Volume::open(
         builder.build()?,
+        config.namespace.as_deref().unwrap_or(default_namespace),
         &name,
         config.create_size,
         config.cache.unwrap_or(64 * 1024 * 1024),
@@ -56,23 +60,32 @@ fn start(config: Config) -> anyhow::Result<(Runtime, Volume)> {
     Ok((runtime, volume))
 }
 
-struct Disk {
-    runtime: &'static Runtime,
-    volume: &'static Volume,
+#[doc(hidden)]
+pub trait Profile: 'static {
+    const NAME: &'static str;
+    const DEFAULT_NAMESPACE: &'static str;
 }
 
-impl Server for Disk {
+#[doc(hidden)]
+pub struct Disk<P> {
+    runtime: &'static Runtime,
+    volume: &'static Volume,
+    profile: PhantomData<P>,
+}
+
+impl<P: Profile> Server for Disk<P> {
     fn name() -> &'static str {
-        "kafka-volume"
+        P::NAME
     }
     fn config_help() -> Option<&'static str> {
-        Some("endpoint=ORIGIN volume=NAME [create-size=SIZE] [cache=SIZE] [batch-us=MICROSECONDS] [allow-http=true]")
+        Some("endpoint=ORIGIN volume=NAME [namespace=NAME] [create-size=SIZE] [cache=SIZE] [batch-us=MICROSECONDS] [allow-http=true]")
     }
     fn config(key: &str, value: &str) -> Result<()> {
         let mut settings = CONFIG.lock().unwrap();
         let config = settings.get_or_insert_with(Config::default);
         match key {
             "endpoint" => config.endpoint = Some(value.into()),
+            "namespace" => config.namespace = Some(value.into()),
             "volume" => config.name = Some(value.into()),
             "create-size" => {
                 config.create_size = Some(nbdkit::parse_size(value)?.try_into().map_err(invalid)?)
@@ -88,12 +101,16 @@ impl Server for Disk {
     fn after_fork() -> Result<()> {
         let config = CONFIG.lock().unwrap().take().unwrap_or_default();
         EXPORT
-            .set(start(config).map_err(io_error)?)
+            .set(start(config, P::DEFAULT_NAMESPACE).map_err(io_error)?)
             .map_err(|_| invalid("export already started"))
     }
     fn open(_readonly: bool) -> Result<Box<dyn Server>> {
         let (runtime, volume) = EXPORT.get().ok_or_else(|| invalid("export unavailable"))?;
-        Ok(Box::new(Self { runtime, volume }))
+        Ok(Box::new(Self {
+            runtime,
+            volume,
+            profile: PhantomData,
+        }))
     }
     fn thread_model() -> Result<ThreadModel> {
         Ok(ThreadModel::Parallel)
@@ -130,14 +147,27 @@ impl Server for Disk {
     }
 }
 
-plugin!(Disk {
-    config,
-    after_fork,
-    thread_model,
-    can_fua,
-    can_multi_conn,
-    write_at,
-    flush,
-    zero,
-    trim
-});
+/// Export the nbdkit C entry point from a Linux cdylib that depends on nbdkit 0.3.
+/// The first argument is the plugin name and the second is the default namespace.
+#[macro_export]
+macro_rules! export_nbdkit {
+    ($name:literal, $namespace:expr) => {
+        struct Export;
+        impl $crate::plugin::Profile for Export {
+            const NAME: &'static str = $name;
+            const DEFAULT_NAMESPACE: &'static str = $namespace;
+        }
+        type Disk = $crate::plugin::Disk<Export>;
+        ::nbdkit::plugin!(Disk {
+            config,
+            after_fork,
+            thread_model,
+            can_fua,
+            can_multi_conn,
+            write_at,
+            flush,
+            zero,
+            trim
+        });
+    };
+}

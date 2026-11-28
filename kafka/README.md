@@ -66,13 +66,9 @@ nbdkit -f -t 16 -U "$PWD/.local/kafka/node.sock" \
 
 ## Write, read and recovery behavior
 
-The exporter combines concurrent block changes into groups of up to 128 requests or 4 MiB. Groups with up to 64 KiB of data commit their extent metadata and raw bytes in one conditional append. Larger groups first upload immutable data, then publish its extent map. A write completes when the chosen append service acknowledges the journal commit. Flush waits for admitted writes, and FUA writes use the same write-through path. Kafka's producer acknowledgments retain Kafka's own replication and filesystem flush semantics.
+The Kafka plugin uses the shared `append-nbd` disk with the `kafka` namespace. Existing volumes reopen in place under `kafka/volumes/v1/<volume>/`. The standalone plugin can open the same disk with `namespace=kafka`. Stop the old filesystem user before attaching another exporter.
 
-A writer takes ownership by appending a fence at the next journal offset. Each retry uses the same request ID, offset and bytes. On an unresolved write or a conflicting publication, the exporter fails subsequent I/O. A fresh exporter replays committed records and claims a new position. Stop the old filesystem user before moving a volume between hosts. A process holding cached reads can observe its previous view until it attempts a conflicting write.
-
-Reads pin live extents, fill holes with zeroes and fetch independent blobs concurrently. A bounded FIFO cache holds recent payloads. `--cache` defaults to `64M`. `--batch-us` defaults to 200 microseconds of collection time for a partially filled group. A value of zero drains work already queued. Each volume has one ordered journal. Separate Kafka nodes have independent journals.
-
-Journal objects roll every 64 commits. Size proxy limits for 4 MiB data appends, journal frames up to 80 KiB and at least 64 receipts per journal object. Volume geometry is fixed at creation. The live extent index consumes RAM proportional to fragmentation. Cold open scans journal history, including inline payloads, and loads larger data blobs on demand. Kafka deletion, compaction and filesystem discard free logical space. Historical physical objects and uploads from interrupted writes remain in the append backend. Long-running storage cost and cold-open time depend on total write history.
+Each Kafka node's volume has its own journal. The launcher forwards `--cache` (default `64M`) and `--batch-us` (default 200) to its exporter. Kafka producer acknowledgments follow Kafka's replication and filesystem flush semantics. [Disk write batching, recovery and storage limits](../crates/append-nbd/README.md#writes-reads-and-recovery)
 
 ## Compatibility and performance evidence
 
@@ -105,14 +101,14 @@ python3 kafka/benchmark.py 127.0.0.1:9092 --records 40000 --rate 2000
 
 ## Verification
 
-Install `python3-libnbd` for the storage tests. The verify-local campaign runs the release exporter, libnbd and the real append HTTP service over an in-memory tier. Its independent byte array and journal observations check writes, retries, fencing and reopen. The 32 completed traces exercised 288 actions and all 32 replayed exactly. Removing the expected offset from a displaced writer's publication produced a durable fencing violation. The same nine-action scenario passed and replayed with the normal conditional write. [Campaign](../verification/evidence/kafka/campaign.json) · [Retained counterexample](../verification/evidence/kafka/fence-minimized.json) · [Regression](../verification/evidence/kafka/fence-regression.json)
+Install `python3-libnbd` for the storage tests. The compatibility test opens a disk image captured before the NBD extraction. It checks inline and external payloads, writer fencing between plugins, and isolation from a standalone disk of the same name. [Standalone disk and fault tests](../crates/append-nbd/README.md#verify-the-standalone-disk)
 
 ```sh
-/usr/bin/python3 kafka/tests/volume_io.py
-python3 scripts/install-verifier.py
-PATH=/usr/bin:$PATH .tools/bin/verify-local run verify.kafka-volume.json \
-  --out .verify/kafka-local --runs 32 --steps 12 --seconds 90 --timeout 8 --seed 17
+cargo build --release --locked -p kafka-volume -p append-nbdkit -p append-proxy
+/usr/bin/python3 kafka/tests/volume_compat.py
 ```
+
+The original disk fault campaign completed 32 traces and replayed all 288 actions. Removing the expected offset from a displaced writer's publication produced a durable fencing violation. The same nine-action scenario passed and replayed with the normal conditional write. [Campaign](../verification/evidence/kafka/campaign.json) · [Retained counterexample](../verification/evidence/kafka/fence-minimized.json) · [Regression](../verification/evidence/kafka/fence-regression.json)
 
 The broker integration test uses Docker for a disposable RustFS bucket, a JDK with javac, kcat and an unused Linux NBD device. It starts a reference broker and the public launcher, then compares both listeners and runs Java and librdkafka clients before and after a cold reopen.
 

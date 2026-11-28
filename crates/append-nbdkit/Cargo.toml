@@ -1,0 +1,14 @@
+[package]
+name = "append-nbdkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Linux nbdkit plugin for s3-append block volumes"
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+append-nbd = { path = "../append-nbd", features = ["nbdkit-plugin"] }
+nbdkit = "0.3"

@@ -26,6 +26,19 @@ fn data_key(base: &str, writer: &str, sequence: u64) -> String {
     format!("{base}/data/{writer}/{sequence:016x}")
 }
 
+fn validate_component(label: &str, value: &str) -> Result<()> {
+    ensure!(
+        !value.is_empty()
+            && !matches!(value, "." | "..")
+            && value.len() <= 128
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)),
+        "{label} must be a 1–128 character ASCII name using letters, digits, dots, underscores, or hyphens, excluding . and .."
+    );
+    Ok(())
+}
+
 async fn put(client: &AppendClient, key: &str, id: &str, body: Bytes, offset: u64) -> Result<()> {
     // A committed request can lose its reply. Keep the full append intent
     // identical on every attempt, including the expected offset.
@@ -53,20 +66,14 @@ async fn put(client: &AppendClient, key: &str, id: &str, body: Bytes, offset: u6
 impl Journal {
     pub async fn open(
         client: AppendClient,
+        namespace: &str,
         name: &str,
         create_size: Option<u64>,
         writer: &str,
     ) -> Result<(Self, Index, u64)> {
-        ensure!(
-            !name.is_empty()
-                && !matches!(name, "." | "..")
-                && name.len() <= 128
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)),
-            "volume must contain 1–128 ASCII letters, digits, dots, underscores, or hyphens"
-        );
-        let base = format!("kafka/volumes/v1/{name}");
+        validate_component("namespace", namespace)?;
+        validate_component("volume", name)?;
+        let base = format!("{namespace}/volumes/v1/{name}");
         let header_key = format!("{base}/format");
         if let Some(size) = create_size {
             validate_size(size)?;
@@ -211,4 +218,30 @@ fn validate_size(size: u64) -> Result<()> {
         bail!("volume size must be a positive 4 KiB multiple representable by NBD");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_component;
+
+    #[test]
+    fn namespace_and_volume_each_occupy_one_object_key_component() {
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "two/parts",
+            "with space",
+            "ü",
+            &"a".repeat(129),
+        ] {
+            assert!(
+                validate_component("namespace", invalid).is_err(),
+                "{invalid:?}"
+            );
+        }
+        for valid in ["data-1", "disk_0.v1", &"a".repeat(128)] {
+            assert!(validate_component("namespace", valid).is_ok(), "{valid:?}");
+        }
+    }
 }

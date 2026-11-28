@@ -103,6 +103,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "append-nbd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "futures",
+ "getrandom 0.4.3",
+ "hex",
+ "libc",
+ "nbdkit",
+ "s3-proxy-client",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "append-nbdkit"
+version = "0.1.0"
+dependencies = [
+ "append-nbd",
+ "nbdkit",
+]
+
+[[package]]
 name = "append-proxy"
 version = "0.1.0"
 dependencies = [
@@ -1211,16 +1236,8 @@ name = "kafka-volume"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bytes",
- "futures",
- "getrandom 0.4.3",
- "hex",
- "libc",
+ "append-nbd",
  "nbdkit",
- "s3-proxy-client",
- "serde",
- "serde_json",
- "tokio",
 ]
 
 [[package]]

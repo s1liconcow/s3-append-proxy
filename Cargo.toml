@@ -2,6 +2,8 @@
 members = [
     "crates/append-cloudflare-core",
     "crates/append-core",
+    "crates/append-nbd",
+    "crates/append-nbdkit",
     "crates/append-proxy",
     "crates/append-sim",
     "crates/append-verification",

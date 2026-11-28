@@ -6,6 +6,8 @@ S3 Append Proxy accelerates Amazon S3 and compatible object stores and adds **AP
 - **Append service.** Add bytes with idempotent retries, optional expected offsets, and snapshot reads. Appends can commit directly to object storage or stage locally and drain in the background. [Append semantics](docs/s3-semantics.md) · [SSD staging and Raft replication](docs/local-tier.md)
 - **Client interfaces.** The B+ tree supports indexed point lookups and ordered range scans. SQLite runs in the client and persists changed pages through APPEND. SQL can query the same tree through `shared_btree`. [Rust client](crates/s3-proxy-client/README.md)
 
+- **NBD disk.** Open a sparse block volume from Rust or export it to a VM or filesystem with nbdkit. [Standalone disk and Rust API](crates/append-nbd/README.md)
+
 - **Redis server.** The Redis OSS 7.2.17 engine serves RESP2/RESP3 and commits its append-only log through the append service. Live differential tests exercise 224 of 241 top-level commands (92.95%). [Build, compatibility, recovery and benchmarks](redis/README.md)
 
 - **Kafka broker.** Apache Kafka 4.4.0 stores partition logs, group and transaction state, and KRaft metadata on an s3-append volume. Both broker and controller listeners matched the upstream API version ranges. [Run Kafka, compatibility tests and benchmarks](kafka/README.md)

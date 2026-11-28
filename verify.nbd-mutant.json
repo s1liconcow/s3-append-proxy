@@ -1,9 +1,9 @@
 {
   "version": 1,
-  "name": "Kafka append volume",
+  "name": "s3-append NBD volume",
   "adapter": [
     "python3",
-    "kafka/tests/verify_volume.py",
+    "crates/append-nbd/tests/verify_volume.py",
     "--drop-fence"
   ],
   "identity_files": [
@@ -12,22 +12,25 @@
     "rust-toolchain.toml",
     "verification/toolchain.json",
     "target/release/append-proxy",
-    "target/release/libkafka_volume.so",
-    "kafka/tests/contract.json",
-    "kafka/tests/verify_volume.py",
-    "crates/kafka-volume/Cargo.toml",
-    "crates/kafka-volume/src/index.rs",
-    "crates/kafka-volume/src/journal.rs",
-    "crates/kafka-volume/src/lib.rs",
-    "crates/kafka-volume/src/plugin.rs",
+    "target/release/libappend_nbdkit.so",
+    "crates/append-nbd/tests/contract.json",
+    "crates/append-nbd/tests/verify_volume.py",
+    "crates/append-nbd/Cargo.toml",
+    "crates/append-nbd/README.md",
+    "crates/append-nbd/src/index.rs",
+    "crates/append-nbd/src/journal.rs",
+    "crates/append-nbd/src/lib.rs",
+    "crates/append-nbd/src/plugin.rs",
+    "crates/append-nbdkit/Cargo.toml",
+    "crates/append-nbdkit/src/lib.rs",
     "crates/s3-proxy-client/src/append.rs",
     "crates/s3-proxy-client/src/lib.rs",
     "crates/append-core/src/lib.rs",
     "crates/append-proxy/src/lib.rs"
   ],
   "contract_files": [
-    "kafka/tests/contract.json",
-    "kafka/tests/verify_volume.py"
+    "crates/append-nbd/tests/contract.json",
+    "crates/append-nbd/tests/verify_volume.py"
   ],
   "required_properties": [
     "volume.bytes",
@@ -49,7 +52,7 @@
       "The production NBD plugin, append client and HTTP proxy run locally; durable effects are observed independently through the append HTTP API."
     ],
     "uncontrolled": [
-      "In-memory append tier survives exporter termination; host power failure, live object-store latency, OS scheduling, package versions of nbdkit/libnbd and Kafka client behavior are outside this campaign."
+      "In-memory append tier survives exporter termination; host power failure, live object-store latency, OS scheduling, package versions of nbdkit/libnbd and filesystem behavior are outside this campaign."
     ]
   }
 }

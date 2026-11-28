@@ -4,22 +4,15 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Append-backed block storage for Apache Kafka and KRaft"
+description = "Kafka-compatible entry points for append-nbd volumes"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 anyhow.workspace = true
-bytes.workspace = true
-futures.workspace = true
-getrandom = "0.4"
-hex.workspace = true
-s3-proxy-client = { path = "../s3-proxy-client" }
-serde.workspace = true
-serde_json.workspace = true
-tokio.workspace = true
+append-nbd = { path = "../append-nbd" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"
+append-nbd = { path = "../append-nbd", features = ["nbdkit-plugin"] }
 nbdkit = "0.3"
