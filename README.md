@@ -12,6 +12,8 @@ S3 Append Proxy accelerates Amazon S3 and compatible object stores and adds **AP
 
 - **Kafka broker.** Apache Kafka 4.4.0 stores partition logs, group and transaction state, and KRaft metadata on an s3-append volume. Both broker and controller listeners matched the upstream API version ranges. [Run Kafka, compatibility tests and benchmarks](kafka/README.md)
 
+- **etcd gateway.** The etcd 3.7.4 gRPC and HTTP/JSON APIs use a native s3-append journal for Raft entries, hard state and incoming snapshots. The existing replicated tier commits that journal. [Run the gateway and reproduce the compatibility and recovery tests](etcd/README.md)
+
 ## Quick start
 
 Build with the repository's pinned Rust toolchain and start an in-memory append service.

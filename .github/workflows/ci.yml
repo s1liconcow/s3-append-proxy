@@ -78,3 +78,25 @@ jobs:
           sudo modprobe nbd
           export KAFKA_HOME="$(kafka/fetch)"
           python3 kafka/tests/broker_integration.py --device /dev/nbd0
+  etcd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.11'
+          cache: false
+      - run: python -m pip install grpcio-health-checking==1.85.4
+      - run: cargo build --release --locked -p append-proxy
+      - run: etcd/build
+      - name: Compare etcd RPCs and replay the replicated journal from RustFS
+        run: |
+          export PATH="$(etcd/fetch):$PATH"
+          python etcd/tests/integration.py
+      - run: python scripts/install-verifier.py
+      - name: Verify acknowledgment, takeover and crash recovery
+        run: .tools/bin/verify-local run verify.etcd.json --out .verify/etcd --runs 8 --steps 6 --seconds 150 --timeout 12 --seed 17

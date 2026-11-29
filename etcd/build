@@ -1,0 +1,26 @@
+#!/bin/sh
+# Build the gateway with the pinned upstream etcd API and state machine.
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+revision=2e8a5c99e4982c8d4c521be15364ea4c5c68a489
+digest=4feaa301dc4e8f6e2ee70b1a2fd84ce8c17a10fa6e99bd01f3d3677bad5fe2d6
+mkdir -p "$root/.tools" "$root/target/release"
+build=$(mktemp -d "$root/.tools/append-etcd-build.XXXXXXXX")
+trap 'rm -rf -- "$build"' EXIT
+archive="$root/.tools/etcd-source-$revision.tar.gz"
+if ! printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --status 2>/dev/null; then
+  curl -fsSL --retry 3 "https://codeload.github.com/etcd-io/etcd/tar.gz/$revision" -o "$build/source.tar.gz"
+  printf '%s  %s\n' "$digest" "$build/source.tar.gz" | sha256sum --check - >&2
+  mv -- "$build/source.tar.gz" "$archive"
+fi
+tar --no-same-owner --strip-components=1 -xzf "$archive" -C "$build"
+(cd "$build" && patch --batch --fuzz=0 -s -p1 < "$root/etcd/raft-journal.patch")
+cp -R "$root/etcd/appendwal" "$build/server/storage/"
+mkdir -p "$build/server/cmd/append-etcd"
+cp "$root/etcd/cmd/main.go" "$build/server/cmd/append-etcd/"
+cd "$build/server"
+export GOWORK=off
+go test -mod=readonly ./storage/appendwal
+go build -mod=readonly -trimpath -buildvcs=false -ldflags '-X go.etcd.io/etcd/api/v3/version.GitSHA=2e8a5c9+append' \
+  -o "$build/append-etcd" ./cmd/append-etcd
+mv -f -- "$build/append-etcd" "$root/target/release/append-etcd"

@@ -1,0 +1,22 @@
+#!/bin/sh
+# Install the upstream etcd server, etcdctl and etcdutl together.
+set -eu
+version=v3.7.4
+case "$(uname -sm)" in
+  "Linux x86_64") arch=amd64; digest=a0d47d07d081c12611fe69dc81a16ae8dd758401c0fe3a83d508823a1dac558e ;;
+  "Linux aarch64") arch=arm64; digest=3f5d12a3b4119141bd5bc80a0a895100d049d6c85a2c76b1bb767204a899024a ;;
+  *) echo "Use an upstream etcd distribution for this architecture" >&2; exit 1 ;;
+esac
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+release=etcd-$version-linux-$arch
+install=$root/.tools/$release
+if [ ! -x "$install/etcd" ] || [ ! -x "$install/etcdctl" ] || [ ! -x "$install/etcdutl" ]; then
+  mkdir -p "$root/.tools"
+  tmp=$(mktemp -d "$root/.tools/etcd-download.XXXXXXXX")
+  trap 'rm -rf -- "$tmp"' EXIT
+  curl -fsSL --retry 3 "https://github.com/etcd-io/etcd/releases/download/$version/$release.tar.gz" -o "$tmp/etcd.tar.gz"
+  (cd "$tmp" && printf '%s  etcd.tar.gz\n' "$digest" | sha256sum -c - >&2)
+  tar --no-same-owner -xzf "$tmp/etcd.tar.gz" -C "$tmp"
+  mv -T -- "$tmp/$release" "$install"
+fi
+printf '%s\n' "$install"

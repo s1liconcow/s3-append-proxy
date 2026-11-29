@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "name": "etcd Raft journal",
+  "adapter": [
+    "python3",
+    "etcd/tests/verify.py"
+  ],
+  "identity_files": [
+    "Cargo.lock",
+    "etcd/build",
+    "etcd/raft-journal.patch",
+    "etcd/cmd/main.go",
+    "etcd/appendwal/blob.go",
+    "etcd/appendwal/client.go",
+    "etcd/appendwal/journal.go",
+    "etcd/appendwal/journal_test.go",
+    "etcd/appendwal/recovery.go",
+    "etcd/tests/client.py",
+    "etcd/tests/integration.py",
+    "etcd/tests/verify.py",
+    "scripts/rustfs_service.py",
+    "verification/toolchain.json",
+    "target/release/append-etcd",
+    "target/release/append-proxy"
+  ],
+  "contract_files": [
+    "etcd/tests/verify.py"
+  ],
+  "required_properties": [
+    "etcd.publish",
+    "etcd.revision",
+    "etcd.retry",
+    "etcd.recovery",
+    "etcd.fence"
+  ],
+  "required_witnesses": [
+    "lost-receipt",
+    "hold",
+    "refuse",
+    "ack-crash",
+    "takeover"
+  ],
+  "require_terminal": true,
+  "boundary": {
+    "controlled": [
+      "One single-member gateway, two successive writers, six client or fault stages, an actual in-memory append proxy, stable HTTP intent across a lost receipt, process death and cold replay."
+    ],
+    "uncontrolled": [
+      "Native scheduling, socket delivery and clocks. The separate RustFS integration exercises actual three-voter storage and three etcd members."
+    ]
+  }
+}
