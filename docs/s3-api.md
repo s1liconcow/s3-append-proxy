@@ -65,7 +65,7 @@ Any forwarded PUT, POST, DELETE, or other potentially mutating method invalidate
 
 The TTL starts when the gateway starts processing the eligible read and is capped by upstream freshness directives. Direct S3 edits, credential policy changes, side effects of an ambiguous write, and writes through other gateway instances may take up to the configured TTL to become visible. An upstream failure cannot extend a stored response's lifetime. Set the TTL to zero for live authorization and consistency on every call.
 
-`X-Append-Cache: MISS` indicates a response the gateway attempted to capture. `X-Append-Cache: HIT` indicates either a live validated payload hit or full response reuse. Full response reuse also sets `Age`. The [interactive simulator](https://s1liconcow.github.io/s3-append-proxy/) shows how the two paths handle repeats, concurrent writes, TTL expiry, and capacity limits.
+`X-Append-Cache: MISS` indicates a response the gateway attempted to capture. `X-Append-Cache: HIT` indicates either a live validated payload hit or full response reuse. Full response reuse also sets `Age`. The [interactive simulator](https://s1liconcow.github.io/s3-append-proxy/#simulator) shows how the two paths handle repeats, concurrent writes, TTL expiry, and capacity limits.
 
 ## Rust client
 

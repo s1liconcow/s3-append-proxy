@@ -3,168 +3,398 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Explore how the S3 proxy caches reads, streams writes, and uses append logs to share key-value and SQL transactions.">
+  <meta name="description" content="An interactive explainer for S3 Append Proxy: idempotent APPEND for S3, a caching S3 gateway, and the B+ tree, SQL, block disk, Redis and Kafka built on top.">
   <meta name="color-scheme" content="light">
-  <title>S3 Proxy · Request simulator and append API</title>
+  <title>S3 Append Proxy · Interactive explainer</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&amp;family=IBM+Plex+Sans:wght@400;500;600;700&amp;display=swap">
   <link rel="stylesheet" href="./site.css">
   <script type="module" src="./app.mjs"></script>
 </head>
 <body>
   <header class="masthead">
     <div class="wrap nav">
-      <a class="wordmark" href="./" aria-label="S3 Proxy home"><span class="mark" aria-hidden="true"></span>S3 Proxy</a>
-      <nav aria-label="Main navigation">
-        <a href="#simulator">Simulator</a>
-        <a href="#append">Append</a>
-        <a href="#quickstart">Quick start</a>
-        <a class="source-link" href="https://github.com/s1liconcow/s3-append-proxy">GitHub <span aria-hidden="true">↗</span></a>
+      <a class="wordmark" href="./">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 11v6c0 1.7 3.6 3 8 3"/><path d="M18 15v6M15 18h6"/></svg>
+        s3-append-proxy
+      </a>
+      <nav aria-label="Sections">
+        <a href="#map">Capabilities</a>
+        <a href="#protocol">Protocol</a>
+        <a href="#playground">Playground</a>
+        <a href="#modes">Durability</a>
+        <a href="#gateway">S3 gateway</a>
+        <a href="#numbers">Numbers</a>
+        <a href="#verification">Verification</a>
+        <a href="#limits">Limits</a>
       </nav>
+      <a class="source-link" href="https://github.com/s1liconcow/s3-append-proxy">GitHub</a>
     </div>
   </header>
 
-  <main>
-    <section class="hero">
-      <div class="wrap hero-grid">
-        <div>
-          <h1>A shorter path<br>to S3 reads.</h1>
-          <p>Point an S3 client at the gateway. Cache object bytes, ranges, metadata, and listings in RAM or on SSD. Stream writes through to S3 or acknowledge eligible uploads from a durable local queue.</p>
-          <a class="primary-link" href="#simulator">Run the simulation <span aria-hidden="true">↓</span></a>
-        </div>
-        <figure class="architecture" aria-label="S3 clients connect to the proxy, which checks signatures and serves eligible reads locally or contacts S3">
-          <div class="node"><span class="node-icon" aria-hidden="true">↗</span><div><strong>S3 client</strong><small>AWS SDK, CLI, or Rust client</small></div></div>
-          <span class="connector" aria-hidden="true"></span>
-          <div class="node active-node"><span class="node-icon" aria-hidden="true">⇄</span><div><strong>S3 proxy</strong><small>SigV4 · RAM or SSD cache</small></div></div>
-          <span class="connector" aria-hidden="true"></span>
-          <div class="node"><span class="node-icon" aria-hidden="true">▤</span><div><strong>S3 upstream</strong><small>Authorization, storage, write acknowledgment</small></div></div>
-        </figure>
+  <main class="wrap">
+    <section class="hero" id="overview">
+      <p class="eyebrow">Rust · Apache-2.0</p>
+      <h1>Object storage that can <span class="accent">append</span>.</h1>
+      <p class="lede">S3 Append Proxy sits in front of Amazon S3 or any compatible store. It adds an idempotent, offset-checked APPEND for growing objects, accelerates the native S3 API, and uses that one primitive to run a B+ tree, client-side SQLite, a block disk, Redis and Kafka on object storage.</p>
+      <div class="stat-grid">
+        <div class="stat"><strong>1 CAS</strong><span>conditional manifest PUT is each append's commit point</span></div>
+        <div class="stat"><strong>4.2–4.8×</strong><span>faster median ack than a one-shot R2 PUT on Cloudflare</span></div>
+        <div class="stat"><strong>224 / 241</strong><span>Redis 7.2.17 commands matched a stock server</span></div>
+        <div class="stat"><strong>77 / 77</strong><span>Kafka 4.4.0 broker API keys matched upstream ranges</span></div>
       </div>
     </section>
 
-    <section class="wrap simulator" id="simulator" aria-labelledby="sim-title">
-      <div class="section-intro">
-        <h2 id="sim-title">Request simulator</h2>
-        <p>Compare live validation with response caching and see when each write policy acknowledges a PUT. Change a setting to replay the same requests.</p>
+    <section class="stack" aria-labelledby="stack-title">
+      <h2 id="stack-title" class="kicker">The stack, top to bottom</h2>
+      <p class="hint">Select any block to open its details in the capability map below.</p>
+      <div class="layers">
+        <div class="layer">
+          <div class="layer-name">Workloads</div>
+          <div class="layer-items">
+            <button type="button" class="block soft" data-cap="redis">Redis clients (RESP2/3)</button>
+            <button type="button" class="block soft" data-cap="kafka">Kafka producers / consumers</button>
+            <button type="button" class="block soft" data-cap="client">Rust / Python / SQLAlchemy apps</button>
+            <button type="button" class="block soft" data-cap="nbd">VMs and filesystems</button>
+            <button type="button" class="block soft" data-cap="gateway">AWS CLI and SDKs</button>
+          </div>
+        </div>
+        <div class="layer">
+          <div class="layer-name">Interfaces</div>
+          <div class="layer-items mono">
+            <button type="button" class="block" data-cap="redis">s3-redis-server</button>
+            <button type="button" class="block" data-cap="kafka">kafka/serve + ext4</button>
+            <button type="button" class="block" data-cap="nbd">append-nbd / nbdkit</button>
+            <button type="button" class="block" data-cap="client">B+ tree · SQLite</button>
+            <button type="button" class="block key" data-cap="append">/v1/objects append API</button>
+            <button type="button" class="block s3" data-cap="gateway">native S3 REST API</button>
+          </div>
+        </div>
+        <div class="layer">
+          <div class="layer-name">Proxy core</div>
+          <div class="layer-items">
+            <button type="button" class="block" data-cap="append">append-core planner</button>
+            <button type="button" class="block" data-cap="tier">Memory · SSD · Raft staging tiers</button>
+            <button type="button" class="block" data-cap="gateway">Read cache · PUT writeback</button>
+            <button type="button" class="block" data-cap="cloudflare">Cloudflare Worker (WASM core)</button>
+          </div>
+        </div>
+        <div class="layer dark">
+          <div class="layer-name">Object store</div>
+          <div class="layer-items mono">
+            <span class="block">Amazon S3</span>
+            <span class="block">Cloudflare R2</span>
+            <span class="block">RustFS</span>
+            <span class="block">any store with strong reads + If-Match / If-None-Match CAS</span>
+          </div>
+        </div>
       </div>
+    </section>
 
-      <div class="lab">
-        <form class="controls" aria-label="Simulation settings">
-          <label class="field">Workload<select id="scenario" name="scenario"></select></label>
-          <label class="field">Read policy
-            <select id="mode" name="mode">
-              <option value="replay">Authenticated response reuse</option>
-              <option value="validate">Live S3 validation</option>
-            </select>
-          </label>
-          <label class="field">Write policy
-            <select id="write-mode" name="write-mode">
-              <option value="through">S3 write-through</option>
-              <option value="writeback">Durable writeback</option>
-            </select>
-          </label>
-          <label class="field slider"><span>Response TTL <output for="ttl" id="ttl-value"></output></span>
-            <input id="ttl" name="ttl" type="range" min="100" max="2000" step="50">
-          </label>
-          <label class="field slider"><span>Upstream RTT <output for="rtt" id="rtt-value"></output></span>
-            <input id="rtt" name="rtt" type="range" min="8" max="120" step="1">
-          </label>
-          <label class="field slider"><span>Cache capacity <output for="capacity" id="capacity-value"></output></span>
-            <input id="capacity" name="capacity" type="range" min="1" max="8" step="0.5">
-          </label>
+    <section class="section" id="map" aria-labelledby="map-title">
+      <p class="num">01</p>
+      <h2 id="map-title">Capability map</h2>
+      <p class="lede">Nine things live in the repo. Seven run today; the last card covers two proposed specs built on the same append contract.</p>
+      <div class="cap-grid" id="caps" role="group" aria-label="Choose a capability"></div>
+      <div class="card cap-detail" id="cap-detail" aria-live="polite"></div>
+    </section>
+
+    <section class="section" id="protocol" aria-labelledby="protocol-title">
+      <p class="num">02</p>
+      <h2 id="protocol-title">How one append commits</h2>
+      <p class="lede">The bucket holds one mutable manifest and immutable payload segments per virtual object. There is no correctness-critical lock in the proxy: separate proxy processes serialize through the backend's single-key compare-and-swap. Step through four scenarios.</p>
+      <div class="tabs" id="scen-tabs" role="group" aria-label="Scenario"></div>
+      <div class="card stepper">
+        <div class="lanes" id="lanes"></div>
+        <div class="stepper-body">
+          <ol class="step-list" id="steps"></ol>
+          <div class="step-detail">
+            <p class="meta" id="step-count"></p>
+            <h3 id="step-title"></h3>
+            <p id="step-body"></p>
+            <pre class="code" id="step-wire"></pre>
+            <div class="row">
+              <button type="button" class="btn" id="prev-step">Previous</button>
+              <button type="button" class="btn primary" id="next-step">Next step</button>
+            </div>
+            <p class="outcome"><strong>Outcome:</strong> <span id="scen-outcome"></span></p>
+          </div>
+        </div>
+      </div>
+      <div class="status-grid">
+        <div class="card small"><code>201 Created</code><p>A new append committed. The receipt carries offset, length, generation and total length.</p></div>
+        <div class="card small"><code>200 OK</code><p>A retry resolved to its original receipt. Costs one manifest GET.</p></div>
+        <div class="card small"><code>409 Conflict</code><p>Expected offset is stale, or an idempotency key was reused for a different intent.</p></div>
+        <div class="card small"><code>503 / 507 / 408</code><p>Outcome unknown or overloaded (retry same intent); local staging full; request body stalled.</p></div>
+      </div>
+    </section>
+
+    <section class="section" id="playground" aria-labelledby="playground-title">
+      <p class="num">03</p>
+      <h2 id="playground-title">Append playground</h2>
+      <p class="lede">A model of the receipt and offset rules on one virtual object, <code>logs/example</code>. Try reusing a key with a new body, sending a stale offset, or losing a reply and retrying.</p>
+      <div class="split">
+        <form class="card form" id="pg-form">
+          <label class="field">Body<input id="pg-body" type="text" value="hello " autocomplete="off" spellcheck="false"></label>
+          <label class="field">Idempotency-Key<input id="pg-key" type="text" value="record-1" autocomplete="off" spellcheck="false"></label>
+          <div class="field">
+            <span id="pg-off-label">Append-Offset</span>
+            <div class="tabs compact" id="pg-off" role="group" aria-labelledby="pg-off-label"></div>
+          </div>
+          <label class="check"><input type="checkbox" id="pg-lose"> Lose the reply after the manifest commits</label>
+          <div>
+            <p class="meta caps">Request</p>
+            <pre class="code wrap-all" id="pg-request"></pre>
+          </div>
+          <div class="row">
+            <button type="submit" class="btn primary">Send append</button>
+            <button type="button" class="btn dark-outline" id="pg-retry" disabled>Retry last request</button>
+            <button type="button" class="btn quiet" id="pg-reset">Reset object</button>
+          </div>
         </form>
-
-        <div class="results">
-          <p id="scenario-note" class="scenario-note"></p>
-          <dl class="metrics" aria-live="polite" aria-atomic="true">
-            <div><dt>S3 calls</dt><dd><span id="calls"></span><small id="calls-baseline"></small></dd></div>
-            <div><dt>S3 body bytes used</dt><dd><span id="bytes"></span><small id="bytes-baseline"></small></dd></div>
-            <div><dt>Local reads</dt><dd><span id="local"></span><small>Reads served without an S3 call</small></dd></div>
-            <div><dt>Median successful latency</dt><dd><span id="median"></span><small id="median-baseline"></small></dd></div>
-          </dl>
-
-          <div class="table-header">
-            <h3>Request timeline</h3>
-            <div class="legend" aria-label="Timeline legend">
-              <span><i class="swatch origin"></i>S3</span>
-              <span><i class="swatch validated"></i>Validated bytes</span>
-              <span><i class="swatch local"></i>Local reply</span>
-              <span class="writeback-legend" hidden><i class="swatch background-upload"></i>Background upload</span>
+        <div class="stack-col">
+          <div class="card" id="pg-resp" aria-live="polite"></div>
+          <div class="card">
+            <div class="row between meta"><span>GET /v1/objects/logs/example</span><span id="pg-len"></span></div>
+            <div class="bytes" id="pg-bytes"></div>
+          </div>
+          <div class="card">
+            <p class="meta caps">Manifest (one mutable object in the bucket)</p>
+            <div class="table-scroll">
+              <table class="data mono-table">
+                <thead><tr><th scope="col">gen</th><th scope="col">offset</th><th scope="col">len</th><th scope="col">request id</th><th scope="col">intent</th><th scope="col">segment</th></tr></thead>
+                <tbody id="pg-manifest"></tbody>
+              </table>
             </div>
           </div>
+        </div>
+      </div>
+    </section>
 
-          <div class="table-scroll">
-            <table aria-label="Simulated request timeline">
-              <thead><tr><th scope="col">Request</th><th scope="col">Result</th><th scope="col" class="time-column">Elapsed time</th><th scope="col" class="duration-column">Latency</th></tr></thead>
-              <tbody id="timeline"></tbody>
-            </table>
+    <section class="section" id="modes" aria-labelledby="modes-title">
+      <p class="num">04</p>
+      <h2 id="modes-title">Where an append is acknowledged</h2>
+      <p class="lede">Every mode accepts the same idempotency keys, offset preconditions, ranges and ETags. What changes is the point at which the proxy says "committed", and what survives a crash.</p>
+      <div class="tabs" id="mode-tabs" role="group" aria-label="Storage mode"></div>
+      <div class="card">
+        <div class="chain" id="mode-chain"></div>
+        <dl class="facts" id="mode-facts"></dl>
+      </div>
+      <div class="three">
+        <div class="card small"><h3>Drain batching</h3><p>A shard drains consecutive pending appends for one object as a single S3 payload PUT plus one conditional manifest PUT, up to 64 records or 8 MiB by default. Each record keeps its own receipt, offset and checksum.</p></div>
+        <div class="card small"><h3>Backpressure</h3><p><code>--local-state-bytes</code> (64 MiB default) budgets manifests and undrained payloads per shard. When an append would exceed it the proxy returns HTTP 507 until the drain frees space.</p></div>
+        <div class="card small"><h3>Safe eviction</h3><p>The archive verifies the committed SHA-256, checks the archived receipt against offset and generation, and evicts staged bytes only after the archival watermark commits. A pinned read can find a record in either tier.</p></div>
+      </div>
+    </section>
+
+    <section class="section" id="gateway" aria-labelledby="gateway-title">
+      <p class="num">05</p>
+      <h2 id="gateway-title">Native S3 gateway</h2>
+      <p class="lede">Run <code>--s3-api-upstream ORIGIN</code> and point any AWS SDK at the proxy with path-style addressing. There is no operation allowlist: the full REST surface passes through, and three policies decide what the gateway does locally.</p>
+      <div class="tabs" id="gw-tabs" role="group" aria-label="Gateway policy"></div>
+      <div class="card split-inner">
+        <ol class="numbered" id="gw-steps"></ol>
+        <div>
+          <p class="meta caps">Response the client sees</p>
+          <pre class="code" id="gw-headers"></pre>
+          <p class="note" id="gw-note"></p>
+        </div>
+      </div>
+
+      <div class="card simulator" id="simulator" aria-labelledby="sim-title">
+        <h3 id="sim-title">Request simulator</h3>
+        <p class="note">Compare live validation with response caching and see when each write policy acknowledges a PUT. Change a setting to replay the same requests.</p>
+        <div class="lab">
+          <form class="controls" aria-label="Simulation settings">
+            <label class="field">Workload<select id="scenario" name="scenario"></select></label>
+            <label class="field">Read policy
+              <select id="mode" name="mode">
+                <option value="replay">Authenticated response reuse</option>
+                <option value="validate">Live S3 validation</option>
+              </select>
+            </label>
+            <label class="field">Write policy
+              <select id="write-mode" name="write-mode">
+                <option value="through">S3 write-through</option>
+                <option value="writeback">Durable writeback</option>
+              </select>
+            </label>
+            <label class="field slider"><span>Response TTL <output for="ttl" id="ttl-value"></output></span>
+              <input id="ttl" name="ttl" type="range" min="100" max="2000" step="50">
+            </label>
+            <label class="field slider"><span>Upstream RTT <output for="rtt" id="rtt-value"></output></span>
+              <input id="rtt" name="rtt" type="range" min="8" max="120" step="1">
+            </label>
+            <label class="field slider"><span>Cache capacity <output for="capacity" id="capacity-value"></output></span>
+              <input id="capacity" name="capacity" type="range" min="1" max="8" step="0.5">
+            </label>
+          </form>
+          <div class="results">
+            <p id="scenario-note" class="note"></p>
+            <dl class="metrics" aria-live="polite" aria-atomic="true">
+              <div><dt>S3 calls</dt><dd><span id="calls"></span><small id="calls-baseline"></small></dd></div>
+              <div><dt>S3 body bytes used</dt><dd><span id="bytes"></span><small id="bytes-baseline"></small></dd></div>
+              <div><dt>Local reads</dt><dd><span id="local"></span><small>Reads served without an S3 call</small></dd></div>
+              <div><dt>Median successful latency</dt><dd><span id="median"></span><small id="median-baseline"></small></dd></div>
+            </dl>
+            <div class="row between wrap-row">
+              <h4>Request timeline</h4>
+              <div class="legend" aria-label="Timeline legend">
+                <span><i class="swatch origin"></i>S3</span>
+                <span><i class="swatch validated"></i>Validated bytes</span>
+                <span><i class="swatch local"></i>Local reply</span>
+                <span class="writeback-legend" hidden><i class="swatch background-upload"></i>Background upload</span>
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table class="timeline" aria-label="Simulated request timeline">
+                <thead><tr><th scope="col">Request</th><th scope="col">Result</th><th scope="col" class="time-column">Elapsed time</th><th scope="col" class="duration-column">Latency</th></tr></thead>
+                <tbody id="timeline"></tbody>
+              </table>
+            </div>
           </div>
         </div>
+        <details class="model">
+          <summary>Simulation assumptions</summary>
+          <p>The deterministic model uses a 3 ms client round trip, a 20 MiB/s S3 link, 200 MiB/s client throughput, and a 300 MiB/s local cache. The upstream RTT control adds time to receive S3 headers or a write acknowledgment. Transfers overlap with forwarding, and each request uses the configured bandwidth independently. Timings exclude connection setup, queueing, signing, and disk contention.</p>
+          <p>The timeline uses signed requests against one gateway. Local responses use an exact request variant and a TTL measured from the start of the upstream read. Write-through blocks cache reuse through the end of its response. Writeback adds an assumed 2 ms to make the local record durable and 1 ms to retire it after S3 acknowledges. Pending records share the cache's byte budget and are retained until S3 succeeds. The model uses successful upstream uploads. S3 body bytes used counts all uploads plus the response payloads needed from S3. S3 may already have sent body bytes before a validated hit discards its stream. These values are model estimates.</p>
+        </details>
+        <noscript><p>Enable JavaScript to run the browser simulation.</p></noscript>
       </div>
-      <details class="model">
-        <summary>Simulation assumptions</summary>
-        <p>The deterministic model uses a 3 ms client round trip, a 20 MiB/s S3 link, 200 MiB/s client throughput, and a 300 MiB/s local cache. The upstream RTT control adds time to receive S3 headers or a write acknowledgment. Transfers overlap with forwarding, and each request uses the configured bandwidth independently. Timings exclude connection setup, queueing, signing, and disk contention.</p>
-        <p>The timeline uses signed requests against one gateway. Local responses use an exact request variant and a TTL measured from the start of the upstream read. Write-through blocks cache reuse through the end of its response. Writeback adds an assumed 2 ms to make the local record durable and 1 ms to retire it after S3 acknowledges. Pending records share the cache's byte budget and are retained until S3 succeeds. The model uses successful upstream uploads. S3 body bytes used counts all uploads plus the response payloads needed from S3. S3 may already have sent body bytes before a validated hit discards its stream. These values are model estimates.</p>
-      </details>
-      <noscript><p>Enable JavaScript to run the browser simulation.</p></noscript>
-    </section>
 
-    <section class="policies" aria-labelledby="policies-title">
-      <div class="wrap">
-        <h2 id="policies-title">Two ways to reuse a read</h2>
-        <div class="policy-grid">
-          <article>
-            <p class="policy-label"><i class="swatch validated"></i>Default with local storage</p>
-            <h3>Validate with S3</h3>
-            <p>S3 supplies current authorization, status, range, and metadata. When the object validator matches, the gateway serves the payload from RAM or SSD. A validated hit still makes one upstream call.</p>
-          </article>
-          <article>
-            <p class="policy-label"><i class="swatch local"></i>Opt-in with gateway SigV4</p>
-            <h3>Reuse a full response</h3>
-            <p>Requests are authenticated before lookup. An exact eligible GET, HEAD, or OPTIONS can reuse its status, headers, and body until the TTL expires. Direct S3 changes, policy changes, and writes through other gateways can take up to that TTL to appear.</p>
-          </article>
+      <div class="card">
+        <div class="row between wrap-row">
+          <div>
+            <h3>Time to first byte, Cloudflare native gateway</h3>
+            <p class="note">p50 milliseconds, 12 samples per cell, measured inside Cloudflare on 28 Nov 2026 against a WNAM R2 bucket.</p>
+          </div>
+          <div class="tabs compact" id="size-tabs" role="group" aria-label="Fixture size"></div>
+        </div>
+        <div class="bars" id="ttfb"></div>
+        <div class="legend">
+          <span><i class="swatch s3"></i>Served by the gateway</span>
+          <span><i class="swatch grey"></i>Round trip to R2</span>
+          <span>Right column: p50 / p95</span>
         </div>
       </div>
     </section>
 
-    <section class="wrap append-explainer" id="append" aria-labelledby="append-title">
-      <div class="section-intro">
-        <h2 id="append-title">Key-value and SQL on <code>append()</code></h2>
-        <p>Each append adds a record to the end of a named object. Supplying the expected byte offset makes the append conditional, so only one writer can commit a new record at that offset.</p>
+    <section class="section" id="numbers" aria-labelledby="numbers-title">
+      <p class="num">06</p>
+      <h2 id="numbers-title">Measured results</h2>
+      <p class="lede">All figures come from the repo's retained evidence. They are small, specific runs: useful for shape, not as capacity planning numbers.</p>
+      <div class="tabs" id="perf-tabs" role="group" aria-label="Dataset"></div>
+
+      <div class="card" data-perf="cf">
+        <div class="row between wrap-row">
+          <div>
+            <h3>Append vs PUT on Cloudflare R2</h3>
+            <p class="note">Client latency p50 through one Worker endpoint, 26 Nov 2026, DFW to a Western North America bucket. Append acks at the Durable Object SQLite commit; PUTs ack at R2 confirmation. Rewrite sends the whole growing object each time.</p>
+          </div>
+          <div class="tabs compact" id="cf-tabs" role="group" aria-label="Workload"></div>
+        </div>
+        <div class="bars tall" id="cf-bars"></div>
+        <p class="note">All 918 appends drained into 142 packed R2 objects (6.5 records per PUT). The batched route <code>POST /v1/batches/{key}</code> raised 4 KiB throughput from 62.3 to 354.7 acknowledged records/s in groups of 16.</p>
       </div>
-      <div class="policy-grid">
-        <article>
-          <h3>Key-value</h3>
-          <p>Use the shared B+ tree directly to store byte keys and values. Look up a product by key or scan a range for every product ID starting with <code>A-</code>.</p>
-        </article>
-        <article>
-          <h3>SQL</h3>
-          <p>SQLite can query the B+ tree as a table. For example, join product labels from the tree with prices in a SQL table.</p>
-        </article>
+
+      <div class="card" data-perf="redis" hidden>
+        <h3>Redis 7.2.17 on s3-append</h3>
+        <p class="note">Medians of three local loopback runs with redis-benchmark, 64-byte values, 4,096 keys. Pipelined: 32 clients, depth 16. The native reference uses <code>appendfsync always</code>.</p>
+        <div class="table-scroll">
+          <table class="data num-table">
+            <thead><tr><th scope="col">Commit backend</th><th scope="col">Pipelined SET/s</th><th scope="col">Pipelined GET/s</th><th scope="col">Serial SET p50</th><th scope="col">Serial SET p99</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">Native Redis local AOF</th><td>322,581</td><td>1,639,344</td><td>0.263 ms</td><td>0.639 ms</td></tr>
+              <tr><th scope="row" class="strong">s3-append SSD staging</th><td>134,771</td><td>1,960,784</td><td>1.175 ms</td><td>3.303 ms</td></tr>
+              <tr><th scope="row" class="strong">s3-append direct to RustFS</th><td>35,448</td><td>1,785,714</td><td>6.887 ms</td><td>11.503 ms</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="note">Reads never touch storage after recovery, so GETs match or beat native. Writes wait for a validated commit receipt before Redis releases replies; pipelined writes share one round trip.</p>
       </div>
-      <p class="append-commit">Clients replay the shared log to rebuild the B+ tree and any SQLite pages. A transaction appends its key edits and changed SQL pages in one record, so both become visible together. If the reply is lost, retry with the same idempotency key, offset, and bytes to recover the original receipt.</p>
-      <div class="doc-links">
-        <a href="https://github.com/s1liconcow/s3-append-proxy/blob/main/crates/s3-proxy-client/README.md#shared-b-tree-and-sql">Rust database example <span aria-hidden="true">↗</span></a>
-        <a href="https://github.com/s1liconcow/s3-append-proxy/blob/main/docs/s3-semantics.md#commit-and-retry-protocol">Append protocol <span aria-hidden="true">↗</span></a>
+
+      <div class="card" data-perf="kafka" hidden>
+        <h3>Kafka 4.4.0 producer on an append volume</h3>
+        <p class="note">Single broker in a software-emulated 2-vCPU Linux guest, 4 partitions, RF 1, 1 KiB records, idempotence, acks=all, 128 KiB batches, 5 ms linger; proxy committing directly to a local RustFS bucket. Latency includes producer queueing.</p>
+        <div class="table-scroll">
+          <table class="data num-table">
+            <thead><tr><th scope="col">Offered load</th><th scope="col">Records</th><th scope="col">Steady records/s</th><th scope="col">p50</th><th scope="col">p95</th><th scope="col">p99</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">Unlimited</th><td>100,000</td><td>11,172</td><td>2,262 ms</td><td>2,934 ms</td><td>3,160 ms</td></tr>
+              <tr><th scope="row">2,000 records/s</th><td>40,000</td><td>1,998</td><td>7 ms</td><td>22 ms</td><td>44 ms</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="note">Broker listener matched 77 of 77 API keys (285 key/version pairs); controller matched 42 of 42 (118). A three-broker RF 3 cluster kept accepting writes after the leader was killed.</p>
       </div>
     </section>
 
-    <section class="wrap quickstart" id="quickstart" aria-labelledby="start-title">
-      <div>
-        <h2 id="start-title">Point your client at the proxy</h2>
-        <p>Set the gateway's frontend signing keys and configure its upstream AWS credentials. Use a path-style endpoint with your existing SDK, or use the pooled Rust client for streaming native S3 requests.</p>
-        <div class="doc-links">
-          <a href="https://github.com/s1liconcow/s3-append-proxy/blob/main/docs/s3-api.md">Gateway setup <span aria-hidden="true">↗</span></a>
-          <a href="https://github.com/s1liconcow/s3-append-proxy/tree/main/crates/s3-proxy-client">Rust client <span aria-hidden="true">↗</span></a>
+    <section class="section" id="verification" aria-labelledby="verification-title">
+      <p class="num">07</p>
+      <h2 id="verification-title">Verified under deterministic faults</h2>
+      <p class="lede">Each layer runs under the verify-local scheduler, which controls ordering, drops and holds replies, kills processes and replays every trace in a fresh process. Independent oracles check linearizability and durable effects. Every campaign also ships a seeded bug to prove the oracle catches it.</p>
+      <div class="stat-grid five">
+        <div class="stat"><strong>10,656</strong><span>actions, 64 clean S3 service schedules</span></div>
+        <div class="stat"><strong>14,400</strong><span>actions, 120 SSD/Raft tier runs</span></div>
+        <div class="stat"><strong>1,546</strong><span>actions, 96 multi-client B+ tree/SQL schedules</span></div>
+        <div class="stat"><strong>288</strong><span>actions, 32 NBD disk traces</span></div>
+        <div class="stat"><strong>192</strong><span>actions, 12 Redis journal runs</span></div>
+      </div>
+      <h3 class="sub">Counterexamples the verifier found</h3>
+      <div class="accordion" id="findings"></div>
+    </section>
+
+    <section class="section" id="limits" aria-labelledby="limits-title">
+      <p class="num">08</p>
+      <h2 id="limits-title">Defaults, limits and sharp edges</h2>
+      <div class="split">
+        <div class="card">
+          <h3>Append service defaults</h3>
+          <table class="data kv">
+            <tbody>
+              <tr><td>Payload per append</td><td>8 MiB</td></tr>
+              <tr><td>Encoded manifest</td><td>4 MiB</td></tr>
+              <tr><td>Committed appends per object</td><td>4,096</td></tr>
+              <tr><td>Idempotency-Key</td><td>1–128 visible ASCII</td></tr>
+              <tr><td>Object name</td><td>1–1,024 bytes</td></tr>
+              <tr><td>Prefetched segments per read</td><td>4</td></tr>
+              <tr><td>Application retry attempts</td><td>32</td></tr>
+              <tr><td>Storage I/O timeout</td><td>10 s</td></tr>
+              <tr><td>Append deadline</td><td>30 s</td></tr>
+              <tr><td>Active HTTP requests</td><td>16 (then 503)</td></tr>
+              <tr><td>Local state budget</td><td>64 MiB (then 507)</td></tr>
+              <tr><td>Drain batch</td><td>8 MiB / 64 records</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="stack-col">
+          <div class="card small"><h3>Manifest grows with every append</h3><p>The v1 manifest is read, validated and rewritten on each commit, so metadata work is O(committed appends). Rotate to a new object before the 4,096-entry or 4 MiB cap. Matching receipts stay resolvable at capacity.</p></div>
+          <div class="card small"><h3>One hot object, one CAS</h3><p>Appends to a single key serialize at the manifest compare-and-swap. Spread load across keys, or batch with the local tier's drain.</p></div>
+          <div class="card small"><h3>No GC, compaction or delete yet</h3><p>Upload orphans are retained: age alone cannot prove a segment is unreferenced while a stalled writer or old snapshot exists. Redis journals and NBD history also stay in the backend.</p></div>
+          <div class="card small"><h3>Own the prefix</h3><p>External overwrites, deletes or lifecycle expiry on manifests and segments break the guarantees. Range reads fetch each intersecting segment whole to verify it.</p></div>
         </div>
       </div>
-      <pre tabindex="0"><code>append-proxy \
-  --s3-api-upstream https://s3.us-west-2.amazonaws.com \
-  --region us-west-2 \
-  --ssd-dir .local/s3-gateway \
-  --s3-cache-ttl-ms 1000 \
-  --s3-writeback-bucket my-unversioned-bucket</code></pre>
+    </section>
+
+    <section class="section last" id="quickstart" aria-labelledby="quickstart-title">
+      <p class="num">09</p>
+      <h2 id="quickstart-title">Quick start</h2>
+      <pre class="code big"><span class="comment"># build with the pinned toolchain and run an in-memory service</span>
+cargo build --release --locked -p append-proxy
+target/release/append-proxy --memory --listen 127.0.0.1:8787
+
+<span class="comment"># append twice with offset checks, then read the object</span>
+curl --fail-with-body http://127.0.0.1:8787/v1/objects/logs/example \
+  -H 'Idempotency-Key: record-1' -H 'Append-Offset: 0' --data-binary 'hello '
+curl --fail-with-body http://127.0.0.1:8787/v1/objects/logs/example \
+  -H 'Idempotency-Key: record-2' -H 'Append-Offset: 6' --data-binary 'world'
+curl --fail-with-body http://127.0.0.1:8787/v1/objects/logs/example
+
+<span class="comment"># against S3: set APPEND_S3_BUCKET, AWS_REGION (and APPEND_S3_ENDPOINT for R2/RustFS)</span>
+target/release/append-proxy</pre>
+      <p class="note">Source: <a href="https://github.com/s1liconcow/s3-append-proxy">github.com/s1liconcow/s3-append-proxy</a> · README, docs/, FS.md, VECTOR.md and verification/evidence.</p>
     </section>
   </main>
-
-  <footer><div class="wrap"><span>S3 Append Proxy</span><a href="https://github.com/s1liconcow/s3-append-proxy">Source on GitHub</a></div></footer>
 </body>
 </html>
