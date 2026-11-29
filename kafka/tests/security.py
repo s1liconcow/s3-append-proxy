@@ -9,7 +9,8 @@ from broker_integration import ROOT, RELEASE, child, port, properties, run, vers
 
 def main(work):
     kafka = Path(os.environ.get("KAFKA_HOME", ROOT / ".tools/kafka_2.13-4.4.0")).resolve()
-    env = dict(os.environ, KAFKA_HOME=str(kafka), LOG_DIR=str(work / "logs"), KAFKA_HEAP_OPTS="-Xms128m -Xmx384m")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("APPEND_", "AWS_"))}
+    env.update(KAFKA_HOME=str(kafka), LOG_DIR=str(work / "logs"), KAFKA_HEAP_OPTS="-Xms128m -Xmx384m")
     keyfile, cert, trust = [work / name for name in ["node.p12", "certificate.pem", "trust.p12"]]
     run("keytool", "-genkeypair", "-alias", "node", "-keyalg", "RSA", "-keysize", "2048", "-validity", "2",
         "-dname", "CN=localhost", "-ext", "SAN=IP:127.0.0.1", "-storetype", "PKCS12",

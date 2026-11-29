@@ -122,6 +122,6 @@ public class LifecycleChecks {
             read(admin, props);
             compact(admin, props, args[1].equals("write"));
         }
-        System.out.println("PASS segment roll, large batch, DeleteRecords, replica directory move topic recreation and compaction (" + args[1] + ")");
+        System.out.println("PASS segment roll, large batch, DeleteRecords, replica directory move, topic recreation and compaction (" + args[1] + ")");
     }
 }

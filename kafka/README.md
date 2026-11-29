@@ -56,7 +56,7 @@ Existing Kafka NBD volumes have a different format. The previous launcher remain
 
 ## Compatibility and performance
 
-The broker matched all **77** API keys and **285** advertised key/version pairs of a stock 4.4.0 broker. The controller matched all **42** keys and **118** pairs of the reference controller. The differential tests also compared **91 broker** and **23 controller** version-specific request cases. The produce/fetch corpus writes and reads real records at every version supported by the 4.4.0 schemas. Additional cases compare encoded response bodies for administrative and coordinator requests. Apache's broker advertises Produce v0–2 for client negotiation and supports producing from v3.
+The broker matched all **77** API keys and **285** advertised key/version pairs of a stock 4.4.0 broker. The controller matched all **42** keys and **118** pairs of the reference controller. The differential tests also compared **91 broker** and **23 controller** version-specific request cases. The produce/fetch corpus writes and reads real records at every version supported by the 4.4.0 schemas. The upstream protocol serialization, message and API-key suites passed all 137 tests against the gateway classpath. Additional live cases compare encoded response bodies for administrative and coordinator requests. Apache's broker advertises Produce v0–2 for client negotiation and supports producing from v3.
 
 End-to-end Java and librdkafka clients tested commit and abort, read-committed isolation, idempotent writes, binary records, headers, both group protocols and committed offsets. Other tests exercised physical compaction, segment roll, large batches, DeleteRecords, replica-directory moves, topic deletion/recreation, authenticated TLS, SASL and read-only Kafka ACLs. A cold restore used a fresh gateway directory after a SIGKILL and restart of the append voters. A separate direct RustFS reader replayed the same journal bytes as the Raft service. The measured coverage establishes release negotiation and these behaviors. Exhaustive behavioral equivalence across all request inputs, timings, configurations and future Kafka releases remains unverified.
 
@@ -74,6 +74,7 @@ A fresh consumer group read 100,000 records at **117.5 MiB/s** including its 415
 The integration test uses Docker for its disposable pinned RustFS instance, a JDK, Python and kcat. It starts an independent stock reference, three actual append voters and the gateway. It kills append voters and gateways only within that disposable cluster.
 
 ```sh
+kafka/tests/gateway_units
 python3 kafka/tests/broker_integration.py --benchmark 100000 --replication
 python3 kafka/tests/security.py
 python3 scripts/install-verifier.py

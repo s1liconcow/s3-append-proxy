@@ -1,0 +1,30 @@
+#!/bin/sh
+# Exercise the pinned upstream protocol suites and the gateway's staged publication boundary.
+set -eu
+cd "$(dirname "$0")/../.."
+root=$PWD
+kafka=$(kafka/fetch)
+cache="$root/.tools/kafka-unit-tests"
+mkdir -p "$cache"
+tmp=$(mktemp -d "$cache/run.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+artifact() {
+  if [ ! -f "$cache/$1" ]; then
+    curl -fsSL --retry 3 "https://repo.maven.apache.org/maven2/$2" -o "$tmp/$1"
+    printf '%s  %s\n' "$3" "$tmp/$1" | sha256sum -c - >&2
+    mv "$tmp/$1" "$cache/$1"
+  fi
+  printf '%s  %s\n' "$3" "$cache/$1" | sha256sum -c - >&2
+}
+artifact junit.jar org/junit/platform/junit-platform-console-standalone/1.14.4/junit-platform-console-standalone-1.14.4.jar \
+  7c6968cbcaf4301c729f202b23b7d736c5d88be625fc7d27ad5d746146a8bc28
+artifact clients-tests.jar org/apache/kafka/kafka-clients/4.4.0/kafka-clients-4.4.0-test.jar \
+  baac022d7c15cd5fffd64f0d53b0fe6971157d66a636f5f2229a64d87193f6b4
+artifact fixtures.jar org/apache/kafka/kafka-clients/4.4.0/kafka-clients-4.4.0-test-fixtures.jar \
+  39e2a3e997eb9fd8131f31e8d62535b7a2e89b826cf16a1fc25524ea0a160eb1
+classpath="$root/target/release/kafka-gateway.jar:$kafka/libs/*"
+java -ea -Xmx512m -cp "$classpath:$cache/*" org.junit.platform.console.ConsoleLauncher execute \
+  --disable-banner --details=summary --select-class org.apache.kafka.common.requests.RequestResponseTest \
+  --select-class org.apache.kafka.common.protocol.ApiKeysTest --select-class org.apache.kafka.common.message.MessageTest
+javac -proc:none -cp "$classpath" -d "$tmp" kafka/tests/StorageCrashCheck.java
+java -ea -Xmx256m -cp "$tmp:$classpath" io.s3append.kafka.StorageCrashCheck

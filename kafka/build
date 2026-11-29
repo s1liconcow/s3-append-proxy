@@ -19,9 +19,12 @@ mkdir "$tmp/src" "$tmp/classes"
 sed -n 's|^+++ b/|kafka-4.4.0-src/|p' kafka/engine.patch > "$tmp/files"
 tar -xzf "$archive" -C "$tmp/src" --strip-components=1 -T "$tmp/files"
 patch --batch --fuzz=0 -s -d "$tmp/src" -p1 < kafka/engine.patch
-find "$tmp/src" kafka/gateway -name '*.java' > "$tmp/sources"
-javac --release 17 -proc:none -encoding UTF-8 \
-    -cp "$home/libs/*" -d "$tmp/classes" @"$tmp/sources"
+(
+  cd "$tmp/src"
+  find . -name '*.java' > "$tmp/sources"
+  javac --release 17 -proc:none -encoding UTF-8 -cp "$home/libs/*" \
+      -d "$tmp/classes" @"$tmp/sources" "$root"/kafka/gateway/*.java
+)
 # Include the upstream notices for the rebuilt Apache Kafka classes.
 mkdir "$tmp/classes/META-INF"
 cp "$home/LICENSE" "$home/NOTICE" "$tmp/classes/META-INF/"

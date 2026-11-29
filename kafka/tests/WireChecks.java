@@ -61,8 +61,18 @@ public class WireChecks implements AutoCloseable {
         var props = new Properties();
         props.setProperty("bootstrap.servers", address);
         try (var admin = Admin.create(props)) {
-            admin.createTopics(List.of(new NewTopic(TOPIC, 1, (short)1))).all().get();
-            topicId = admin.describeTopics(List.of(TOPIC)).allTopicNames().get().get(TOPIC).topicId();
+            topicId = admin.createTopics(List.of(new NewTopic(TOPIC, 1, (short)1))).topicId(TOPIC).get();
+            long deadline = System.nanoTime() + java.time.Duration.ofSeconds(30).toNanos();
+            while (System.nanoTime() < deadline) {
+                try {
+                    var description = admin.describeTopics(List.of(TOPIC)).allTopicNames().get().get(TOPIC);
+                    if (topicId.equals(description.topicId()) && description.partitions().get(0).leader() != null) return;
+                } catch (java.util.concurrent.ExecutionException e) {
+                    if (!(e.getCause() instanceof org.apache.kafka.common.errors.RetriableException)) throw e;
+                }
+                Thread.sleep(50);
+            }
+            throw new AssertionError("topic leader not visible at the broker");
         }
     }
 

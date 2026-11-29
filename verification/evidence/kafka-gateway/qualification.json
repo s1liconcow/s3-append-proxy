@@ -18,7 +18,16 @@
     "clients": [
       "Apache Kafka Java client 4.4.0",
       "kcat 1.7.1 with librdkafka 2.8.0"
-    ]
+    ],
+    "upstream_protocol_tests": {
+      "suites": [
+        "RequestResponseTest",
+        "ApiKeysTest",
+        "MessageTest"
+      ],
+      "passed": 137,
+      "failed": 0
+    }
   },
   "checks": [
     "PASS transactions, isolation, record headers, group offsets, admin metadata (write)",
@@ -33,7 +42,8 @@
     "PASS replicated Kafka partition (failover)",
     "PASS replicated Kafka partition (rejoin)",
     "PASS TLS, SASL authentication and Kafka ACL enforcement (write)",
-    "PASS TLS, SASL authentication and Kafka ACL enforcement (recover)"
+    "PASS TLS, SASL authentication and Kafka ACL enforcement (recover)",
+    "Staged batch larger than 8 MiB and truncation recovered correctly at all 12 tested publication prefixes."
   ],
   "performance": {
     "topology": "Loopback Linux container, four-CPU quota, one combined Kafka broker/controller, three SSD voters and one RustFS container on the same host",
