@@ -43,6 +43,7 @@
     "PASS replicated Kafka partition (rejoin)",
     "PASS TLS, SASL authentication and Kafka ACL enforcement (write)",
     "PASS TLS, SASL authentication and Kafka ACL enforcement (recover)",
+    "A share group persisted its explicit ACCEPT and RELEASE acknowledgements. After a cold restart it received the released record and a new record exactly once during the test.",
     "Staged batch larger than 8 MiB and truncation recovered correctly at all 12 tested publication prefixes."
   ],
   "performance": {

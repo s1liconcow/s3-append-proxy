@@ -3,7 +3,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 root=$PWD
-home=$(kafka/fetch)
+kafka_dist=$(kafka/fetch)
 cargo build --release --locked -p append-journal --bin kafka-journal
 tmp=$(mktemp -d "$root/.tools/kafka-build.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
@@ -22,11 +22,11 @@ patch --batch --fuzz=0 -s -d "$tmp/src" -p1 < kafka/engine.patch
 (
   cd "$tmp/src"
   find . -name '*.java' > "$tmp/sources"
-  javac --release 17 -proc:none -encoding UTF-8 -cp "$home/libs/*" \
+  javac --release 17 -proc:none -encoding UTF-8 -cp "$kafka_dist/libs/*" \
       -d "$tmp/classes" @"$tmp/sources" "$root"/kafka/gateway/*.java
 )
 # Include the upstream notices for the rebuilt Apache Kafka classes.
 mkdir "$tmp/classes/META-INF"
-cp "$home/LICENSE" "$home/NOTICE" "$tmp/classes/META-INF/"
+cp "$kafka_dist/LICENSE" "$kafka_dist/NOTICE" "$tmp/classes/META-INF/"
 jar --create --file "$tmp/gateway.jar" -C "$tmp/classes" .
 mv "$tmp/gateway.jar" "$root/target/release/kafka-gateway.jar"

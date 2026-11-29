@@ -100,6 +100,47 @@ public class ClientChecks {
         }
     }
 
+    private static void checkShareGroup(Admin admin, String bootstrap, String topic, boolean recovery) throws Exception {
+        String groupId = topic + "-workers";
+        if (!recovery) {
+            admin.createTopics(List.of(new NewTopic(topic, 1, (short) 1))).all().get();
+            var groupConfig = new ConfigResource(ConfigResource.Type.GROUP, groupId);
+            var earliest = new AlterConfigOp(new ConfigEntry("share.auto.offset.reset", "earliest"), AlterConfigOp.OpType.SET);
+            admin.incrementalAlterConfigs(Map.of(groupConfig, List.of(earliest))).all().get();
+        }
+        var props = config(bootstrap);
+        props.setProperty("key.serializer", SERIALIZER);
+        props.setProperty("value.serializer", SERIALIZER);
+        try (var producer = new KafkaProducer<String,String>(props)) {
+            for (String value : recovery ? List.of("new") : List.of("accepted", "released")) {
+                producer.send(new ProducerRecord<>(topic, 0, KEY, value)).get();
+            }
+        }
+        props = config(bootstrap);
+        props.setProperty("group.id", groupId);
+        props.setProperty("share.acknowledgement.mode", "explicit");
+        props.setProperty("key.deserializer", DESERIALIZER);
+        props.setProperty("value.deserializer", DESERIALIZER);
+        Set<String> expected = recovery ? Set.of("released", "new") : Set.of("accepted", "released");
+        Set<String> received = new HashSet<>();
+        try (var consumer = new KafkaShareConsumer<String,String>(props)) {
+            consumer.subscribe(List.of(topic));
+            long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+            while (!received.equals(expected) && System.nanoTime() < deadline) {
+                var records = consumer.poll(POLL);
+                if (records.isEmpty()) continue;
+                for (var record : records) {
+                    check(expected.contains(record.value()) && received.add(record.value()), "unexpected share record " + record.value());
+                    var action = !recovery && record.value().equals("released") ? AcknowledgeType.RELEASE : AcknowledgeType.ACCEPT;
+                    consumer.acknowledge(record, action);
+                }
+                var receipts = consumer.commitSync(Duration.ofSeconds(30));
+                check(!receipts.isEmpty() && receipts.values().stream().allMatch(Optional::isEmpty), "share acknowledgements " + receipts);
+            }
+        }
+        check(received.equals(expected), "share deliveries " + received);
+    }
+
     public static void main(String[] args) throws Exception {
         if (args.length != 3 || !(args[2].equals("write") || args[2].equals("recover")))
             throw new IllegalArgumentException("BOOTSTRAP TOPIC write|recover");
@@ -115,7 +156,8 @@ public class ClientChecks {
             check(admin.listOffsets(Map.of(tp, OffsetSpec.latest())).all().get().get(tp).offset() == 4,
                   "log end includes both transaction markers");
             for (var protocol : List.of("classic", "consumer")) checkGroup(args[0], args[1], protocol, recovery);
+            checkShareGroup(admin, args[0], args[1] + "-share", recovery);
         }
-        System.out.println("PASS transactions, isolation, record headers, group offsets, admin metadata (" + args[2] + ")");
+        System.out.println("PASS transactions, isolation, record headers, group offsets, share acknowledgements and admin metadata (" + args[2] + ")");
     }
 }

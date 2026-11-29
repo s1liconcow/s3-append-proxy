@@ -65,7 +65,8 @@ def properties(path, data=None):
     broker, controller = (f"127.0.0.1:{port()}" for _ in range(2))
     settings = (ROOT / "kafka/single-node.properties").read_text().replace(
         "127.0.0.1:9092", broker).replace("127.0.0.1:9093", controller)
-    settings += "\noffsets.topic.num.partitions=1\ntransaction.state.log.num.partitions=1\ngroup.initial.rebalance.delay.ms=0\nlog.cleaner.backoff.ms=100\n"
+    settings += ("\noffsets.topic.num.partitions=1\ntransaction.state.log.num.partitions=1\n"
+                 "share.coordinator.state.topic.num.partitions=1\ngroup.initial.rebalance.delay.ms=0\nlog.cleaner.backoff.ms=100\n")
     if data:
         settings += f"log.dirs={data}/data\nmetadata.log.dir={data}/metadata\n"
     path.write_text(settings)
