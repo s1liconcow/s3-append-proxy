@@ -1,17 +1,39 @@
 """Exercise upstream gRPC and JSON clients against one disposable etcd cluster."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 import select
 import subprocess
+import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
-def request(url, body=None, headers=None, timeout=15):
+# Client services registered by the pinned etcd release, including the two
+# coordination services registered after gRPC metric initialization.
+RPC_METHODS = {
+    "etcdserverpb.KV": "Range RangeStream Put DeleteRange Txn Compact",
+    "etcdserverpb.Watch": "Watch",
+    "etcdserverpb.Lease": "LeaseGrant LeaseRevoke LeaseKeepAlive LeaseTimeToLive LeaseLeases",
+    "etcdserverpb.Cluster": "MemberAdd MemberRemove MemberUpdate MemberList MemberPromote",
+    "etcdserverpb.Maintenance": "Alarm Status Defragment Hash HashKV Snapshot MoveLeader Downgrade",
+    "etcdserverpb.Auth": ("AuthEnable AuthDisable AuthStatus Authenticate UserAdd UserGet UserList UserDelete "
+                          "UserChangePassword UserGrantRole UserRevokeRole RoleAdd RoleGet RoleList RoleDelete "
+                          "RoleGrantPermission RoleRevokePermission"),
+    "v3lockpb.Lock": "Lock Unlock",
+    "v3electionpb.Election": "Campaign Proclaim Leader Observe Resign",
+    "grpc.health.v1.Health": "Check List Watch",
+}
+
+
+def open_request(url, body=None, headers=None, timeout=15):
     data = None if body is None else json.dumps(body).encode()
-    with urlopen(Request(url, data, {"Content-Type": "application/json", **(headers or {})}),
-                 timeout=timeout) as response:
+    return urlopen(Request(url, data, {"Content-Type": "application/json", **(headers or {})}), timeout=timeout)
+
+
+def request(url, body=None, headers=None, timeout=15):
+    with open_request(url, body, headers, timeout) as response:
         return response.read()
 
 
@@ -33,16 +55,61 @@ def health_checks(endpoint):
 
 
 def rpc_surface(endpoint):
-    # Upstream initializes this metric for every registered method, including
-    # methods that have never received a call. Ignore IDs, durations and counts.
     counts = {}
     for line in request(endpoint + "/metrics").decode().splitlines():
         if line.startswith("grpc_server_started_total{"):
             labels = dict(re.findall(r'(\w+)="([^"]+)"', line))
             method = (labels["grpc_service"], labels["grpc_method"], labels["grpc_type"])
             counts[method] = float(line.rsplit(" ", 1)[1])
-    assert counts and all(counts.values()), f"Unexercised RPCs: {[m for m, n in counts.items() if not n]}"
+    expected = {(service, method) for service, methods in RPC_METHODS.items() for method in methods.split()}
+    called = {(service, method) for (service, method, _), count in counts.items() if count > 0}
+    assert called == expected, f"Missing RPCs: {expected - called}, unexpected RPCs: {called - expected}"
+    assert all(counts.values()), f"Unexercised RPCs: {[m for m, n in counts.items() if not n]}"
     return sorted(counts)
+
+
+def check_coordination(client):
+    leases = [client.call("lease", "grant", "300")["ID"] for _ in range(2)]
+    lock = {"name": encoded(b"/mutex"), "lease": str(leases[0])}
+    holder = client.post("lock/lock", lock)["key"]
+    assert client.post("lock/lock", lock)["key"] == holder
+    with ThreadPoolExecutor(1) as executor:
+        next_holder = executor.submit(client.post, "lock/lock", {**lock, "lease": str(leases[1])})
+        try:
+            deadline = time.monotonic() + 8
+            while client.call("get", "/mutex/", "--prefix")["count"] != 2:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("second lock request did not enter the wait queue")
+                time.sleep(.05)
+            assert not next_holder.done()
+        finally:
+            client.post("lock/unlock", {"key": holder})
+        successor = next_holder.result(timeout=10)["key"]
+        assert successor != holder
+        client.post("lock/unlock", {"key": successor})
+
+    election = {"name": encoded(b"/election")}
+    first, second = encoded(b"first"), encoded(b"second")
+    leader = client.post("election/campaign", {**election, "lease": str(leases[0]), "value": first})["leader"]
+    assert leader["name"] == election["name"] and int(leader["lease"]) == leases[0]
+    assert client.post("election/leader", election)["kv"]["value"] == first
+    with open_request(client.endpoint + "/v3/election/observe", election) as updates:
+        def observed():
+            kv = json.loads(updates.readline())["result"]["kv"]
+            assert kv["key"] == leader["key"] and kv["create_revision"] == leader["rev"]
+            return kv["value"]
+        assert observed() == first
+        client.post("election/proclaim", {"leader": leader, "value": second})
+        assert observed() == second
+    client.post("election/resign", {"leader": leader})
+    try:
+        client.post("election/leader", election)
+    except HTTPError as error:
+        assert "no leader" in json.load(error)["message"]
+    else:
+        raise AssertionError("resigned election still has a leader")
+    for lease in leases:
+        client.run("lease", "revoke", f"{lease:x}")
 
 
 def check_membership(client):
@@ -136,6 +203,7 @@ def exercise(client, directory):
     client.call("lease", "keep-alive", lease_hex, "--once")
     client.call("lease", "revoke", lease_hex)
     assert not client.call("get", "/leased").get("kvs")
+    check_coordination(client)
 
     client.call("put", "/disposable", "gone")
     assert client.call("del", "/disposable", "--prev-kv")["deleted"] == 1

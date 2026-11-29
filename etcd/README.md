@@ -63,7 +63,7 @@ Cold startup scans the journal history and materializes the latest received snap
 
 ## Compatibility and verification
 
-The differential test starts stock etcd and a separately built gateway. It requires a call to every method registered in each server's gRPC metrics and compares the registered method names and streaming types. Both served **45 of 45 methods** in etcd 3.7.4, including the three gRPC health methods.
+The differential test starts stock etcd and a separately built gateway. It checks observed calls against the 3.7.4 client service definitions, including Lock and Election, which etcd registers after it initializes its gRPC metrics. Both servers must serve **52 of 52 methods** with matching streaming types.
 
 | Service | Methods exercised |
 | --- | ---: |
@@ -73,9 +73,11 @@ The differential test starts stock etcd and a separately built gateway. It requi
 | Cluster | 5 |
 | Maintenance | 8 |
 | Auth | 17 |
+| Lock | 2 |
+| Election | 5 |
 | gRPC health | 3 |
 
-The workload compares native RPCs and HTTP/JSON behavior for binary keys and values, transaction branches, historical reads, MVCC hashes, watch replay, leases, compaction errors, snapshots and auth. It includes negative cases for premature learner promotion and transfer to a removed member. The percentage measures method coverage for this pinned release. The behavioral evidence covers the exercised request sequences.
+The workload compares native RPCs and HTTP/JSON behavior for binary keys and values, transaction branches, historical reads, MVCC hashes, watch replay, leases, compaction errors, snapshots and auth. It verifies that a second lock holder waits for release and that an election observer receives a new proclamation from the same leader. It includes negative cases for premature learner promotion and transfer to a removed member. The percentage measures method coverage for this pinned release. The behavioral evidence covers the exercised request sequences.
 
 The Linux CI integration uses a disposable RustFS bucket, three existing append-proxy voters and three gateway members. It exercises learner promotion, leader transfer, a killed member missing compaction, incoming snapshot installation and cold snapshot replay. A separate member commits a multi-chunk value with one storage voter offline. After a crash and archive drain, a fresh gateway and direct proxy recover cluster and member IDs, acknowledged data, revision, compaction and permissions from RustFS.
 
