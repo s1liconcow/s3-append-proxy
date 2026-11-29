@@ -11,11 +11,7 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 anyhow.workspace = true
-bytes.workspace = true
-futures.workspace = true
-getrandom = "0.4"
-hex.workspace = true
+append-journal = { path = "../append-journal" }
 http = "1"
 s3-proxy-client = { path = "../s3-proxy-client" }
-sha2.workspace = true
 tokio.workspace = true

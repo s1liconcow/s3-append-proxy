@@ -64,7 +64,7 @@
           <div class="layer-name">Interfaces</div>
           <div class="layer-items mono">
             <button type="button" class="block" data-cap="redis">s3-redis-server</button>
-            <button type="button" class="block" data-cap="kafka">kafka/serve + ext4</button>
+            <button type="button" class="block" data-cap="kafka">Kafka batch journal</button>
             <button type="button" class="block" data-cap="nbd">append-nbd / nbdkit</button>
             <button type="button" class="block" data-cap="client">B+ tree · SQLite</button>
             <button type="button" class="block key" data-cap="append">/v1/objects append API</button>
@@ -315,18 +315,18 @@
       </div>
 
       <div class="card" data-perf="kafka" hidden>
-        <h3>Kafka 4.4.0 producer on an append volume</h3>
-        <p class="note">Single broker in a software-emulated 2-vCPU Linux guest, 4 partitions, RF 1, 1 KiB records, idempotence, acks=all, 128 KiB batches, 5 ms linger; proxy committing directly to a local RustFS bucket. Latency includes producer queueing.</p>
+        <h3>Kafka 4.4.0 gateway on replicated s3-append</h3>
+        <p>One broker, three SSD voters and RustFS on the same four-CPU host. The producer used four partitions, Kafka RF 1, idempotence, acks=all, 1 KiB records, 128 KiB batches and 5 ms linger. Latency includes producer queueing.</p>
         <div class="table-scroll">
           <table class="data num-table">
             <thead><tr><th scope="col">Offered load</th><th scope="col">Records</th><th scope="col">Steady records/s</th><th scope="col">p50</th><th scope="col">p95</th><th scope="col">p99</th></tr></thead>
             <tbody>
-              <tr><th scope="row">Unlimited</th><td>100,000</td><td>11,172</td><td>2,262 ms</td><td>2,934 ms</td><td>3,160 ms</td></tr>
-              <tr><th scope="row">2,000 records/s</th><td>40,000</td><td>1,998</td><td>7 ms</td><td>22 ms</td><td>44 ms</td></tr>
+              <tr><th scope="row">Unlimited</th><td>100,000</td><td>15,549</td><td>1,713 ms</td><td>2,000 ms</td><td>2,062 ms</td></tr>
+              <tr><th scope="row">2,000 records/s</th><td>50,000</td><td>1,998</td><td>8 ms</td><td>15 ms</td><td>30 ms</td></tr>
             </tbody>
           </table>
         </div>
-        <p class="note">Broker listener matched 77 of 77 API keys (285 key/version pairs); controller matched 42 of 42 (118). A three-broker RF 3 cluster kept accepting writes after the leader was killed.</p>
+        <p class="note">The consumer read 100,000 records at 117.5 MiB/s including its group join. Both producer runs recovered their full offset totals after gateway and voter restarts.</p>
       </div>
     </section>
 
@@ -371,7 +371,7 @@
         <div class="stack-col">
           <div class="card small"><h3>Manifest grows with every append</h3><p>The v1 manifest is read, validated and rewritten on each commit, so metadata work is O(committed appends). Rotate to a new object before the 4,096-entry or 4 MiB cap. Matching receipts stay resolvable at capacity.</p></div>
           <div class="card small"><h3>One hot object, one CAS</h3><p>Appends to a single key serialize at the manifest compare-and-swap. Spread load across keys, or batch with the local tier's drain.</p></div>
-          <div class="card small"><h3>No GC, compaction or delete yet</h3><p>Upload orphans are retained: age alone cannot prove a segment is unreferenced while a stalled writer or old snapshot exists. Redis journals and NBD history also stay in the backend.</p></div>
+          <div class="card small"><h3>No GC, compaction or delete yet</h3><p>Upload orphans are retained: age alone cannot prove a segment is unreferenced while a stalled writer or old snapshot exists. Redis and Kafka journals and NBD history also stay in the backend.</p></div>
           <div class="card small"><h3>Own the prefix</h3><p>External overwrites, deletes or lifecycle expiry on manifests and segments break the guarantees. Range reads fetch each intersecting segment whole to verify it.</p></div>
         </div>
       </div>

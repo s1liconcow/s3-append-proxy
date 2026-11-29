@@ -1,0 +1,29 @@
+#!/bin/sh
+# Build a storage-integrated runtime against the same release as the public Kafka API.
+set -eu
+cd "$(dirname "$0")/.."
+root=$PWD
+home=$(kafka/fetch)
+cargo build --release --locked -p append-journal --bin kafka-journal
+tmp=$(mktemp -d "$root/.tools/kafka-build.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+archive="$root/.tools/kafka-4.4.0-src.tgz"
+digest=94e118d8e129017f25eb923f7f5e720368fad489bd6bb4ef57427f1ae61273356812c8c7ae0f36b013cb50855ca5b2bd2fc54de917b1c94051d4c709c6eacac7
+if [ ! -f "$archive" ]; then
+  curl -fsSL --retry 3 https://archive.apache.org/dist/kafka/4.4.0/kafka-4.4.0-src.tgz -o "$tmp/src.tgz"
+  printf '%s  %s\n' "$digest" "$tmp/src.tgz" | sha512sum -c - >&2
+  mv "$tmp/src.tgz" "$archive"
+fi
+printf '%s  %s\n' "$digest" "$archive" | sha512sum -c - >&2
+mkdir "$tmp/src" "$tmp/classes"
+sed -n 's|^+++ b/|kafka-4.4.0-src/|p' kafka/engine.patch > "$tmp/files"
+tar -xzf "$archive" -C "$tmp/src" --strip-components=1 -T "$tmp/files"
+patch --batch --fuzz=0 -s -d "$tmp/src" -p1 < kafka/engine.patch
+find "$tmp/src" kafka/gateway -name '*.java' > "$tmp/sources"
+javac --release 17 -proc:none -encoding UTF-8 \
+    -cp "$home/libs/*" -d "$tmp/classes" @"$tmp/sources"
+# Include the upstream notices for the rebuilt Apache Kafka classes.
+mkdir "$tmp/classes/META-INF"
+cp "$home/LICENSE" "$home/NOTICE" "$tmp/classes/META-INF/"
+jar --create --file "$tmp/gateway.jar" -C "$tmp/classes" .
+mv "$tmp/gateway.jar" "$root/target/release/kafka-gateway.jar"

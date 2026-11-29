@@ -103,6 +103,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "append-journal"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "futures",
+ "getrandom 0.4.3",
+ "hex",
+ "http",
+ "s3-proxy-client",
+ "sha2 0.10.9",
+ "tokio",
+]
+
+[[package]]
 name = "append-nbd"
 version = "0.1.0"
 dependencies = [
@@ -1845,13 +1861,9 @@ name = "redis-journal"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bytes",
- "futures",
- "getrandom 0.4.3",
- "hex",
+ "append-journal",
  "http",
  "s3-proxy-client",
- "sha2 0.10.9",
  "tokio",
 ]
 

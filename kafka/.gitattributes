@@ -1,0 +1,2 @@
+# Unified diff context lines retain upstream indentation.
+engine.patch whitespace=-blank-at-eol,-space-before-tab

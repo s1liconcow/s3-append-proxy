@@ -1,0 +1,19 @@
+[package]
+name = "append-journal"
+description = "Ordered, fenced byte journals over s3-append"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures.workspace = true
+getrandom = "0.4"
+hex.workspace = true
+http = "1"
+s3-proxy-client = { path = "../s3-proxy-client" }
+sha2.workspace = true
+tokio.workspace = true

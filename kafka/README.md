@@ -1,112 +1,84 @@
-# Apache Kafka on s3-append
+# Kafka gateway on s3-append and Raft
 
-Run unmodified Apache Kafka 4.4.0 with both its partition logs and KRaft metadata on s3-append. Producers, consumers, replicas and administrators connect to Kafka's normal TCP listeners. The storage exporter presents a sparse block device through NBD. A Linux filesystem on that device holds active segments, indexes, compacted topics, consumer offsets, transaction state and the controller log.
+The gateway serves the Apache Kafka **4.4.0** broker and controller protocols. It embeds the release's request handlers, KRaft controller, replica manager, group coordinators and transaction coordinator. Its storage integration submits Kafka record batches, log lifecycle operations and recovery metadata directly to s3-append. Clients connect over ordinary Kafka TCP listeners. The gateway runs as an unprivileged process.
 
-## Start a broker
+## Run a gateway
 
-Use Linux with the kernel NBD module, Java 17 or newer, Python 3.10 or newer for the launcher, the workspace Rust toolchain, system CA certificates, curl, sha512sum and tar. Install `nbdkit`, `nbd-client`, `e2fsprogs` and `util-linux`. The launcher runs Kafka and the exporter as the invoking user. It uses sudo for block-device and mount operations when required.
-
-From the repository root, build the exporter and download the checksum-pinned Apache Kafka distribution.
+Use a JDK 17 or newer, Python 3.11+, the workspace Rust toolchain, curl, patch and GNU tar. Build from the repository root. The build checks the SHA-512 hashes of the Kafka binary and source releases, compiles the storage hooks and builds the Rust journal worker.
 
 ```sh
-cargo build --release --locked -p append-nbdkit -p append-proxy
-export KAFKA_HOME="$(kafka/fetch)"
-sudo modprobe nbd
+cargo build --release --locked -p append-proxy
+kafka/build
 ```
 
-Start the append service in its own terminal. This example keeps a bounded local SSD staging area for a development cluster.
+For a replicated deployment, start the append service with **three SSD-backed Raft voters**, an S3 bucket, a shared archive prefix and the peer authentication token. Use the same public API bearer token on all public voters. The instructions include commands for a local three-voter cluster. [Raft voter configuration](../docs/local-tier.md#ha-with-independently-replicated-shards)
+
+With those voters listening on loopback, the following command creates one combined Kafka broker/controller. Provide the public append token through `APPEND_BEARER_TOKEN` when the append API requires authentication.
 
 ```sh
-target/release/append-proxy --listen 127.0.0.1:8787 \
-  --ssd-dir .local/kafka-stage --local-state-bytes 536870912
+kafka/serve broker-1 --create --cache-dir .local/kafka-cache \
+  --endpoint http://127.0.0.1:8787 --endpoint http://127.0.0.1:8788 --allow-http
 ```
 
-For direct object-store commits, configure the proxy's usual bucket and credentials and run it without a local tier. For background archiving, give the SSD tier a bucket. The local-only example stops admitting writes when its staging budget fills. [Append storage modes](../docs/local-tier.md)
+The first conditional journal append creates the node. To reopen it, repeat the command without `--create`. Supply HTTPS origins for network deployments. A single append endpoint also works. Its configured storage mode determines the durability of receipts. For example, an unreplicated development instance can run with `target/release/append-proxy --ssd-dir .local/dev-ssd --listen 127.0.0.1:8787`.
 
-Select an unused NBD device. The following command creates a new 4 GiB logical volume named `broker-1`, formats ext4, initializes a standalone KRaft cluster and listens on `127.0.0.1:9092`. The name is scoped to the append service's storage prefix. Creation requires a fresh name.
-
-```sh
-kafka/serve broker-1 --device /dev/nbd0 --create-size 4G \
-  --endpoint http://127.0.0.1:8787 --allow-http
-```
-
-Use a standard Kafka client in another terminal.
+Use a standard client against the default loopback listener.
 
 ```sh
 export KAFKA_HOME="$(kafka/fetch)"
 "$KAFKA_HOME/bin/kafka-topics.sh" --bootstrap-server 127.0.0.1:9092 \
-  --create --topic events --partitions 3 --replication-factor 1
+  --create --topic events --partitions 4 --replication-factor 1
 printf 'one\ntwo\n' | "$KAFKA_HOME/bin/kafka-console-producer.sh" \
   --bootstrap-server 127.0.0.1:9092 --topic events
 "$KAFKA_HOME/bin/kafka-console-consumer.sh" --bootstrap-server 127.0.0.1:9092 \
   --topic events --from-beginning --max-messages 2
 ```
 
-Ctrl-C or SIGTERM stops Kafka, unmounts the filesystem and disconnects NBD. To resume the same cluster, use the existing volume.
-
-```sh
-kafka/serve broker-1 --device /dev/nbd0 \
-  --endpoint http://127.0.0.1:8787 --allow-http
-```
-
 ## Cluster configuration
 
-Pass `--config /path/to/server.properties` to use Kafka's listener, TLS, SASL, authorization, quota, replication and retention configuration. The launcher sets `log.dirs` and `metadata.log.dir` to directories on its mount. Use a distinct volume and node ID for each broker or controller. To initialize a multi-node cluster, pass its shared `--cluster-id` and Kafka's `--initial-controllers` or `--no-initial-controllers` as appropriate. The supplied single-node configuration binds loopback and uses replication factor one for internal topics.
+Pass `--config server.properties` for Kafka listener addresses, advertised listeners, TLS, SASL, authorizers, quotas, replication, retention and coordinator settings. Give each Kafka node a distinct journal name and node ID. For a dynamic multi-node KRaft cluster, format each founding controller with the same `--cluster-id` and `--initial-controllers` list. Use `--no-initial-controllers` when formatting a new node joining a cluster. Static voter configurations use `--static-quorum` at format time. `kafka/serve --help` lists the options.
 
-Set `APPEND_BEARER_TOKEN` for an authenticated append endpoint. Use HTTPS for remote storage connections. The NBD Unix socket and mount point live in a private runtime directory. Broker client credentials are configured in Kafka.
+The gateway owns `log.dirs` and `metadata.log.dir`. Each launch materializes the node in a fresh private directory below `--cache-dir`. `--data-dirs N` creates N Kafka replica directories. Keep N and the node ID consistent when reopening. Kafka directory IDs persist in the journal, and `DescribeLogDirs` returns the paths for the running instance. Size the cache filesystem for all current replicas, indexes and replay scratch space. A normal shutdown removes the projection. A hard kill can leave an unused `kafka-gateway-*` directory, which can be removed after confirming that its process has stopped.
 
-For an existing VM or a separately managed mount, run the nbdkit plugin directly. The example opens an existing volume on a private Unix socket. QEMU can attach it as `nbd+unix:///?socket=/absolute/path/to/node.sock`. On the system mounting that disk, use `kafka/broker format MOUNT` once for a new filesystem and `kafka/broker start MOUNT` on each startup.
+Kafka replication factor and `min.insync.replicas` control broker failover. The append voter majority controls storage durability. Each replica commits to its own node journal. The supplied single-node Kafka configuration is for development. The three-broker test shows dynamic KRaft initialization, RF 3, `min.insync.replicas=2`, leader failure and replica rejoin. [Cluster integration test](tests/broker_integration.py)
 
-```sh
-install -d -m 700 .local/kafka
-nbdkit -f -t 16 -U "$PWD/.local/kafka/node.sock" \
-  "$PWD/target/release/libappend_nbdkit.so" namespace=kafka volume=broker-1 \
-  endpoint=http://127.0.0.1:8787 allow-http=true
-```
+## Write, fetch and recovery paths
 
-## Write, read and recovery behavior
+- **Produce.** Kafka assigns offsets and validates batches, compression, producer epochs and sequences. At `FileRecords.append`, the gateway submits the serialized Kafka batches and logical segment positions. The append is published before Kafka advances the segment's visible size. The same path covers follower replicas, KRaft metadata, offsets, transaction markers and internal topics.
+- **Group commit.** Independent storage callers share a bounded queue and can commit together. The Rust worker pools HTTP connections, keeps a successful voter endpoint and uses the expected journal offset for every publication. Inline groups take one conditional append. Larger groups stage immutable chunks concurrently and publish their descriptor with one conditional append. Large snapshots and oversized record batches can stage in pieces and become visible together.
+- **Fetch.** Kafka serves indexed segment reads from the local projection and can use its native file-to-socket transfer on plaintext connections. Fetching, cleaning and replication all consume the same Kafka batch bytes.
+- **Recovery.** A node replays checksummed journal pages and rebuilds its local projection before opening its listeners. The history includes segment creation, appends, truncations, compaction swaps, directory moves, producer snapshots, topic IDs, checkpoints, KRaft votes and snapshots. Kafka regenerates the offset and time indexes. The gateway validates the recovered format, then conditionally claims the next journal position. A displaced writer's next new publication fails. Retries of an ambiguous network reply reuse the original intent and bytes.
+- **Acknowledgements.** With replicated s3-append, a successful storage publication has a Raft majority SSD commit. S3 archival runs asynchronously. Kafka applies the client's requested `acks` and ISR policy on top. `acks=0` retains its one-way Kafka semantics. An unresolved storage publication stops the gateway so its local state cannot advance independently.
 
-The launcher runs `append-nbdkit` with `namespace=kafka`. Each volume's objects live under `kafka/volumes/v1/<volume>/`. Stop the old filesystem user before attaching another exporter.
+Each node uses `kafka/gateway/v1/<name>/`. Journal pages rotate after 128 commits. Kafka retention and compaction remove records from the live log. The append backend retains old pages and staged objects, so archive use and cold-replay work grow with write history. The cache directory is disposable. The voters' SSD directories and cluster configuration are durable infrastructure. [Append storage and recovery model](../docs/local-tier.md)
 
-Each Kafka node's volume has its own journal. The launcher forwards `--cache` (default `64M`) and `--batch-us` (default 200) to its exporter. Kafka producer acknowledgments follow Kafka's replication and filesystem flush semantics. [Disk write batching, recovery and storage limits](../crates/append-nbd/README.md#writes-reads-and-recovery)
+Existing Kafka NBD volumes have a different format. The previous launcher remains available as `kafka/serve-nbd` for reopening them. A new gateway starts with its own journal namespace.
 
-## Compatibility and performance evidence
+## Compatibility and performance
 
-Both listeners advertised the same ranges as a stock Apache Kafka 4.4.0 reference with the same roles and features. The broker matched 77 of 77 API keys (285 API-key/version pairs). The KRaft controller matched 42 of 42 keys (118 pairs). Several keys appear on both listeners. These counts measure negotiation. The live tests exercised representative request behavior as follows.
+The broker matched all **77** API keys and **285** advertised key/version pairs of a stock 4.4.0 broker. The controller matched all **42** keys and **118** pairs of the reference controller. The differential tests also compared **91 broker** and **23 controller** version-specific request cases. The produce/fetch corpus writes and reads real records at every version supported by the 4.4.0 schemas. Additional cases compare encoded response bodies for administrative and coordinator requests. Apache's broker advertises Produce v0–2 for client negotiation and supports producing from v3.
 
-| Workload | Observed result |
-| --- | --- |
-| Topic administration | Compacted-topic creation, duplicate-create error, partition expansion, configuration lookup and log end offsets |
-| Producers and consumers | Idempotent Zstandard-compressed transactions, commit and abort, headers, offsets, read-committed isolation and both classic and consumer group protocols |
-| Independent client | librdkafka produced and refetched a binary value, and independently checked the Java producer’s committed record and aborted transaction |
-| Recovery | A new exporter and append proxy reopened the volume from a real RustFS bucket. Client records, transaction visibility, topic metadata and group offsets survived |
-| Replication | Three brokers on separate append volumes. A partition with replication factor three and minimum ISR two continued accepting writes after the leader was killed. The restarted broker rejoined the ISR and both records were readable |
-| Storage faults | Real NBD requests exercised page rollover, overlapping extents, discard, cold reads, concurrent FUA writes, failures before publication, lost replies and stale-writer fencing |
+End-to-end Java and librdkafka clients tested commit and abort, read-committed isolation, idempotent writes, binary records, headers, both group protocols and committed offsets. Other tests exercised physical compaction, segment roll, large batches, DeleteRecords, replica-directory moves, topic deletion/recreation, authenticated TLS, SASL and read-only Kafka ACLs. A cold restore used a fresh gateway directory after a SIGKILL and restart of the append voters. A separate direct RustFS reader replayed the same journal bytes as the Raft service. The measured coverage establishes release negotiation and these behaviors. Exhaustive behavioral equivalence across all request inputs, timings, configurations and future Kafka releases remains unverified.
 
-The end-to-end producer run used a software-emulated Linux guest with two virtual CPUs, a single broker, four partitions, replication factor one, the default Kafka flush policy, 1 KiB uncompressed records, idempotence, `acks=all`, 128 KiB batches and 5 ms linger. The Java producer ran on the host. The append proxy committed directly to a local RustFS 1.0.7 bucket. The first 10% of each run was warmup. End offset totals matched the record counts.
+On one Linux host with a four-CPU quota, a single Kafka broker and three append voters shared the host with RustFS. The Java producer used four partitions, Kafka RF 1, idempotence, `acks=all`, 1 KiB uncompressed records, 128 KiB producer batches and 5 ms linger. The first 10% of each producer run was warmup. Latency includes producer queueing. Both topic end-offset totals matched after cold recovery.
 
-| Offered load | Total records | Steady-state records/s | p50 | p95 | p99 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Unlimited | 100,000 | 11,172 | 2,262 ms | 2,934 ms | 3,160 ms |
-| 2,000 records/s | 40,000 | 1,998 | 7 ms | 22 ms | 44 ms |
+| Offered load | Total records | Steady records/s | MiB/s | p50 | p95 | p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Unlimited | 100,000 | 15,549 | 15.18 | 1,713 ms | 2,000 ms | 2,062 ms |
+| 2,000 records/s | 50,000 | 1,998 | 1.95 | 8 ms | 15 ms | 30 ms |
 
-The latency measurements include producer queueing. Direct AWS S3 latency, native hardware capacity and exhaustive behavior across every request version require separate qualification. [Recorded results and API ranges](../verification/evidence/kafka/qualification.json)
+A fresh consumer group read 100,000 records at **117.5 MiB/s** including its 415 ms group join. The fetch interval measured 234.8 MiB/s from the live local projection. These measurements cover the loopback deployment. [Recorded workload and results](../verification/evidence/kafka-gateway/qualification.json)
 
-Reproduce a workload against a running cluster. The tool creates a fresh topic and leaves it available for subsequent reads. `--flush-messages` sets a stricter Kafka flush interval for a separate experiment.
+## Reproduce the checks
+
+The integration test uses Docker for its disposable pinned RustFS instance, a JDK, Python and kcat. It starts an independent stock reference, three actual append voters and the gateway. It kills append voters and gateways only within that disposable cluster.
 
 ```sh
-python3 kafka/benchmark.py 127.0.0.1:9092 --records 100000
-python3 kafka/benchmark.py 127.0.0.1:9092 --records 40000 --rate 2000
+python3 kafka/tests/broker_integration.py --benchmark 100000 --replication
+python3 kafka/tests/security.py
+python3 scripts/install-verifier.py
+.tools/bin/verify-local run verify.kafka.json --out .verify/kafka-local \
+  --runs 24 --steps 12 --seconds 120 --timeout 8 --seed 37
 ```
 
-## Verification
-
-The standalone disk tests cover writes, namespace isolation, recovery and writer fencing. [Run the disk tests](../crates/append-nbd/README.md#verify-the-standalone-disk)
-
-The original disk fault campaign completed 32 traces and replayed all 288 actions. Removing the expected offset from a displaced writer's publication produced a durable fencing violation. The same nine-action scenario passed and replayed with the normal conditional write. [Campaign](../verification/evidence/kafka/campaign.json) · [Retained counterexample](../verification/evidence/kafka/fence-minimized.json) · [Regression](../verification/evidence/kafka/fence-regression.json)
-
-The broker integration test uses Docker for a disposable RustFS bucket, a JDK with javac, kcat and an unused Linux NBD device. It starts a reference broker and the public launcher, then compares both listeners and runs Java and librdkafka clients before and after a cold reopen.
-
-```sh
-python3 kafka/tests/broker_integration.py --device /dev/nbd0
-```
+The bounded fault campaign drives the production journal worker and append HTTP service through lost receipts, refusal before publication, a kill after commit, cold reopen, writer takeover and inline/out-of-line groups. A seeded uncommitted receipt produced a one-action counterexample. The normal worker passed that retained scenario and all 24 traces with 288 actions and exact fresh-process replay. [Qualification results and fault evidence](../verification/evidence/kafka-gateway/qualification.json)

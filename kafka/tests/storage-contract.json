@@ -1,0 +1,6 @@
+{
+  "kafka.ack": "Every successfully acknowledged journal group appears exactly once, in order, after cold open.",
+  "kafka.refusal": "A group refused before publication is absent after cold open.",
+  "kafka.fence": "After takeover the old writer cannot publish a fresh group.",
+  "kafka.integrity": "The recovered bytes of each published group match the submitted bytes, including groups stored out of line."
+}

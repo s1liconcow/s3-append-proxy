@@ -2,6 +2,7 @@
 members = [
     "crates/append-cloudflare-core",
     "crates/append-core",
+    "crates/append-journal",
     "crates/append-nbd",
     "crates/append-nbdkit",
     "crates/append-proxy",

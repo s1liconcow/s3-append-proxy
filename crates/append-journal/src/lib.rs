@@ -1,9 +1,14 @@
+//! Paged append streams with a single conditional publication point per commit.
 use anyhow::{bail, ensure, Context, Result};
 use bytes::{Buf, Bytes, BytesMut};
 use futures::{stream, StreamExt, TryStreamExt};
 use s3_proxy_client::append::{AppendClient, AppendReply, Error};
 use sha2::{Digest, Sha256};
-use std::{io::Write, time::Duration};
+use std::{
+    io::Write,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 
 // These are on-storage format constants. A full part always has exactly this
 // many frames, so advancing to the next object never needs a second CAS.
@@ -39,25 +44,37 @@ impl Cursor {
     }
 }
 
-pub(super) struct Journal {
-    client: AppendClient,
+struct Endpoints {
+    clients: Vec<AppendClient>,
+    preferred: AtomicUsize,
+}
+
+pub struct Journal {
+    endpoints: Endpoints,
     prefix: String,
     cursor: Cursor,
 }
 
 impl Journal {
-    pub(super) fn new(client: AppendClient, name: &str) -> Result<Self> {
+    pub fn new(clients: Vec<AppendClient>, namespace: &str, name: &str) -> Result<Self> {
+        ensure!(
+            !clients.is_empty(),
+            "at least one append endpoint is required"
+        );
         ensure!(
             !name.is_empty()
                 && name.len() <= 128
                 && name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
-            "S3_REDIS_NAME must be 1 to 128 ASCII letters, digits, dots, underscores or dashes"
+            "journal name must be 1 to 128 ASCII letters, digits, dots, underscores or dashes"
         );
         Ok(Self {
-            client,
-            prefix: format!("redis-aof/v1/{name}"),
+            endpoints: Endpoints {
+                clients,
+                preferred: AtomicUsize::new(0),
+            },
+            prefix: format!("{namespace}/{name}"),
             cursor: Cursor::default(),
         })
     }
@@ -70,9 +87,20 @@ impl Journal {
         format!("{}/blob/{}/{index:016x}", self.prefix, hex::encode(id))
     }
 
-    // Native AOF bytes already encode absolute expiries, selected databases,
-    // resolved randomness and transaction boundaries. Treat them as opaque.
-    pub(super) async fn commit(&mut self, data: &[u8]) -> Result<()> {
+    /// Check the first part of a new cursor before choosing create or reopen.
+    pub async fn exists(&self) -> Result<bool> {
+        Ok(self.length(&self.part_key()).await?.is_some())
+    }
+
+    async fn length(&self, key: &str) -> Result<Option<u64>> {
+        Ok(retry(&self.endpoints, |c| c.length(key)).await?)
+    }
+
+    async fn range(&self, key: &str, start: u64, end: u64) -> Result<Bytes> {
+        Ok(retry(&self.endpoints, |c| c.read_range(key, start..end)).await?)
+    }
+
+    pub async fn commit(&mut self, data: &[u8]) -> Result<()> {
         let mut id = [0; 16];
         getrandom::fill(&mut id).context("cannot allocate journal intent")?;
         let kind = if data.is_empty() {
@@ -96,7 +124,14 @@ impl Journal {
             stream::iter(data.chunks(CHUNK).enumerate())
                 .map(|(i, bytes)| async move {
                     let key = journal.chunk_key(&id, i as u64);
-                    post(&journal.client, &key, &id, 0, Bytes::copy_from_slice(bytes)).await?;
+                    post(
+                        &journal.endpoints,
+                        &key,
+                        &id,
+                        0,
+                        Bytes::copy_from_slice(bytes),
+                    )
+                    .await?;
                     Ok::<_, anyhow::Error>(())
                 })
                 .buffer_unordered(4)
@@ -106,7 +141,7 @@ impl Journal {
         // Only this CAS publishes the flush, including when payload chunks
         // were staged successfully by a writer that subsequently crashed.
         let receipt = post(
-            &self.client,
+            &self.endpoints,
             &self.part_key(),
             &id,
             self.cursor.offset,
@@ -120,11 +155,23 @@ impl Journal {
         self.cursor.advance(size)
     }
 
-    pub(super) async fn recover_and_claim(&mut self, output: &mut impl Write) -> Result<()> {
+    pub async fn recover_and_claim(&mut self, output: &mut impl Write) -> Result<()> {
+        self.recover(output).await?;
+        self.claim().await
+    }
+
+    pub async fn claim(&mut self) -> Result<()> {
+        self.commit(&[])
+            .await
+            .context("could not claim journal for this primary")
+    }
+
+    /// Replay the validated stream before the caller approves taking over its cursor.
+    pub async fn recover(&mut self, output: &mut impl Write) -> Result<()> {
         loop {
             let part = self.cursor.part;
             let key = self.part_key();
-            let Some(end) = self.client.length(&key).await? else {
+            let Some(end) = self.length(&key).await? else {
                 break;
             };
             ensure!(
@@ -135,7 +182,7 @@ impl Journal {
             let mut buffer = BytesMut::new();
             while read < end {
                 let next = end.min(read + CHUNK as u64);
-                buffer.extend_from_slice(&self.client.read_range(&key, read..next).await?);
+                buffer.extend_from_slice(&self.range(&key, read, next).await?);
                 read = next;
                 while buffer.len() >= HEADER {
                     ensure!(
@@ -162,8 +209,8 @@ impl Journal {
                             .map(|i| {
                                 let n = (length - i * CHUNK as u64).min(CHUNK as u64);
                                 let key = self.chunk_key(id, i);
-                                let client = &self.client;
-                                async move { client.read_range(&key, 0..n).await }
+                                let journal = &*self;
+                                async move { journal.range(&key, 0, n).await }
                             })
                             .buffered(4);
                         while let Some(chunk) = chunks.try_next().await? {
@@ -187,29 +234,48 @@ impl Journal {
                 break;
             }
         }
-        output.flush()?;
-        self.commit(&[])
-            .await
-            .context("could not claim journal for this primary")
+        Ok(output.flush()?)
     }
 }
 
 async fn post(
-    client: &AppendClient,
+    endpoints: &Endpoints,
     key: &str,
     id: &[u8; 16],
     offset: u64,
     data: Bytes,
 ) -> Result<AppendReply> {
     let intent = hex::encode(id);
-    for attempt in 0..3 {
-        match client
-            .append(key, &intent, data.clone(), Some(offset))
-            .await
-        {
-            Ok(receipt) => return Ok(receipt),
-            Err(Error::Status(status)) if status.as_u16() == 409 => {
-                bail!("journal offset conflict: another primary advanced this database")
+    retry(endpoints, |client| {
+        client.append(key, &intent, data.clone(), Some(offset))
+    })
+    .await
+    .map_err(|error| match error {
+        Error::Status(status) if status.as_u16() == 409 => {
+            anyhow::anyhow!("journal offset conflict: another primary advanced this database")
+        }
+        other => anyhow::Error::new(other).context("append did not return a valid receipt"),
+    })
+}
+
+async fn retry<'a, T, F, Fut>(endpoints: &'a Endpoints, mut request: F) -> Result<T, Error>
+where
+    F: FnMut(&'a AppendClient) -> Fut,
+    Fut: std::future::Future<Output = Result<T, Error>>,
+{
+    let clients = &endpoints.clients;
+    let start = endpoints.preferred.load(Ordering::Relaxed);
+    let attempts = if clients.len() == 1 {
+        3
+    } else {
+        clients.len().max(8)
+    };
+    for attempt in 0..attempts {
+        let index = (start + attempt) % clients.len();
+        match request(&clients[index]).await {
+            Ok(value) => {
+                endpoints.preferred.store(index, Ordering::Relaxed);
+                return Ok(value);
             }
             Err(error) => {
                 let transient = match &error {
@@ -219,10 +285,10 @@ async fn post(
                     Error::Timeout | Error::Transport(_) | Error::Response => true,
                     _ => false,
                 };
-                if !transient || attempt == 2 {
-                    return Err(error).context("append did not return a valid receipt");
+                if !transient || attempt + 1 == attempts {
+                    return Err(error);
                 }
-                tokio::time::sleep(Duration::from_millis(25 << attempt)).await;
+                tokio::time::sleep(Duration::from_millis(25 << attempt.min(5))).await;
             }
         }
     }

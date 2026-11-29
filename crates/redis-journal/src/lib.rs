@@ -1,9 +1,8 @@
 //! The native Redis event loop calls this library at startup and at its
 //! appendfsync-always barrier. Only that thread owns the journal cursor.
-mod journal;
 
 use anyhow::{anyhow, ensure, Context, Result};
-use journal::Journal;
+use append_journal::Journal;
 use s3_proxy_client::append::AppendClient;
 use std::{
     cell::RefCell,
@@ -53,7 +52,7 @@ pub unsafe extern "C" fn s3_redis_recover(fd: RawFd) -> i32 {
             builder = builder.bearer_token(token);
         }
         let runtime = Builder::new_current_thread().enable_all().build()?;
-        let mut journal = Journal::new(builder.build()?, &name)?;
+        let mut journal = Journal::new(vec![builder.build()?], "redis-aof/v1", &name)?;
         // SAFETY: Redis supplies a live descriptor and retains its ownership.
         let mut replay = File::from(unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?);
         ensure!(

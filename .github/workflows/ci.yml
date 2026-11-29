@@ -70,14 +70,16 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - name: Install NBD tools
-        run: sudo apt-get update -qq && sudo apt-get install -y nbdkit nbd-client kcat
-      - run: cargo build --release --locked -p append-nbdkit -p append-proxy
-      - name: Compare stock Kafka and recover from RustFS
-        run: |
-          sudo modprobe nbd
-          export KAFKA_HOME="$(kafka/fetch)"
-          python3 kafka/tests/broker_integration.py --device /dev/nbd0
+      - name: Install the independent Kafka client
+        run: sudo apt-get update -qq && sudo apt-get install -y kcat
+      - run: cargo build --release --locked -p append-proxy
+      - run: kafka/build
+      - name: Compare gateway and stock listeners, exercise Raft failover and cold recovery
+        run: python3 kafka/tests/broker_integration.py --replication
+      - run: python3 kafka/tests/security.py
+      - run: python3 scripts/install-verifier.py
+      - run: .tools/bin/verify-local run verify.kafka.json --out .verify/kafka --runs 12 --steps 12 --seconds 120 --timeout 8 --seed 37
+
   etcd:
     runs-on: ubuntu-latest
     timeout-minutes: 30

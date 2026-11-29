@@ -31,11 +31,11 @@ export const capabilities = [
     points: ["Concurrent and pipelined writes share one commit round trip", "Flushes over 256 KiB stage 1 MiB chunks (4 in flight) under one conditional descriptor", "Startup replays verified history and appends a writer claim that fences the old primary", "Fixed at appendonly yes and appendfsync always; Cluster and Sentinel are out of scope"],
     metric: "92.95%", metricLabel: "224 of 241 top-level commands matched an unmodified Redis in live differential tests, plus 391 upstream test cases.",
     cmd: "export S3_REDIS_ENDPOINT=http://127.0.0.1:8787\nexport S3_REDIS_NAME=orders\ntarget/release/s3-redis-server --bind 127.0.0.1 --port 6379" },
-  { id: "kafka", tag: "Workload", title: "Kafka broker", doc: "https://github.com/s1liconcow/s3-append-proxy/blob/main/kafka/README.md",
-    summary: "Unmodified Apache Kafka 4.4.0 stores partition logs, group and transaction state and KRaft metadata on ext4, on top of an s3-append NBD volume.",
-    points: ["Broker matched 77 of 77 API keys; controller 42 of 42", "Transactions, compacted topics, both group protocols, cross-checked with librdkafka", "A cold reopen from a RustFS bucket preserved records, offsets and transaction state", "RF 3 across three append volumes kept accepting writes after a leader kill"],
-    metric: "11,172/s", metricLabel: "steady-state 1 KiB records with acks=all in an emulated 2-vCPU guest, committing directly to RustFS.",
-    cmd: "kafka/serve broker-1 --device /dev/nbd0 --create-size 4G \\\n  --endpoint http://127.0.0.1:8787 --allow-http" },
+  { id: "kafka", tag: "Workload", title: "Kafka gateway", doc: "https://github.com/s1liconcow/s3-append-proxy/blob/main/kafka/README.md",
+    summary: "The Kafka 4.4.0 request engine commits native record batches and recovery metadata through a fenced s3-append journal. Kafka serves indexed fetches from a disposable local cache.",
+    points: ["77 broker and 42 controller API ranges matched upstream", "Transactions, group offsets, compaction, replica moves and binary records survived a cold reopen", "One of three append voters could stop while writes continued", "A three-broker RF 3 cluster accepted writes after its partition leader stopped"],
+    metric: "114", metricLabel: "version-specific request cases compared on the wire in addition to API negotiation.",
+    cmd: "kafka/serve broker-1 --create --endpoint http://127.0.0.1:8787 --allow-http" },
   { id: "cloudflare", tag: "Edge", title: "Cloudflare Workers + R2", doc: "https://github.com/s1liconcow/s3-append-proxy/blob/main/docs/cloudflare-r2.md",
     summary: "append-core compiles to WebAssembly. A SQLite-backed Durable Object owns each key and acknowledges appends; a 750 ms alarm packs records into R2. A second Worker serves a native S3 gateway for one R2 bucket.",
     points: ["POST /v1/batches/{key} submits up to 32 ready records in one request", "Up to 64 records / 8 MiB per packed R2 object; watermark advances after R2 confirms", "Native gateway: SigV4 PUT, GET, HEAD, DELETE, ranges, ListBuckets, ListObjectsV2", "Cached GETs return first byte in about 35 ms vs about 95 ms from R2"],
@@ -115,5 +115,5 @@ export const findings = [
   ["Seeded", "Eviction before archival confirmation", "SSD tier archive", "A variant committed the archival watermark before a matching S3 publication, discarding the only copy. Reduced from 45 actions to 3. Production proposes the watermark only after S3 confirms."],
   ["Seeded", "Stale writer without offset check", "B+ tree / SQL clients", "Stripping the expected-offset header let a stale B+ tree writer publish after a SQL writer in a two-action schedule. The regression passes once the offset check is restored. 13 properties and 16 required scenarios passed on the real build."],
   ["Seeded", "Acknowledged but unpublished record", "Redis journal", "A test transport that acknowledged an unpublished record caused a reproducible recovery failure. Minimal scenario: one acknowledged increment, then a crash. The real implementation passes the same scenario."],
-  ["Seeded", "Displaced writer without fencing", "NBD disk / Kafka", "Removing the expected offset from a displaced writer's publication produced a durable fencing violation in nine actions. The normal conditional write passes and replays the same trace."]
+  ["Seeded", "Displaced writer without fencing", "Legacy NBD disk", "Removing the expected offset from a displaced writer's publication produced a durable fencing violation in nine actions. The normal conditional write passes and replays the same trace."]
 ];

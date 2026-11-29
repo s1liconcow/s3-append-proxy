@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "name": "kafka-gateway-journal",
+  "adapter": [
+    "python3",
+    "kafka/tests/journal_faults.py",
+    "--mutant"
+  ],
+  "identity_files": [
+    "Cargo.lock",
+    "Cargo.toml",
+    "crates/append-journal/Cargo.toml",
+    "crates/append-journal/src/lib.rs",
+    "crates/append-journal/src/bin/kafka-journal.rs",
+    "crates/s3-proxy-client/src/append.rs",
+    "kafka/tests/journal_faults.py",
+    "kafka/tests/storage-contract.json",
+    "redis/tests/support.py",
+    "redis/tests/verify.py",
+    "target/release/kafka-journal",
+    "target/release/append-proxy",
+    "verification/toolchain.json",
+    "rust-toolchain.toml"
+  ],
+  "contract_files": [
+    "kafka/tests/journal_faults.py",
+    "kafka/tests/storage-contract.json"
+  ],
+  "required_properties": [
+    "kafka.ack",
+    "kafka.refusal",
+    "kafka.fence",
+    "kafka.integrity"
+  ],
+  "required_witnesses": [
+    "append",
+    "blob",
+    "lost-receipt",
+    "reject",
+    "kill-after-commit",
+    "takeover"
+  ],
+  "boundary": {
+    "controlled": [
+      "Independent byte history; actual Rust worker and append HTTP service",
+      "Cold open after each operation, two writer cursors, publication failures and lost replies"
+    ],
+    "uncontrolled": [
+      "OS scheduling and socket timing",
+      "Kafka network and recovery paths and physical Raft/S3 storage are covered separately in broker integration"
+    ]
+  }
+}

@@ -1,0 +1,365 @@
+--- a/clients/src/main/java/org/apache/kafka/common/record/internal/FileRecords.java
++++ b/clients/src/main/java/org/apache/kafka/common/record/internal/FileRecords.java
+@@ -16,6 +16,8 @@
+  */
+ package org.apache.kafka.common.record.internal;
+ 
++import io.s3append.kafka.Storage;
++
+ import org.apache.kafka.common.KafkaException;
+ import org.apache.kafka.common.network.TransferableChannel;
+ import org.apache.kafka.common.record.internal.FileLogInputStream.FileChannelRecordBatch;
+@@ -198,6 +200,7 @@
+                     " bytes is too large for segment with current file position at " + size.get());
+ 
+         int written = records.writeFullyTo(channel);
++        Storage.append(file.toPath(), size.get(), records.buffer());
+         size.getAndAdd(written);
+         return written;
+     }
+@@ -224,7 +227,7 @@
+      */
+     public boolean deleteIfExists() throws IOException {
+         Utils.closeQuietly(channel, "FileChannel");
+-        return Files.deleteIfExists(file.toPath());
++        return Storage.deleteIfExists(file.toPath());
+     }
+ 
+     /**
+@@ -271,6 +274,7 @@
+                     " size of this log segment is " + originalSize + " bytes.");
+         if (targetSize < (int) channel.size()) {
+             channel.truncate(targetSize);
++            Storage.truncate(file.toPath(), targetSize);
+             size.set(targetSize);
+         }
+         return originalSize - targetSize;
+@@ -443,7 +447,9 @@
+                                    boolean fileAlreadyExists,
+                                    int initFileSize,
+                                    boolean preallocate) throws IOException {
++        boolean creating = mutable && !file.exists();
+         FileChannel channel = openChannel(file, mutable, fileAlreadyExists, initFileSize, preallocate);
++        if (creating) Storage.created(file.toPath());
+         int end = (!fileAlreadyExists && preallocate) ? 0 : Integer.MAX_VALUE;
+         return new FileRecords(file, channel, end);
+     }
+--- a/clients/src/main/java/org/apache/kafka/common/utils/Utils.java
++++ b/clients/src/main/java/org/apache/kafka/common/utils/Utils.java
+@@ -15,6 +15,8 @@
+  * limitations under the License.
+  */
+ package org.apache.kafka.common.utils;
++
++import io.s3append.kafka.Storage;
+ 
+ import org.apache.kafka.common.KafkaException;
+ import org.apache.kafka.common.config.ConfigDef;
+@@ -903,6 +905,7 @@
+                 return FileVisitResult.CONTINUE;
+             }
+         });
++        Storage.removed(rootFile.toPath());
+     }
+ 
+     /**
+@@ -955,6 +958,7 @@
+                 flushDir(target.toAbsolutePath().normalize().getParent());
+             }
+         }
++        Storage.moved(source, target);
+     }
+ 
+     /**
+--- a/storage/src/main/java/org/apache/kafka/storage/internals/log/LogSegment.java
++++ b/storage/src/main/java/org/apache/kafka/storage/internals/log/LogSegment.java
+@@ -16,6 +16,8 @@
+  */
+ package org.apache.kafka.storage.internals.log;
+ 
++import io.s3append.kafka.Storage;
++
+ import org.apache.kafka.common.InvalidRecordException;
+ import org.apache.kafka.common.errors.CorruptRecordException;
+ import org.apache.kafka.common.message.AbortedTxn;
+@@ -817,6 +819,7 @@
+                     String topicPartitionAbsolutePath = dirMatcher.group(1) + "-" + dirMatcher.group(2);
+                     File fallbackFile = new File(topicPartitionAbsolutePath, file.getName());
+                     if (fallbackFile.exists() && file.getName().endsWith(LogFileUtils.DELETED_FILE_SUFFIX) && fallbackFile.delete()) {
++                        Storage.removed(fallbackFile.toPath());
+                         LOGGER.info("Fallback to delete {} {}.", fileType, fallbackFile.getAbsolutePath());
+                     }
+                 }
+@@ -866,6 +869,7 @@
+     public void setLastModified(long ms) throws IOException {
+         FileTime fileTime = FileTime.fromMillis(ms);
+         Files.setLastModifiedTime(log.file().toPath(), fileTime);
++        Storage.modified(log.file().toPath(), ms);
+         Files.setLastModifiedTime(offsetIndexFile().toPath(), fileTime);
+         Files.setLastModifiedTime(timeIndexFile().toPath(), fileTime);
+     }
+@@ -896,7 +900,7 @@
+     }
+ 
+     private static boolean deleteFileIfExists(File file) throws IOException {
+-        return Files.deleteIfExists(file.toPath());
++        return Storage.deleteIfExists(file.toPath());
+     }
+ 
+ }
+--- a/storage/src/main/java/org/apache/kafka/storage/internals/log/LocalLog.java
++++ b/storage/src/main/java/org/apache/kafka/storage/internals/log/LocalLog.java
+@@ -15,6 +15,8 @@
+  * limitations under the License.
+  */
+ package org.apache.kafka.storage.internals.log;
++
++import io.s3append.kafka.Storage;
+ 
+ import org.apache.kafka.common.KafkaException;
+ import org.apache.kafka.common.TopicPartition;
+@@ -626,7 +628,7 @@
+                     for (File file : List.of(logFile, offsetIdxFile, timeIdxFile, txnIdxFile)) {
+                         if (file.exists()) {
+                             logger.warn("Newly rolled segment file {} already exists; deleting it first", file.getAbsolutePath());
+-                            Files.delete(file.toPath());
++                            Storage.delete(file.toPath());
+                         }
+                     }
+                     if (segments.lastSegment().isPresent()) {
+--- a/storage/src/main/java/org/apache/kafka/storage/internals/log/LogLoader.java
++++ b/storage/src/main/java/org/apache/kafka/storage/internals/log/LogLoader.java
+@@ -15,6 +15,8 @@
+  * limitations under the License.
+  */
+ package org.apache.kafka.storage.internals.log;
++
++import io.s3append.kafka.Storage;
+ 
+ import org.apache.kafka.common.TopicPartition;
+ import org.apache.kafka.common.errors.InvalidOffsetException;
+@@ -169,8 +171,7 @@
+                     long offset = LogFileUtils.offsetFromFile(file);
+                     if (offset >= minSwapFileOffset && offset < maxSwapFileOffset) {
+                         logger.info("Deleting segment files {} that is compacted but has not been deleted yet.", file.getName());
+-                        @SuppressWarnings("UnusedLocalVariable")
+-                        boolean ignore = file.delete();
++                        if (file.delete()) Storage.removed(file.toPath());
+                     }
+                 }
+             } catch (StringIndexOutOfBoundsException | NumberFormatException e) {
+@@ -187,8 +188,8 @@
+             }
+             if (file.getName().endsWith(LogFileUtils.SWAP_FILE_SUFFIX)) {
+                 logger.info("Recovering file {} by renaming from {} files.", file.getName(), LogFileUtils.SWAP_FILE_SUFFIX);
+-                @SuppressWarnings("UnusedLocalVariable")
+-                boolean ignore = file.renameTo(new File(Utils.replaceSuffix(file.getPath(), LogFileUtils.SWAP_FILE_SUFFIX, "")));
++                File target = new File(Utils.replaceSuffix(file.getPath(), LogFileUtils.SWAP_FILE_SUFFIX, ""));
++                if (file.renameTo(target)) Storage.moved(file.toPath(), target.toPath());
+             }
+         }
+ 
+@@ -278,7 +279,7 @@
+             // These are handled in the recovery logic in `KafkaMetadataLog`.
+             if (filename.endsWith(LogFileUtils.DELETED_FILE_SUFFIX) && !filename.endsWith(SNAPSHOT_DELETE_SUFFIX)) {
+                 logger.debug("Deleting stray temporary file {}", file.getAbsolutePath());
+-                Files.deleteIfExists(file.toPath());
++                Storage.deleteIfExists(file.toPath());
+             } else if (filename.endsWith(LogFileUtils.CLEANED_FILE_SUFFIX)) {
+                 minCleanedFileOffset = Math.min(LogFileUtils.offsetFromFile(file), minCleanedFileOffset);
+                 cleanedFiles.add(file);
+@@ -301,13 +302,13 @@
+         }
+         for (File file : invalidSwapFiles) {
+             logger.debug("Deleting invalid swap file {} minCleanedFileOffset: {}", file.getAbsoluteFile(), minCleanedFileOffset);
+-            Files.deleteIfExists(file.toPath());
++            Storage.deleteIfExists(file.toPath());
+         }
+ 
+         // Now that we have deleted all .swap files that constitute an incomplete split operation, let's delete all .clean files
+         for (File file : cleanedFiles) {
+             logger.debug("Deleting stray .clean file {}", file.getAbsolutePath());
+-            Files.deleteIfExists(file.toPath());
++            Storage.deleteIfExists(file.toPath());
+         }
+ 
+         return validSwapFiles;
+@@ -367,7 +368,7 @@
+                 File logFile = LogFileUtils.logFile(dir, offset);
+                 if (!logFile.exists()) {
+                     logger.warn("Found an orphaned index file {}, with no corresponding log file.", file.getAbsolutePath());
+-                    Files.deleteIfExists(file.toPath());
++                    Storage.deleteIfExists(file.toPath());
+                 }
+             } else if (LogFileUtils.isLogFile(file)) {
+                 // if it's a log file, load the corresponding log segment
+--- a/storage/src/main/java/org/apache/kafka/storage/internals/log/ProducerStateManager.java
++++ b/storage/src/main/java/org/apache/kafka/storage/internals/log/ProducerStateManager.java
+@@ -15,6 +15,8 @@
+  * limitations under the License.
+  */
+ package org.apache.kafka.storage.internals.log;
++
++import io.s3append.kafka.Storage;
+ 
+ import org.apache.kafka.common.TopicPartition;
+ import org.apache.kafka.common.protocol.ByteBufferAccessor;
+@@ -692,6 +694,7 @@
+                 fileChannel.force(true);
+             }
+         }
++        Storage.snapshot(file.toPath());
+     }
+ 
+     private static boolean isSnapshotFile(Path path) {
+--- a/storage/src/main/java/org/apache/kafka/storage/internals/log/SnapshotFile.java
++++ b/storage/src/main/java/org/apache/kafka/storage/internals/log/SnapshotFile.java
+@@ -15,6 +15,8 @@
+  * limitations under the License.
+  */
+ package org.apache.kafka.storage.internals.log;
++
++import io.s3append.kafka.Storage;
+ 
+ import org.apache.kafka.common.utils.Utils;
+ 
+@@ -43,7 +45,7 @@
+     }
+ 
+     public boolean deleteIfExists() throws IOException {
+-        boolean deleted = Files.deleteIfExists(file.toPath());
++        boolean deleted = Storage.deleteIfExists(file.toPath());
+         if (deleted) {
+             log.info("Deleted producer state snapshot {}", file.getAbsolutePath());
+         } else {
+--- a/storage/src/main/java/org/apache/kafka/storage/internals/checkpoint/PartitionMetadataFile.java
++++ b/storage/src/main/java/org/apache/kafka/storage/internals/checkpoint/PartitionMetadataFile.java
+@@ -16,6 +16,8 @@
+  */
+ 
+ package org.apache.kafka.storage.internals.checkpoint;
++
++import io.s3append.kafka.Storage;
+ 
+ import org.apache.kafka.common.Uuid;
+ import org.apache.kafka.common.errors.InconsistentTopicIdException;
+@@ -117,7 +119,7 @@
+     }
+ 
+     public void delete() throws IOException {
+-        Files.delete(file.toPath());
++        Storage.delete(file.toPath());
+     }
+ 
+     private Path path() {
+--- a/raft/src/main/java/org/apache/kafka/snapshot/Snapshots.java
++++ b/raft/src/main/java/org/apache/kafka/snapshot/Snapshots.java
+@@ -15,6 +15,8 @@
+  * limitations under the License.
+  */
+ package org.apache.kafka.snapshot;
++
++import io.s3append.kafka.Storage;
+ 
+ import org.apache.kafka.common.utils.Utils;
+ import org.apache.kafka.common.utils.internals.BufferSupplier;
+@@ -124,7 +126,7 @@
+         Path immutablePath = snapshotPath(logDir, snapshotId);
+         Path deletedPath = deleteRenamePath(immutablePath, snapshotId);
+         try {
+-            boolean deleted = Files.deleteIfExists(immutablePath) | Files.deleteIfExists(deletedPath);
++            boolean deleted = Storage.deleteIfExists(immutablePath) | Storage.deleteIfExists(deletedPath);
+             if (deleted) {
+                 log.info("Deleted snapshot files for snapshot {}.", snapshotId);
+             } else {
+--- a/raft/src/main/java/org/apache/kafka/raft/internals/KafkaRaftLog.java
++++ b/raft/src/main/java/org/apache/kafka/raft/internals/KafkaRaftLog.java
+@@ -15,6 +15,8 @@
+  * limitations under the License.
+  */
+ package org.apache.kafka.raft.internals;
++
++import io.s3append.kafka.Storage;
+ 
+ import org.apache.kafka.common.KafkaException;
+ import org.apache.kafka.common.TopicPartition;
+@@ -786,7 +788,7 @@
+             }
+ 
+             for (SnapshotPath snapshotPath : snapshotsToDelete) {
+-                Files.deleteIfExists(snapshotPath.path());
++                Storage.deleteIfExists(snapshotPath.path());
+                 LOG.info("{}Deleted unneeded snapshot file with path {}", indent, snapshotPath);
+             }
+         }
+--- a/raft/src/main/java/org/apache/kafka/raft/FileQuorumStateStore.java
++++ b/raft/src/main/java/org/apache/kafka/raft/FileQuorumStateStore.java
+@@ -15,6 +15,8 @@
+  * limitations under the License.
+  */
+ package org.apache.kafka.raft;
++
++import io.s3append.kafka.Storage;
+ 
+ import org.apache.kafka.common.utils.Utils;
+ import org.apache.kafka.raft.generated.QuorumStateData;
+@@ -211,7 +213,7 @@
+ 
+     private void deleteFileIfExists(File file) {
+         try {
+-            Files.deleteIfExists(file.toPath());
++            Storage.deleteIfExists(file.toPath());
+         } catch (IOException e) {
+             throw new UncheckedIOException(
+                 String.format("Error while deleting file %s", file.getAbsoluteFile()), e);
+--- a/storage/src/main/java/org/apache/kafka/storage/internals/log/TransactionIndex.java
++++ b/storage/src/main/java/org/apache/kafka/storage/internals/log/TransactionIndex.java
+@@ -16,6 +16,8 @@
+  */
+ package org.apache.kafka.storage.internals.log;
+ 
++import io.s3append.kafka.Storage;
++
+ import org.apache.kafka.common.KafkaException;
+ import org.apache.kafka.common.message.AbortedTxn;
+ import org.apache.kafka.common.protocol.ByteBufferAccessor;
+@@ -89,7 +91,10 @@
+         });
+         lastOffset = OptionalLong.of(abortedTxn.lastOffset());
+         ByteBuffer buffer = MessageUtil.toVersionPrefixedByteBuffer(AbortedTxn.HIGHEST_SUPPORTED_VERSION, abortedTxn);
++        ByteBuffer entry = buffer.duplicate();
++        long position = channel().position();
+         Utils.writeFully(channel(), buffer);
++        Storage.append(file.toPath(), position, entry);
+     }
+ 
+     public void flush() throws IOException {
+@@ -103,8 +108,10 @@
+      */
+     public void reset() throws IOException {
+         FileChannel channel = channelOrNull();
+-        if (channel != null)
++        if (channel != null) {
+             channel.truncate(0);
++            Storage.truncate(file.toPath(), 0);
++        }
+         lastOffset = OptionalLong.empty();
+     }
+ 
+@@ -124,7 +131,7 @@
+      */
+     public boolean deleteIfExists() throws IOException {
+         close();
+-        return Files.deleteIfExists(file.toPath());
++        return Storage.deleteIfExists(file.toPath());
+     }
+ 
+     public void renameTo(File f) throws IOException {
+@@ -142,6 +149,7 @@
+             AbortedTxn abortedTxn = txnWithPosition.txn;
+             if (abortedTxn.lastOffset() >= offset) {
+                 channel().truncate(txnWithPosition.position);
++                Storage.truncate(file.toPath(), txnWithPosition.position);
+                 lastOffset = newLastOffset;
+                 return;
+             }

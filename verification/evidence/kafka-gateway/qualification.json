@@ -1,0 +1,112 @@
+{
+  "date": "2026-11-29",
+  "release": "Apache Kafka 4.4.0",
+  "storage": "s3-append replicated SSD, 3 voting processes with 4 Raft shards and a local RustFS 1.0.7 archive",
+  "compatibility": {
+    "broker": {
+      "negotiated_keys": 77,
+      "negotiated_key_versions": 285,
+      "version_specific_cases": 91
+    },
+    "controller": {
+      "negotiated_keys": 42,
+      "negotiated_key_versions": 118,
+      "version_specific_cases": 23
+    },
+    "reference": "Independent stock broker and controller with the same cluster ID and feature levels; both version maps compared before and after recovery.",
+    "cases": "Actual committed record batches at Produce v3\u201313 and Fetch v4\u201318, plus encoded admin and coordinator response comparisons. ApiVersions includes the upstream compatibility advertisement for Produce v0\u20132.",
+    "clients": [
+      "Apache Kafka Java client 4.4.0",
+      "kcat 1.7.1 with librdkafka 2.8.0"
+    ]
+  },
+  "checks": [
+    "PASS transactions, isolation, record headers, group offsets, admin metadata (write)",
+    "PASS segment roll, large batch, DeleteRecords, replica directory move topic recreation and compaction (write)",
+    "Two voters unavailable: no acks=all acknowledgement",
+    "write passed Java and librdkafka checks",
+    "PASS transactions, isolation, record headers, group offsets, admin metadata (recover)",
+    "PASS segment roll, large batch, DeleteRecords, replica directory move topic recreation and compaction (recover)",
+    "recover passed Java and librdkafka checks",
+    "Raft and direct RustFS full journal replay SHA-256 matched 4c66d170d8bea52f6e8273993da4b11d7dcb6d3fe29b5456cef92cf511d2d7fc",
+    "PASS replicated Kafka partition (seed)",
+    "PASS replicated Kafka partition (failover)",
+    "PASS replicated Kafka partition (rejoin)",
+    "PASS TLS, SASL authentication and Kafka ACL enforcement (write)",
+    "PASS TLS, SASL authentication and Kafka ACL enforcement (recover)"
+  ],
+  "performance": {
+    "topology": "Loopback Linux container, four-CPU quota, one combined Kafka broker/controller, three SSD voters and one RustFS container on the same host",
+    "replication_factor": 1,
+    "partitions": 4,
+    "acks": "all",
+    "idempotent": true,
+    "record_bytes": 1024,
+    "batch_bytes": 131072,
+    "linger_ms": 5,
+    "compression": "none",
+    "warmup_fraction": 0.1,
+    "producer_latency_includes_queueing": true,
+    "producer_runs": [
+      {
+        "offered_records_per_sec": -1,
+        "total_records": 100000,
+        "steady_records": 90000,
+        "records_per_sec": 15549.412578,
+        "MiB_per_sec": 15.18,
+        "latency_ms": {
+          "mean": 1684.28,
+          "maximum": 2097.0,
+          "p50": 1713,
+          "p95": 2000,
+          "p99": 2062,
+          "p999": 2097
+        },
+        "verified_end_offsets_total_after_cold_reopen": 100000
+      },
+      {
+        "offered_records_per_sec": 2000,
+        "total_records": 50000,
+        "steady_records": 45000,
+        "records_per_sec": 1997.780244,
+        "MiB_per_sec": 1.95,
+        "latency_ms": {
+          "mean": 8.74,
+          "maximum": 54.0,
+          "p50": 8,
+          "p95": 15,
+          "p99": 30,
+          "p999": 37
+        },
+        "verified_end_offsets_total_after_cold_reopen": 50000
+      }
+    ],
+    "consumer": {
+      "records": 100000,
+      "MiB": 97.6563,
+      "MiB_per_sec": 117.5165,
+      "records_per_sec": 120336.9434,
+      "rebalance_ms": 415,
+      "fetch_ms": 416,
+      "fetch_MiB_per_sec": 234.7506
+    }
+  },
+  "fault_campaign": {
+    "outcome": "NO_FAILURE_WITHIN_BOUNDS",
+    "runs": 24,
+    "replays": 24,
+    "actions": 288,
+    "properties": 4,
+    "witnesses": 6,
+    "report": "campaign.json",
+    "seeded_defect": "receipt returned for an uncommitted group",
+    "original_actions": 4,
+    "reduced_actions": 1,
+    "regression": "missing-commit-regression.json"
+  },
+  "boundaries": [
+    "Tests cover release negotiation and the exercised behaviors; they do not establish exhaustive semantic equivalence.",
+    "Cold restore replays historical journal bytes including superseded data. Physical journal garbage collection is not implemented.",
+    "Real AWS S3, multi-host latency and sustained fleet capacity were not measured. The security fixture used standalone SSD staging."
+  ]
+}

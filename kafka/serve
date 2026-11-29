@@ -1,144 +1,66 @@
 #!/usr/bin/env python3
-"""Run Apache Kafka with all broker and controller files on an s3-append volume."""
+"""Serve Kafka 4.4.0 from a fenced journal of native Kafka storage operations."""
 import argparse
 import os
 from pathlib import Path
-import re
-import signal
-import subprocess
 import sys
 import tempfile
-import time
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def stop(process):
-    if process is not None:
-        if process.poll() is None:
-            process.terminate()
-        process.wait()
-
-
-def serve(args):
-    plugin = ROOT / "target/release/libappend_nbdkit.so"
-    if not plugin.is_file():
-        raise ValueError(f"build the append-nbdkit release plugin first: {plugin}")
-    if not re.fullmatch(r"/dev/nbd\d+", str(args.device)) or not args.device.is_block_device():
-        raise ValueError("--device requires an unused Linux /dev/nbdN block device")
-    if (Path("/sys/class/block") / args.device.name / "pid").exists():
-        raise ValueError(f"NBD device already in use: {args.device}")
-    privileged = [] if os.geteuid() == 0 else ["sudo"]
-    home = args.kafka_home.resolve()
-    for script in ("kafka-server-start.sh", "kafka-storage.sh"):
-        if not (home / "bin" / script).is_file():
-            raise ValueError(f"missing Kafka tool {home / 'bin' / script}")
-    command = ["--kafka-home", home]
-    if args.config:
-        command += ["--config", args.config.resolve(strict=True)]
-    format_options = []
-    if args.cluster_id:
-        format_options += ["--cluster-id", args.cluster_id]
-    if args.initial_controllers:
-        format_options += ["--initial-controllers", args.initial_controllers]
-    if args.no_initial_controllers:
-        format_options.append("--no-initial-controllers")
-
-    stopping = False
-
-    def request_stop(signum, frame):
-        nonlocal stopping
-        stopping = True
-
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, request_stop)
-    private = Path(tempfile.mkdtemp(prefix="kafka-serve-"))
-    mount = private / "disk"
-    mount.mkdir()
-    sock, pidfile = private / "nbd.sock", private / "nbd.pid"
-    attached = False
-    broker = exporter = None
-    try:
-        export = ["nbdkit", "-f", "-t", "16", "-U", sock, "-P", pidfile, plugin,
-                  f"endpoint={args.endpoint}", "namespace=kafka", f"volume={args.volume}",
-                  f"cache={args.cache}", f"batch-us={args.batch_us}"]
-        if args.allow_http:
-            export.append("allow-http=true")
-        if args.create_size:
-            export.append(f"create-size={args.create_size}")
-        exporter = subprocess.Popen(export, start_new_session=True)
-        while not pidfile.exists() and exporter.poll() is None and not stopping:
-            time.sleep(.05)
-        if stopping:
-            return 0
-        if exporter.poll() is not None:
-            raise RuntimeError(f"volume exporter exited with status {exporter.returncode}")
-        subprocess.run([*privileged, "nbd-client", "-unix", sock, args.device], check=True)
-        attached = True
-        if args.create_size:
-            # The append header was exclusively created by this exporter.
-            # Verify the attached block device also has no filesystem signature.
-            probe = subprocess.run([*privileged, "blkid", "-p", args.device], stdout=subprocess.DEVNULL)
-            if probe.returncode != 2:
-                raise RuntimeError(f"cannot confirm that the new block device is empty: {args.device}")
-            subprocess.run([*privileged, "mkfs.ext4", "-q", "-m", "0", "-E", "nodiscard",
-                            args.device], check=True)
-        subprocess.run([*privileged, "mount", args.device, mount], check=True)
-        launcher = ROOT / "kafka/broker"
-        if args.create_size:
-            subprocess.run([*privileged, "chown", f"{os.getuid()}:{os.getgid()}", mount], check=True)
-            subprocess.run([launcher, "format", mount, *command, *format_options], check=True)
-        if stopping:
-            return 0
-        broker = subprocess.Popen([launcher, "start", mount, *command], start_new_session=True)
-        while broker.poll() is None and exporter.poll() is None and not stopping:
-            time.sleep(.2)
-        if exporter.poll() is not None:
-            raise RuntimeError(f"volume exporter exited with status {exporter.returncode}")
-        return 0 if stopping else broker.returncode
-    finally:
-        stop(broker)
-        # Preserve the mount, exporter and device if the filesystem is busy.
-        # Never recursively delete a directory that might still hold Kafka data.
-        if mount.is_mount():
-            subprocess.run([*privileged, "umount", mount], check=True)
-        if attached:
-            subprocess.run([*privileged, "nbd-client", "-d", args.device], check=True)
-        stop(exporter)
-        sock.unlink(missing_ok=True)
-        pidfile.unlink(missing_ok=True)
-        mount.rmdir()
-        private.rmdir()
-
-
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("volume", help="One s3-append volume name per Kafka node")
-    parser.add_argument("--endpoint", required=True, help="Append API origin")
-    parser.add_argument("--device", required=True, type=Path, help="Unused /dev/nbdN")
-    parser.add_argument("--allow-http", action="store_true")
-    parser.add_argument("--create-size", help="Create and format a new volume, e.g. 16G")
-    parser.add_argument("--cache", default="64M", help="Exporter payload cache size")
-    parser.add_argument("--batch-us", type=int, default=200)
-    parser.add_argument("--config", type=Path, help="Upstream broker properties")
-    parser.add_argument("--kafka-home", type=Path, default=os.environ.get("KAFKA_HOME"))
-    parser.add_argument("--cluster-id")
-    controllers = parser.add_mutually_exclusive_group()
-    controllers.add_argument("--initial-controllers")
-    controllers.add_argument("--no-initial-controllers", action="store_true")
-    args = parser.parse_args()
-    if not args.kafka_home:
-        parser.error("set KAFKA_HOME or pass --kafka-home")
-    if not args.create_size and (args.cluster_id or args.initial_controllers or args.no_initial_controllers):
-        parser.error("initialization options require --create-size")
-    if (args.initial_controllers or args.no_initial_controllers) and not args.cluster_id:
-        parser.error("formatting a multi-node cluster requires --cluster-id")
-    try:
-        return serve(args)
-    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
-        print(error, file=sys.stderr)
-        return 1
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("name", help="Stable, unique s3-append journal name for this Kafka node")
+    p.add_argument("--endpoint", action="append", required=True, help="Append API origin; repeat for failover")
+    p.add_argument("--allow-http", action="store_true", help="Permit plaintext append endpoints")
+    p.add_argument("--create", action="store_true", help="Format and exclusively create a new node journal")
+    p.add_argument("--cluster-id", help="Shared Kafka cluster UUID when formatting")
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument("--initial-controllers", help="Kafka dynamic controller bootstrap list")
+    modes.add_argument("--no-initial-controllers", action="store_true", help="Format a node joining a cluster")
+    modes.add_argument("--static-quorum", action="store_true", help="Format using controller.quorum.voters")
+    p.add_argument("--config", type=Path, default=ROOT / "kafka/single-node.properties")
+    p.add_argument("--cache-dir", type=Path, default=Path(tempfile.gettempdir()),
+                   help="Parent of the private, disposable per-run Kafka data directory")
+    p.add_argument("--data-dirs", type=int, default=1, help="Number of Kafka replica directories for this node")
+    p.add_argument("--kafka-home", type=Path, default=os.getenv("KAFKA_HOME", ROOT / ".tools/kafka_2.13-4.4.0"))
+    args = p.parse_args()
+    format_opts = args.initial_controllers or args.no_initial_controllers or args.static_quorum
+    if not args.create and (args.cluster_id or format_opts):
+        p.error("cluster format options require --create")
+    if format_opts and not args.cluster_id:
+        p.error("multi-node formats require a common --cluster-id")
+    if not 1 <= args.data_dirs <= 128:
+        p.error("--data-dirs must be between 1 and 128")
+    jar = ROOT / "target/release/kafka-gateway.jar"
+    sidecar = ROOT / "target/release/kafka-journal"
+    kafka = args.kafka_home.resolve()
+    runner = kafka / "bin/kafka-run-class.sh"
+    for artifact in (jar, sidecar, runner, kafka / "libs/kafka-storage-4.4.0.jar"):
+        if not artifact.is_file():
+            p.error(f"missing {artifact}; run kafka/build with the pinned Kafka release")
+    mode, value = "--standalone", ""
+    if args.initial_controllers:
+        mode, value = "--initial-controllers", args.initial_controllers
+    elif args.no_initial_controllers:
+        mode = "--no-initial-controllers"
+    elif args.static_quorum:
+        mode = ""
+    os.environ["CLASSPATH"] = os.pathsep.join(filter(None, [str(jar), os.getenv("CLASSPATH")]))
+    os.environ.setdefault("KAFKA_LOG4J_OPTS", f"-Dlog4j2.configurationFile={kafka}/config/log4j2.yaml")
+    os.environ.setdefault("KAFKA_HEAP_OPTS", "-Xms256m -Xmx1g")
+    command = [runner, "io.s3append.kafka.Gateway", args.cache_dir.resolve(), args.config.resolve(strict=True),
+               str(args.data_dirs), "create" if args.create else "open", args.cluster_id or "", mode, value,
+               sidecar, "--name", args.name]
+    for endpoint in args.endpoint:
+        command.extend(["--endpoint", endpoint])
+    if args.create:
+        command.append("--create")
+    if args.allow_http:
+        command.append("--allow-http")
+    os.execv(runner, command)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
