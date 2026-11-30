@@ -278,7 +278,7 @@
     "Modeled atomic CAS and durable immutable storage",
     "Trusted adapter/oracle with no OS-level deterministic scheduling",
     "Vector manifest metadata is O(n) per append and capacity is bounded",
-    "Compaction and orphan garbage collection are outside this implementation",
+    "Compaction and orphan garbage collection are outside this planner verification campaign",
     "Real AWS performance and provider qualification were not performed"
   ]
 }

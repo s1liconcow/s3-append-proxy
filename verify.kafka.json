@@ -10,6 +10,7 @@
     "Cargo.toml",
     "crates/append-journal/Cargo.toml",
     "crates/append-journal/src/lib.rs",
+    "crates/append-journal/src/checkpoint.rs",
     "crates/append-journal/src/bin/kafka-journal.rs",
     "crates/s3-proxy-client/src/append.rs",
     "kafka/tests/journal_faults.py",

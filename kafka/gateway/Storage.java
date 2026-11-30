@@ -4,6 +4,7 @@ import java.io.*;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.util.*;
 import java.util.regex.Pattern;
@@ -12,7 +13,7 @@ import static java.nio.file.StandardOpenOption.WRITE;
 /** Kafka segment and metadata operations recorded at their native publication boundaries. */
 public final class Storage {
     private static final int CREATE = 1, APPEND = 2, TRUNCATE = 3, REPLACE = 4,
-            MOVE = 5, MOVE_DIR = 6, REMOVE = 7, MTIME = 8, APPEND_STAGED = 9;
+            MOVE = 5, MOVE_DIR = 6, REMOVE = 7, MTIME = 8, APPEND_STAGED = 9, DIRECTORY = 10;
     private static final int CHUNK = 1 << 20;
     private static final int DIRECT_BATCH = 8 << 20;
     private static final Pattern INDEX = Pattern.compile("[0-9]+\\.(?:index|timeindex)(?:\\..+)?");
@@ -192,6 +193,51 @@ public final class Storage {
         journal.commit(files);
     }
 
+    // This tree is a private, validated cold replay. Kafka has not opened its files.
+    void writeCheckpoint(Path output) throws IOException {
+        byte[] chunk = new byte[CHUNK];
+        try (var out = new DataOutputStream(new BufferedOutputStream(
+                Files.newOutputStream(output, StandardOpenOption.CREATE_NEW)))) {
+            for (String dir : new TreeSet<>(dirs)) {
+                Files.walkFileTree(root.resolve(dir), new SimpleFileVisitor<>() {
+                    @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                        if (!attrs.isRegularFile()) throw new IOException("unexpected file in Kafka projection: " + file);
+                        String name = key(file);
+                        long time = attrs.lastModifiedTime().toMillis();
+                        try (InputStream in = Files.newInputStream(file)) {
+                            long offset = 0;
+                            int n;
+                            do {
+                                n = in.readNBytes(chunk, 0, chunk.length);
+                                if (offset > 0 && n == 0) break;
+                                writeGroup(out, event(offset == 0 ? REPLACE : APPEND, name, offset,
+                                        time, null, ByteBuffer.wrap(chunk, 0, n)));
+                                offset += n;
+                            } while (n == chunk.length);
+                        }
+                        return FileVisitResult.CONTINUE;
+                    }
+
+                    @Override public FileVisitResult postVisitDirectory(Path path, IOException error) throws IOException {
+                        if (error != null) throw error;
+                        String name = key(path);
+                        if (name != null) writeGroup(out, event(DIRECTORY, name, 0,
+                                Files.getLastModifiedTime(path).toMillis(), null, EMPTY));
+                        return FileVisitResult.CONTINUE;
+                    }
+                });
+            }
+        }
+    }
+
+    private static void writeGroup(DataOutputStream out, JournalWriter.Event e) throws IOException {
+        out.writeInt(4 + e.size());
+        out.writeInt(JournalWriter.MAGIC);
+        out.write(e.header());
+        ByteBuffer data = e.payload();
+        if (data.hasRemaining()) out.write(data.array(), data.arrayOffset() + data.position(), data.remaining());
+    }
+
     void replay(DataInputStream stream) throws IOException {
         for (int length; (length = stream.readInt()) != 0; ) {
             if (length < 5 || length > JournalWriter.MAX_FRAME) throw new IOException("invalid group length");
@@ -220,6 +266,7 @@ public final class Storage {
         byte[] bytes = group.readNBytes(size);
         Files.createDirectories(path.getParent());
         switch (type) {
+            case DIRECTORY -> Files.createDirectories(path);
             case CREATE -> {
                 if (!Files.exists(path)) Files.createFile(path);
             }

@@ -16,7 +16,7 @@ target/release/append-proxy --memory --listen 127.0.0.1:8787
 target/release/append-proxy --ssd-dir .local/append-ssd --listen 127.0.0.1:8787
 ```
 
-Append backpressure is applied per shard. `--local-state-bytes` (64 MiB by default) budgets retained manifests and undrained payloads. The service returns HTTP 507 when that budget would be exceeded. Successful drainage frees the payload portion. Manifests and original receipts are retained, so rotate objects and plan shard capacity for long-lived deployments. SQLite, WAL files, temporarily retained consensus log entries, and snapshots can use more space than the logical quota.
+Append backpressure is applied per shard. `--local-state-bytes` (64 MiB by default) budgets retained manifests and undrained payloads. The service returns HTTP 507 when that budget would be exceeded. Successful drainage frees the payload portion. Active objects retain manifests and original receipts. Kafka checkpoint collection retires obsolete objects through Raft and releases their quota. Other growing objects still require rotation and capacity planning. SQLite, WAL files, temporarily retained consensus log entries, and snapshots can use more space than the logical quota.
 
 ## S3 drain batches
 

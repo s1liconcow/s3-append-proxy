@@ -3,6 +3,7 @@
 import argparse
 import base64
 import hashlib
+import json
 from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
@@ -99,7 +100,7 @@ def start_voters(stack, work, phase, endpoints, origin, env):
         voters.append(stack.enter_context(child([RELEASE / "append-proxy", "--listen", address,
             "--ssd-dir", work / f"ssd-{i}", "--node-id", str(i), "--raft-peers", peers,
             "--raft-shards", "4", "--local-state-bytes", "134217728",
-            "--bucket", BUCKET, "--endpoint", origin, "--allow-http"], work / f"{phase}-voter-{i}.log", env)))
+            "--bucket", BUCKET, "--endpoint", origin, "--allow-http", "--allow-retire"], work / f"{phase}-voter-{i}.log", env)))
     # A linearizable missing-key lookup requires an elected leader, unlike /healthz.
     for proc, address in zip(voters, endpoints):
         wait(proc, lambda: subprocess.check_output(["curl", "-s", "-o", os.devnull, "-w", "%{http_code}",
@@ -121,11 +122,14 @@ def journal_hash(name, endpoint, env):
 def validate_archive(stack, work, name, voter, origin, env):
     direct = f"127.0.0.1:{port()}"
     archive = stack.enter_context(child([RELEASE / "append-proxy", "--listen", direct,
-        "--bucket", BUCKET, "--endpoint", origin, "--allow-http"], work / "archive-reader.log", env))
+        "--bucket", BUCKET, "--endpoint", origin, "--allow-http", "--allow-retire"], work / "archive-reader.log", env))
     expected = journal_hash(name, voter, env)
     assert expected is not None
     wait(archive, lambda: journal_hash(name, direct, env) == expected)
-    print(f"Raft and direct RustFS full journal replay SHA-256 matched {expected}", flush=True)
+    run(ROOT / "kafka/serve", name, "--collect", "--allow-http", "--endpoint", "http://" + direct, env=env)
+    assert journal_hash(name, direct, env) == expected
+    print(f"Raft and direct RustFS checkpoint plus tail matched after collection: {expected}", flush=True)
+    return expected
 
 
 def replicated_brokers(stack, work, kafka, endpoints, env):
@@ -184,6 +188,7 @@ def exercise(work, origin, kafka, benchmark, replication):
     name = "kafka-test-" + uuid.uuid4().hex
     endpoints = [f"127.0.0.1:{port()}" for _ in range(3)]
     cache = work / "cache"
+    offsets_before_checkpoint = {}
     for phase in ("write", "recover"):
         with ExitStack() as stack:
             voters = start_voters(stack, work, phase, endpoints, origin, env)
@@ -192,6 +197,9 @@ def exercise(work, origin, kafka, benchmark, replication):
                 args.extend(["--endpoint", "http://" + address])
             if phase == "write":
                 args += ["--create", "--cluster-id", cluster]
+            else:
+                run(*args, "--checkpoint", env=env, timeout=150)
+                run(*args, "--collect", env=env, timeout=150)
             candidate = stack.enter_context(child(args, work / f"{phase}-gateway.log", env))
             wait(candidate, lambda: versions(broker))
             observed = [versions(broker), versions(controller)]
@@ -212,6 +220,16 @@ def exercise(work, origin, kafka, benchmark, replication):
                     "--topic", "qualification-bench", "--consume", env=env)
                 run(sys.executable, ROOT / "kafka/benchmark.py", broker, "--records", str(benchmark // 2),
                     "--rate", "2000", "--topic", "qualification-paced", env=env)
+            if benchmark:
+                for topic, count in [("qualification-bench", benchmark), ("qualification-paced", benchmark // 2)]:
+                    lines = subprocess.check_output([tools / "kafka-get-offsets.sh", "--bootstrap-server", broker,
+                                                     "--topic", topic], text=True, env=env).splitlines()
+                    offsets = sorted(lines)
+                    assert len(offsets) == 4 and sum(int(row.rsplit(":", 1)[1]) for row in offsets) == count
+                    if phase == "write":
+                        offsets_before_checkpoint[topic] = offsets
+                    else:
+                        assert offsets == offsets_before_checkpoint[topic], (topic, offsets)
             if phase == "write":
                 # Lose the configured first append endpoint. The Java broker stays live.
                 voters[0].kill()
@@ -229,19 +247,28 @@ def exercise(work, origin, kafka, benchmark, replication):
                 candidate.kill()
                 candidate.wait()
                 shutil.rmtree(cache)  # Only this test's isolated scratch directory.
-            elif benchmark:
-                for topic, count in [("qualification-bench", benchmark), ("qualification-paced", benchmark // 2)]:
-                    lines = subprocess.check_output([tools / "kafka-get-offsets.sh", "--bootstrap-server", broker,
-                                                     "--topic", topic], text=True, env=env)
-                    offsets = [int(line.rsplit(":", 1)[1]) for line in lines.splitlines()]
-                    assert len(offsets) == 4 and sum(offsets) == count, offsets
             print(f"{phase} passed Java and librdkafka checks", flush=True)
             if phase == "recover":
                 candidate.terminate()
                 candidate.wait(timeout=45)
-                validate_archive(stack, work, name, endpoints[0], origin, env)
+                archived = validate_archive(stack, work, name, endpoints[0], origin, env)
                 if replication:
                     replicated_brokers(stack, work, kafka, endpoints, env)
+
+    # All readers and drainers of this disposable prefix have now exited.
+    sweep = [RELEASE / "append-proxy", "--bucket", BUCKET, "--endpoint", origin,
+             "--allow-http", "--collect-segments"]
+    preview = json.loads(subprocess.check_output(sweep, env=env))
+    applied = json.loads(subprocess.check_output([*sweep, "--apply-offline"], env=env))
+    assert preview["orphan_segments"] == applied["deleted_segments"] > 0
+    assert preview["orphan_bytes"] == applied["orphan_bytes"] > 0
+    assert json.loads(subprocess.check_output(sweep, env=env))["orphan_segments"] == 0
+    address = f"127.0.0.1:{port()}"
+    with child([RELEASE / "append-proxy", "--listen", address, "--bucket", BUCKET,
+                "--endpoint", origin, "--allow-http"], work / "swept-archive.log", env) as reader:
+        wait(reader, lambda: journal_hash(name, address, env) == archived)
+    print(f"Collected {applied['deleted_segments']} RustFS segments ({applied['orphan_bytes']} bytes) and verified cold replay",
+          flush=True)
 
 
 if __name__ == "__main__":

@@ -15,5 +15,7 @@ getrandom = "0.4"
 hex.workspace = true
 http = "1"
 s3-proxy-client = { path = "../s3-proxy-client" }
+serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true

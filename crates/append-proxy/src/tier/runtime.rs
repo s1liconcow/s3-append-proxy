@@ -372,6 +372,34 @@ impl Tier {
             .ok_or(ProxyError::Corrupt)
     }
 
+    pub(crate) async fn retire(&self, key: &str, etag: Option<&str>) -> Result<(), ProxyError> {
+        if self.recover_from_archive {
+            match self.import_archived(key).await {
+                Err(ProxyError::Retired) => return Ok(()),
+                result => result?,
+            }
+        }
+        // A separate archive collector may already have retired a drained
+        // object before the local confirmation committed.
+        let require_archived = match &self.archive {
+            Some(archive) => !matches!(archive.snapshot(key).await, Err(ProxyError::Retired)),
+            None => false,
+        };
+        self.group(key)
+            .ask(self.config.append_timeout, |reply| {
+                Event::Write(
+                    Command::Retire {
+                        key: key.to_owned(),
+                        etag: etag.map(str::to_owned),
+                        require_archived,
+                    },
+                    reply,
+                )
+            })
+            .await?;
+        Ok(())
+    }
+
     pub async fn snapshot(&self, key: &str) -> Result<Manifest, ProxyError> {
         validate_object_key(key).map_err(crate::core_error)?;
         if self.recover_from_archive {
@@ -458,6 +486,16 @@ impl Tier {
         max_inflight: usize,
         replica_only: bool,
     ) -> Router {
+        self.router_with_retirement(bearer, max_inflight, replica_only, false)
+    }
+
+    pub fn router_with_retirement(
+        self: Arc<Self>,
+        bearer: Option<String>,
+        max_inflight: usize,
+        replica_only: bool,
+        allow_retire: bool,
+    ) -> Router {
         let mut router = Router::new();
         if !replica_only {
             router = router.merge(crate::tier_routes(
@@ -465,6 +503,7 @@ impl Tier {
                 bearer,
                 max_inflight,
                 false,
+                allow_retire,
             ));
         }
         if let Some(token) = self.peer_token.as_ref() {
@@ -474,6 +513,7 @@ impl Tier {
                     Some(token.to_string()),
                     max_inflight,
                     true,
+                    allow_retire,
                 ))
                 .merge(
                     Router::new()
@@ -512,7 +552,13 @@ impl Tier {
             .request(parts.method.clone(), format!("{peer}/_raft/object/{path}"))
             .bearer_auth(token)
             .header(IDENTITY_HEADER, &self.identity);
-        for name in ["append-offset", "idempotency-key", "range", "if-none-match"] {
+        for name in [
+            "append-offset",
+            "idempotency-key",
+            "range",
+            "if-none-match",
+            "if-match",
+        ] {
             if let Some(value) = parts.headers.get(name) {
                 call = call.header(name, value);
             }
@@ -583,7 +629,10 @@ fn run_group(
         }
         for ticket in output.reads {
             if let Some((key, reply)) = reads.remove(&ticket) {
-                let manifest = replica.store.manifest(&key)?.ok_or(ProxyError::NotFound);
+                let manifest = match replica.store.manifest(&key)? {
+                    Some(m) if m.generation == 0 => Err(ProxyError::Retired),
+                    other => other.ok_or(ProxyError::NotFound),
+                };
                 let _ = reply.send(manifest);
             }
         }

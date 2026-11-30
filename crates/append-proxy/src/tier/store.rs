@@ -196,11 +196,14 @@ impl Store {
                     return Ok(Err(core_error(error)));
                 }
                 let old = object(tx, &key)?;
-                let manifest = old
+                let manifest: Manifest = old
                     .as_ref()
                     .map(|value| serde_json::from_slice(&value.0))
                     .transpose()?
                     .unwrap_or_default();
+                if old.is_some() && manifest.generation == 0 {
+                    return Ok(Err(ProxyError::Retired));
+                }
                 let input = AppendInput::from_bytes(&key, &request_id, &payload, expected_offset);
                 let (manifest, receipt) = match plan_append(&manifest, &input, self.limits.entries)
                 {
@@ -246,6 +249,51 @@ impl Store {
             }
             Command::ArchivedBatch { key, first, last } => {
                 Self::confirm_archive(tx, &key, first, last)
+            }
+            Command::Retire {
+                key,
+                etag,
+                require_archived,
+            } => {
+                let marker = serde_json::to_vec(&Manifest::default())?;
+                let Some((bytes, archived)) = object(tx, &key)? else {
+                    if etag.is_some() {
+                        return Ok(Err(ProxyError::Precondition));
+                    }
+                    let cost = record_cost(&key, marker.len());
+                    let size: u64 = tx.query_row("SELECT size FROM meta", [], |r| r.get(0))?;
+                    if size + cost > self.limits.state as u64 {
+                        return Ok(Err(ProxyError::Full));
+                    }
+                    tx.execute(
+                        "INSERT INTO objects VALUES (?1, ?2, 0)",
+                        params![key, marker],
+                    )?;
+                    tx.execute("UPDATE meta SET size = size + ?1", [cost])?;
+                    return Ok(Ok(None));
+                };
+                let manifest: Manifest = serde_json::from_slice(&bytes)?;
+                if manifest.generation == 0 {
+                    return Ok(Ok(None));
+                }
+                if Some(crate::manifest_etag(&manifest)?) != etag {
+                    return Ok(Err(ProxyError::Precondition));
+                }
+                if require_archived && archived != manifest.generation {
+                    return Ok(Err(ProxyError::Unavailable));
+                }
+                let (count, pending): (u64, u64) = tx.query_row(
+                    "SELECT count(*), coalesce(sum(length(payload)), 0) FROM pending WHERE key = ?1",
+                    [&key], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                let freed = bytes.len() as u64 + pending + count * record_cost(&key, 0)
+                    - marker.len() as u64;
+                tx.execute("DELETE FROM pending WHERE key = ?1", [&key])?;
+                tx.execute(
+                    "UPDATE objects SET manifest = ?2, archived = 0 WHERE key = ?1",
+                    params![key, marker],
+                )?;
+                tx.execute("UPDATE meta SET size = size - ?1", [freed])?;
+                Ok(Ok(None))
             }
             Command::ImportArchive { key, manifest } => {
                 // Concurrent first accesses may both fetch S3. Only the first

@@ -75,6 +75,7 @@ jobs:
       - run: cargo build --release --locked -p append-proxy
       - run: kafka/build
       - run: kafka/tests/gateway_units
+      - run: python3 kafka/tests/checkpoints.py
       - name: Compare gateway and stock listeners, exercise Raft failover and cold recovery
         run: python3 kafka/tests/broker_integration.py --replication
       - run: python3 kafka/tests/security.py

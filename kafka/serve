@@ -14,7 +14,10 @@ def main():
     p.add_argument("name", help="Stable, unique s3-append journal name for this Kafka node")
     p.add_argument("--endpoint", action="append", required=True, help="Append API origin; repeat for failover")
     p.add_argument("--allow-http", action="store_true", help="Permit plaintext append endpoints")
-    p.add_argument("--create", action="store_true", help="Format and exclusively create a new node journal")
+    operation = p.add_mutually_exclusive_group()
+    operation.add_argument("--checkpoint", action="store_true", help="Publish a compact checkpoint of a stopped node, then exit")
+    operation.add_argument("--collect", action="store_true", help="Retire journal history covered by the newest checkpoint, then exit")
+    operation.add_argument("--create", action="store_true", help="Format and exclusively create a new node journal")
     p.add_argument("--cluster-id", help="Shared Kafka cluster UUID when formatting")
     modes = p.add_mutually_exclusive_group()
     modes.add_argument("--initial-controllers", help="Kafka dynamic controller bootstrap list")
@@ -35,9 +38,20 @@ def main():
         p.error("--data-dirs must be between 1 and 128")
     jar = ROOT / "target/release/kafka-gateway.jar"
     sidecar = ROOT / "target/release/kafka-journal"
+    if not sidecar.is_file():
+        p.error(f"missing {sidecar}. Run kafka/build with the pinned Kafka release")
+    worker = [str(sidecar), "--name", args.name]
+    for endpoint in args.endpoint:
+        worker.extend(["--endpoint", endpoint])
+    if args.allow_http:
+        worker.append("--allow-http")
+    if args.collect:
+        os.execv(sidecar, [*worker, "--collect"])
+    if args.create:
+        worker.append("--create")
     kafka = args.kafka_home.resolve()
     runner = kafka / "bin/kafka-run-class.sh"
-    for artifact in (jar, sidecar, runner, kafka / "libs/kafka-storage-4.4.0.jar"):
+    for artifact in (jar, runner, kafka / "libs/kafka-storage-4.4.0.jar"):
         if not artifact.is_file():
             p.error(f"missing {artifact}; run kafka/build with the pinned Kafka release")
     mode, value = "--standalone", ""
@@ -50,15 +64,9 @@ def main():
     os.environ["CLASSPATH"] = os.pathsep.join(filter(None, [str(jar), os.getenv("CLASSPATH")]))
     os.environ.setdefault("KAFKA_LOG4J_OPTS", f"-Dlog4j2.configurationFile={kafka}/config/log4j2.yaml")
     os.environ.setdefault("KAFKA_HEAP_OPTS", "-Xms256m -Xmx1g")
+    action = "create" if args.create else "checkpoint" if args.checkpoint else "open"
     command = [runner, "io.s3append.kafka.Gateway", args.cache_dir.resolve(), args.config.resolve(strict=True),
-               str(args.data_dirs), "create" if args.create else "open", args.cluster_id or "", mode, value,
-               sidecar, "--name", args.name]
-    for endpoint in args.endpoint:
-        command.extend(["--endpoint", endpoint])
-    if args.create:
-        command.append("--create")
-    if args.allow_http:
-        command.append("--allow-http")
+               str(args.data_dirs), action, args.cluster_id or "", mode, value, *worker]
     os.execv(runner, command)
 
 

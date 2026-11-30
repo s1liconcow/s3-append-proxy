@@ -162,9 +162,8 @@ impl AppendClient {
         .map_err(|_| Error::Timeout)?
     }
 
-    /// Return the current length, or `None` for an absent object.
-    pub async fn length(&self, key: &str) -> Result<Option<u64>, Error> {
-        let response = timeout(
+    async fn head(&self, key: &str) -> Result<Response<Incoming>, Error> {
+        timeout(
             self.config.timeout,
             self.send(
                 Method::HEAD,
@@ -174,7 +173,12 @@ impl AppendClient {
             ),
         )
         .await
-        .map_err(|_| Error::Timeout)??;
+        .map_err(|_| Error::Timeout)?
+    }
+
+    /// Return the current length, or `None` for an absent object.
+    pub async fn length(&self, key: &str) -> Result<Option<u64>, Error> {
+        let response = self.head(key).await?;
         match response.status() {
             StatusCode::OK => response
                 .headers()
@@ -183,6 +187,43 @@ impl AppendClient {
                 .map(Some)
                 .ok_or(Error::Response),
             StatusCode::NOT_FOUND => Ok(None),
+            status => Err(Error::Status(status)),
+        }
+    }
+
+    /// Return the current object validator used for conditional retirement.
+    pub async fn validator(&self, key: &str) -> Result<String, Error> {
+        let response = self.head(key).await?;
+        if response.status() != StatusCode::OK {
+            return Err(Error::Status(response.status()));
+        }
+        response
+            .headers()
+            .get(header::ETAG)
+            .and_then(|h| h.to_str().ok())
+            .map(str::to_owned)
+            .ok_or(Error::Response)
+    }
+
+    /// Permanently retire this version on a maintenance-enabled append service.
+    pub async fn retire(&self, key: &str, validator: Option<&str>) -> Result<(), Error> {
+        let mut headers = HeaderMap::new();
+        if let Some(tag) = validator {
+            headers.insert(
+                header::IF_MATCH,
+                HeaderValue::from_str(tag).map_err(|_| Error::Response)?,
+            );
+        } else {
+            headers.insert(header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+        }
+        let response = timeout(
+            self.config.timeout,
+            self.send(Method::DELETE, object_target(key)?, headers, Bytes::new()),
+        )
+        .await
+        .map_err(|_| Error::Timeout)??;
+        match response.status() {
+            StatusCode::NO_CONTENT | StatusCode::GONE => Ok(()),
             status => Err(Error::Status(status)),
         }
     }

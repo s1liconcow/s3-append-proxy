@@ -1,5 +1,5 @@
 use append_proxy::{
-    router, s3,
+    router_with_retirement, s3,
     tier::{Tier, TierConfig},
     AppendService, Config,
 };
@@ -103,6 +103,15 @@ struct Args {
     max_append_bytes: usize,
     #[arg(long, default_value_t = 4096)]
     max_entries: usize,
+    /// Enable permanent conditional retirement of append objects through DELETE.
+    #[arg(long, conflicts_with = "s3_api_upstream")]
+    allow_retire: bool,
+    /// Report unreferenced S3 segments in this append prefix, then exit.
+    #[arg(long, requires = "bucket", conflicts_with_all = ["memory", "ssd_dir", "s3_api_upstream"])]
+    collect_segments: bool,
+    /// Delete the reported segments. Stop all readers, writers and drains for the prefix first.
+    #[arg(long, requires = "collect_segments")]
+    apply_offline: bool,
     #[arg(long, default_value_t = 4)]
     prefetch: usize,
     #[arg(long, default_value_t = 16)]
@@ -123,6 +132,15 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| "append_proxy=info".into()),
         )
         .init();
+    if args.collect_segments {
+        let config = append_config(&args);
+        let (archive, _) = open_archive(&args, &config)?.expect("clap requires a bucket");
+        println!(
+            "{}",
+            serde_json::to_string(&archive.collect_offline(args.apply_offline).await?)?
+        );
+        return Ok(());
+    }
     let listen = args.listen;
     let app = match args.s3_api_upstream.clone() {
         Some(upstream) => {
@@ -184,16 +202,73 @@ async fn append_router(args: Args) -> anyhow::Result<axum::Router> {
         tiered || args.raft_peers.is_empty(),
         "Raft requires --ssd-dir"
     );
-    let config = Config {
+    let config = append_config(&args);
+    let archive = open_archive(&args, &config)?;
+    let (archive, archive_id) = match archive {
+        Some((service, target)) => (Some(service), Some(target)),
+        None => (None, None),
+    };
+    if tiered {
+        let mut peers = BTreeMap::new();
+        for peer in &args.raft_peers {
+            let (id, endpoint) = peer
+                .split_once('=')
+                .ok_or_else(|| anyhow::anyhow!("use ID=ORIGIN for each Raft peer"))?;
+            anyhow::ensure!(
+                peers.insert(id.parse()?, endpoint.to_owned()).is_none(),
+                "duplicate Raft voter ID"
+            );
+        }
+        let tier = Tier::open(
+            config,
+            TierConfig {
+                directory: args.ssd_dir,
+                node_id: args.node_id,
+                peers,
+                peer_token: args.raft_token,
+                shards: args.raft_shards,
+                state_bytes: args.local_state_bytes,
+                drain_batch_bytes: args.drain_batch_bytes,
+                drain_batch_records: args.drain_batch_records,
+                archive_id,
+            },
+            archive,
+        )
+        .await?;
+        Ok(tier.router_with_retirement(
+            args.bearer_token,
+            args.max_inflight,
+            args.raft_only,
+            args.allow_retire,
+        ))
+    } else {
+        let service = archive.ok_or_else(|| {
+            anyhow::anyhow!("select --memory, --ssd-dir, or configure APPEND_S3_BUCKET")
+        })?;
+        Ok(router_with_retirement(
+            service,
+            args.bearer_token,
+            args.max_inflight,
+            args.allow_retire,
+        ))
+    }
+}
+
+fn append_config(args: &Args) -> Config {
+    Config {
         prefix: args.prefix.clone(),
         max_append_bytes: args.max_append_bytes,
         max_entries: args.max_entries,
         prefetch: args.prefetch,
         ..Default::default()
-    };
-    // Reuse the same limits and S3 CAS implementation in both modes.
-    let archive = args
-        .bucket
+    }
+}
+
+fn open_archive(
+    args: &Args,
+    config: &Config,
+) -> anyhow::Result<Option<(Arc<AppendService>, String)>> {
+    args.bucket
         .as_deref()
         .map(|bucket| -> anyhow::Result<_> {
             let mut builder = AmazonS3Builder::from_env()
@@ -226,43 +301,5 @@ async fn append_router(args: Args) -> anyhow::Result<axum::Router> {
             let store: Arc<dyn ObjectStore> = Arc::new(builder.build()?);
             Ok((Arc::new(AppendService::new(store, config.clone())?), target))
         })
-        .transpose()?;
-    let (archive, archive_id) = match archive {
-        Some((service, target)) => (Some(service), Some(target)),
-        None => (None, None),
-    };
-    if tiered {
-        let mut peers = BTreeMap::new();
-        for peer in &args.raft_peers {
-            let (id, endpoint) = peer
-                .split_once('=')
-                .ok_or_else(|| anyhow::anyhow!("use ID=ORIGIN for each Raft peer"))?;
-            anyhow::ensure!(
-                peers.insert(id.parse()?, endpoint.to_owned()).is_none(),
-                "duplicate Raft voter ID"
-            );
-        }
-        let tier = Tier::open(
-            config,
-            TierConfig {
-                directory: args.ssd_dir,
-                node_id: args.node_id,
-                peers,
-                peer_token: args.raft_token,
-                shards: args.raft_shards,
-                state_bytes: args.local_state_bytes,
-                drain_batch_bytes: args.drain_batch_bytes,
-                drain_batch_records: args.drain_batch_records,
-                archive_id,
-            },
-            archive,
-        )
-        .await?;
-        Ok(tier.router(args.bearer_token, args.max_inflight, args.raft_only))
-    } else {
-        let service = archive.ok_or_else(|| {
-            anyhow::anyhow!("select --memory, --ssd-dir, or configure APPEND_S3_BUCKET")
-        })?;
-        Ok(router(service, args.bearer_token, args.max_inflight))
-    }
+        .transpose()
 }

@@ -3,6 +3,7 @@
 //! Backend requirements: strongly consistent GET, atomic create/update
 //! preconditions, and an exclusively owned prefix. Direct bucket GET returns
 //! the storage representation; the proxy presents concatenated virtual objects.
+mod gc;
 pub mod s3;
 pub mod tier;
 
@@ -98,6 +99,8 @@ pub enum ProxyError {
     Invalid(String),
     TooLarge,
     NotFound,
+    Retired,
+    Precondition,
     Conflict(String),
     Full,
     RangeNotSatisfiable(u64),
@@ -113,6 +116,8 @@ impl std::fmt::Display for ProxyError {
             Self::Invalid(s) | Self::Conflict(s) => s.as_str(),
             Self::TooLarge => "append exceeds the configured byte limit",
             Self::NotFound => "virtual object does not exist",
+            Self::Retired => "virtual object was permanently retired",
+            Self::Precondition => "the object validator changed",
             Self::Full => "manifest capacity reached; create a new object",
             Self::RangeNotSatisfiable(_) => "requested byte range is not satisfiable",
             Self::Backend => "object storage operation failed",
@@ -131,6 +136,8 @@ impl IntoResponse for ProxyError {
             Self::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
             Self::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
             Self::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+            Self::Retired => (StatusCode::GONE, "retired"),
+            Self::Precondition => (StatusCode::PRECONDITION_FAILED, "precondition_failed"),
             Self::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             Self::Full => (StatusCode::INSUFFICIENT_STORAGE, "manifest_full"),
             Self::RangeNotSatisfiable(_) => (StatusCode::RANGE_NOT_SATISFIABLE, "invalid_range"),
@@ -243,6 +250,9 @@ impl AppendService {
         )
         .await
         .map_err(|_| ProxyError::Backend)??;
+        if bytes.as_ref() == gc::TOMBSTONE {
+            return Err(ProxyError::Retired);
+        }
         let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|_| ProxyError::Corrupt)?;
         manifest.validate().map_err(|_| ProxyError::Corrupt)?;
         if manifest.entries.len() > self.config.max_entries
@@ -732,7 +742,22 @@ struct AppState {
 }
 
 pub fn router(service: Arc<AppendService>, bearer: Option<String>, max_inflight: usize) -> Router {
-    object_routes(Backend::Direct(service), bearer, max_inflight, false)
+    router_with_retirement(service, bearer, max_inflight, false)
+}
+
+pub fn router_with_retirement(
+    service: Arc<AppendService>,
+    bearer: Option<String>,
+    max_inflight: usize,
+    allow_retire: bool,
+) -> Router {
+    object_routes(
+        Backend::Direct(service),
+        bearer,
+        max_inflight,
+        false,
+        allow_retire,
+    )
 }
 
 fn tier_routes(
@@ -740,8 +765,15 @@ fn tier_routes(
     bearer: Option<String>,
     max_inflight: usize,
     internal: bool,
+    allow_retire: bool,
 ) -> Router {
-    object_routes(Backend::Tiered(service), bearer, max_inflight, internal)
+    object_routes(
+        Backend::Tiered(service),
+        bearer,
+        max_inflight,
+        internal,
+        allow_retire,
+    )
 }
 
 fn object_routes(
@@ -749,7 +781,14 @@ fn object_routes(
     bearer: Option<String>,
     max_inflight: usize,
     internal: bool,
+    allow_retire: bool,
 ) -> Router {
+    let mut methods = get(object_request)
+        .head(object_request)
+        .post(object_request);
+    if allow_retire {
+        methods = methods.delete(object_request);
+    }
     let state = AppState {
         backend,
         bearer: bearer.map(Into::into),
@@ -768,14 +807,7 @@ fn object_routes(
     } else {
         "/v1/objects/{*key}"
     };
-    router
-        .route(
-            route,
-            get(object_request)
-                .head(object_request)
-                .post(object_request),
-        )
-        .with_state(state)
+    router.route(route, methods).with_state(state)
 }
 
 fn authenticate(headers: &HeaderMap, token: &Option<Arc<str>>) -> Result<(), ProxyError> {
@@ -831,6 +863,38 @@ async fn object_request(
         }
     }
     let (parts, body) = request.into_parts();
+    if parts.method == Method::DELETE {
+        let etag = match (
+            parts.headers.get(header::IF_MATCH),
+            parts.headers.get(header::IF_NONE_MATCH),
+        ) {
+            (Some(h), None) => Some(
+                h.to_str()
+                    .ok()
+                    .filter(|v| {
+                        v.strip_prefix('"')
+                            .and_then(|v| v.strip_suffix('"'))
+                            .is_some_and(|hash| {
+                                hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                            })
+                    })
+                    .ok_or_else(|| {
+                        ProxyError::Invalid("expected a single strong object validator".into())
+                    })?,
+            ),
+            (None, Some(h)) if h == "*" => None,
+            _ => {
+                return Err(ProxyError::Invalid(
+                    "retirement requires If-Match or If-None-Match: *".into(),
+                ))
+            }
+        };
+        match &state.backend {
+            Backend::Direct(service) => service.retire(&key, etag).await?,
+            Backend::Tiered(service) => service.retire(&key, etag).await?,
+        }
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
     if parts.method == Method::POST {
         let id = parts
             .headers

@@ -45,14 +45,34 @@ Kafka replication factor and `min.insync.replicas` control broker failover. The 
 ## Write, fetch and recovery paths
 
 - **Produce.** Kafka assigns offsets and validates batches, compression, producer epochs and sequences. At `FileRecords.append`, the gateway submits the serialized Kafka batches and logical segment positions. The append is published before Kafka advances the segment's visible size. The same path covers follower replicas, KRaft metadata, offsets, transaction markers and internal topics.
-- **Group commit.** Independent storage callers share a bounded queue and can commit together. The Rust worker pools HTTP connections, keeps a successful voter endpoint and uses the expected journal offset for every publication. Inline groups take one conditional append. Larger groups stage immutable chunks concurrently and publish their descriptor with one conditional append. Large snapshots and oversized record batches can stage in pieces and become visible together.
+- **Group commit.** Independent storage callers share a bounded queue and can commit together. The Rust worker pools HTTP connections, keeps a successful voter endpoint and uses the expected journal offset for every publication. Inline groups take one conditional append. Larger groups make one conditional reservation, stage immutable chunks concurrently, then publish the group with a second conditional append. Large snapshots and oversized record batches can stage in pieces and become visible together.
 - **Fetch.** Kafka serves indexed segment reads from the local projection and can use its native file-to-socket transfer on plaintext connections. Fetching, cleaning and replication all consume the same Kafka batch bytes.
-- **Recovery.** A node replays checksummed journal pages and rebuilds its local projection before opening its listeners. The history includes segment creation, appends, truncations, compaction swaps, directory moves, producer snapshots, topic IDs, checkpoints, KRaft votes and snapshots. Kafka regenerates the offset and time indexes. The gateway validates the recovered format, then conditionally claims the next journal position. A displaced writer's next new publication fails. Retries of an ambiguous network reply reuse the original intent and bytes.
+- **Recovery.** A node restores the latest checksummed checkpoint and replays later journal pages before opening its listeners. A journal without a checkpoint replays from its first page. The history includes segment creation, appends, truncations, compaction swaps, directory moves, producer snapshots, topic IDs, checkpoints, KRaft votes and snapshots. Kafka regenerates the offset and time indexes. The gateway validates the recovered format, then conditionally claims the next journal position. A displaced writer's next new publication fails. Retries of an ambiguous network reply reuse the original intent and bytes.
 - **Acknowledgements.** With replicated s3-append, a successful storage publication has a Raft majority SSD commit. S3 archival runs asynchronously. Kafka applies the client's requested `acks` and ISR policy on top. `acks=0` retains its one-way Kafka semantics. An unresolved storage publication stops the gateway so its local state cannot advance independently.
 
-Each node uses `kafka/gateway/v1/<name>/`. Journal pages rotate after 128 commits. Kafka retention and compaction remove records from the live log. The append backend retains old pages and staged objects, so archive use and cold-replay work grow with write history. The cache directory is disposable. The voters' SSD directories and cluster configuration are durable infrastructure. [Append storage and recovery model](../docs/local-tier.md)
+Each node uses `kafka/gateway/v1/<name>/`. Journal pages rotate after 128 frames. Kafka retention and compaction remove records from the live log. A gateway checkpoint captures the files that survive those operations. Cold recovery reads the latest checkpoint and replays subsequent groups. The cache directory is disposable. The voters' SSD directories and cluster configuration are durable infrastructure. [Append storage and recovery model](../docs/local-tier.md)
 
 Existing Kafka NBD volumes have a different format. The previous launcher remains available as `kafka/serve-nbd` for reopening them. A new gateway starts with its own journal namespace.
+
+## Checkpoint and collect a node journal
+
+Upgrade the Kafka gateways, replay tools and append voters that share the journal before writing with this version. The reader accepts existing v1 journals. New large groups record a chunk reservation before uploading their bytes. A checkpoint records file contents, modification times, empty directories and the Kafka metadata needed to reopen the node.
+
+Stop the Kafka node and its replay readers. Leave the append service running. Use the node's usual name, configuration and number of data directories. Allow temporary cache space for the recovered files and a checkpoint copy. Run the following commands against the node's authoritative append endpoint.
+
+```sh
+kafka/serve broker-1 --checkpoint --config kafka/single-node.properties --data-dirs 1 \
+  --endpoint http://127.0.0.1:8787 --allow-http
+kafka/serve broker-1 --collect --endpoint http://127.0.0.1:8787 --allow-http
+```
+
+The first command reads back the staged checkpoint, checks its SHA-256 and seals the observed tail with a conditional append. It publishes the recovery index last. A writer advancing the tail invalidates a stale checkpoint. A crash before publication leaves the previous recovery path usable.
+
+The second command requires `--allow-retire` on the append service, including forwarding voters. It verifies the current checkpoint before retiring covered pages, obsolete snapshots and registered chunks. A permanent marker fences delayed uploads to a retired name. Rerun the command after interruption. SSD retirement returns payload space to the shard quota and to SQLite for reuse. SQLite files can retain their high-water size.
+
+For an S3-backed tier, run `--collect` against the voters first, then against a direct S3-mode append proxy configured for the same archive. Each store verifies its own checkpoint. Outstanding archive writes can require a retry while the drain catches up. The archive keeps immutable payloads until the prefix-wide offline segment sweep. After the sweep, restart the voters and reopen Kafka with its usual command. [Archive sweep commands](../docs/s3-semantics.md#offline-segment-garbage-collection)
+
+Checkpoint indexes and retirement markers persist. Published legacy blob references can be collected. A staged Kafka chunk from a pre-upgrade crash may have no journal record identifying its virtual object. Such chunks remain in storage.
 
 ## Compatibility and performance
 
@@ -75,6 +95,7 @@ The integration test uses Docker for its disposable pinned RustFS instance, a JD
 
 ```sh
 kafka/tests/gateway_units
+python3 kafka/tests/checkpoints.py
 python3 kafka/tests/broker_integration.py --benchmark 100000 --replication
 python3 kafka/tests/security.py
 python3 scripts/install-verifier.py

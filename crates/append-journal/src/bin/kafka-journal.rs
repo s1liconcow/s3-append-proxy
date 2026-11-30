@@ -3,7 +3,11 @@ use anyhow::{ensure, Context, Result};
 use append_journal::Journal;
 use clap::Parser;
 use s3_proxy_client::append::AppendClient;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::{
+    fs::File,
+    io::{self, BufReader, BufWriter, Read, Write},
+    path::PathBuf,
+};
 
 #[derive(Parser)]
 struct Args {
@@ -16,6 +20,12 @@ struct Args {
     /// Export the verified framed stream without taking ownership.
     #[arg(long, conflicts_with = "create")]
     replay_only: bool,
+    /// Private projection file created by the gateway after successful replay.
+    #[arg(long, conflicts_with_all = ["create", "replay_only", "collect"])]
+    checkpoint_file: Option<PathBuf>,
+    /// Reclaim history covered by the latest verified checkpoint.
+    #[arg(long, conflicts_with_all = ["create", "replay_only"])]
+    collect: bool,
     #[arg(long)]
     allow_http: bool,
 }
@@ -32,16 +42,30 @@ async fn main() -> Result<()> {
         clients.push(builder.build()?);
     }
     let mut journal = Journal::new(clients, "kafka/gateway/v1", &args.name)?;
-    let exists = journal.exists().await?;
+    let checkpoint = journal.latest_checkpoint().await?;
+    if args.collect {
+        let checkpoint = checkpoint
+            .as_ref()
+            .context("create a Kafka checkpoint before collection")?;
+        let retired = journal.collect_history(checkpoint).await?;
+        println!("Retired {retired} obsolete journal objects");
+        return Ok(());
+    }
+    let exists = checkpoint.is_some() || journal.exists().await?;
     let mut output = BufWriter::new(io::stdout().lock());
     if args.create {
-        // The first bootstrap group will CAS offset zero, even if two creators race.
-        ensure!(!exists, "gateway journal already exists");
+        ensure!(checkpoint.is_none(), "gateway journal already exists");
+        if exists {
+            journal.resume_creation().await?;
+        }
     } else {
         ensure!(
             exists,
             "gateway journal does not exist; initialize with --create"
         );
+        if let Some(checkpoint) = &checkpoint {
+            journal.restore_checkpoint(checkpoint, &mut output).await?;
+        }
         journal.recover(&mut output).await?;
     }
     output.write_all(&0_u32.to_be_bytes())?;
@@ -54,6 +78,14 @@ async fn main() -> Result<()> {
         let mut accept = [0];
         input.read_exact(&mut accept)?;
         ensure!(accept == [0xa1], "expected validated Kafka bootstrap");
+        if let Some(file) = args.checkpoint_file {
+            journal
+                .publish_checkpoint(checkpoint.as_ref(), File::open(file)?)
+                .await?;
+            output.write_all(&[1])?;
+            output.flush()?;
+            return Ok(());
+        }
         journal.claim().await?;
         output.write_all(&[1])?;
         output.flush()?;
@@ -74,7 +106,7 @@ async fn main() -> Result<()> {
         frame[..4].copy_from_slice(&header);
         input.read_exact(&mut frame[4..])?;
         journal
-            .commit(&frame)
+            .commit_tracked(&frame)
             .await
             .context("gateway group commit")?;
         output.write_all(&[1])?;

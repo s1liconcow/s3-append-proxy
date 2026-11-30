@@ -343,3 +343,106 @@ async fn stalled_upload_times_out_and_saturation_sheds_load() {
         .unwrap();
     assert_eq!(recovered.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn offline_collection_preserves_shared_packs_and_fences_retired_keys() {
+    use append_core::{digest_hex, manifest_key, PACKED_SEGMENT_PREFIX};
+    use object_store::path::Path;
+
+    let store = Arc::new(InMemory::new());
+    let config = Config::default();
+    let prefix = config.prefix.clone();
+    let service = Arc::new(AppendService::new(store.clone(), config).unwrap());
+    let app = append_proxy::router_with_retirement(service.clone(), None, 4, true);
+    let path = |name: &str| Path::from(format!("{prefix}/{name}"));
+    let pack = format!("{PACKED_SEGMENT_PREFIX}{}", digest_hex(b"xy"));
+    store
+        .put(&path(&pack), Bytes::from_static(b"xy").into())
+        .await
+        .unwrap();
+    for (offset, (key, byte)) in [("a", b"x"), ("b", b"y")].into_iter().enumerate() {
+        service
+            .append(key, "record", Bytes::from_static(byte), None)
+            .await
+            .unwrap();
+        let mut manifest = service.snapshot(key).await.unwrap().manifest;
+        manifest.entries[0].segment = format!("{pack}/{offset}");
+        store
+            .put(
+                &path(&manifest_key(key)),
+                serde_json::to_vec(&manifest).unwrap().into(),
+            )
+            .await
+            .unwrap();
+    }
+    let other = path("segments/operator-file");
+    store
+        .put(&other, Bytes::from_static(b"keep").into())
+        .await
+        .unwrap();
+    let tag = service.snapshot("a").await.unwrap().etag;
+    let delete = |key: &str, header, value: &str| {
+        Request::delete(format!("/v1/objects/{key}"))
+            .header(header, value)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = app
+        .clone()
+        .oneshot(delete("a", "if-match", &format!("\"{}\"", "f".repeat(64))))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+    assert_eq!(
+        app.clone()
+            .oneshot(delete("a", "if-match", &tag))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(delete("absent", "if-none-match", "*"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    for key in ["a", "absent"] {
+        assert!(matches!(
+            service
+                .append(key, "late", Bytes::from_static(b"late"), Some(0))
+                .await,
+            Err(ProxyError::Retired)
+        ));
+    }
+    let preview = service.collect_offline(false).await.unwrap();
+    assert_eq!(
+        (
+            preview.orphan_segments,
+            preview.orphan_bytes,
+            preview.deleted_segments
+        ),
+        (2, 2, 0)
+    );
+    let corrupt = path(&manifest_key("corrupt"));
+    store
+        .put(&corrupt, Bytes::from_static(b"invalid").into())
+        .await
+        .unwrap();
+    assert!(service.collect_offline(true).await.is_err());
+    store.delete(&corrupt).await.unwrap();
+    let applied = service.collect_offline(true).await.unwrap();
+    assert_eq!((applied.retired_objects, applied.deleted_segments), (2, 2));
+    assert_eq!(contents(&service, "b", None).await, b"y");
+    assert!(store.head(&other).await.is_ok());
+    assert_eq!(
+        service
+            .collect_offline(true)
+            .await
+            .unwrap()
+            .deleted_segments,
+        0
+    );
+}

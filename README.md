@@ -10,7 +10,7 @@ S3 Append Proxy accelerates Amazon S3 and compatible object stores and adds **AP
 
 - **Redis server.** The Redis OSS 7.2.17 engine serves RESP2/RESP3 and commits its append-only log through the append service. Live differential tests exercise 224 of 241 top-level commands (92.95%). [Build, compatibility, recovery and benchmarks](redis/README.md)
 
-- **Kafka gateway.** Kafka 4.4.0 brokers and controllers commit native record batches, transaction state and recovery metadata to the Raft-backed append service. A fresh gateway restores its local read cache from the journal. [Run the gateway, compatibility checks and benchmarks](kafka/README.md)
+- **Kafka gateway.** Kafka 4.4.0 brokers and controllers commit native record batches, transaction state and recovery metadata to the Raft-backed append service. A fresh gateway restores its local read cache from the latest checkpoint and journal tail. Operators can collect superseded history. [Run the gateway, compatibility checks and benchmarks](kafka/README.md)
 
 - **etcd gateway.** The etcd 3.7.4 gRPC and HTTP/JSON APIs use a native s3-append journal for Raft entries, hard state and incoming snapshots. The existing replicated tier commits that journal. [Run the gateway and reproduce the compatibility and recovery tests](etcd/README.md)
 

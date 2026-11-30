@@ -48,7 +48,11 @@ public final class Gateway {
                 }
                 Files.delete(props);
             }
-            child = new ProcessBuilder(Arrays.asList(args).subList(7, args.length))
+            boolean checkpoint = args[3].equals("checkpoint");
+            Path snapshot = root.resolve("checkpoint.kgw");
+            var worker = new ArrayList<>(Arrays.asList(args).subList(7, args.length));
+            if (checkpoint) worker.addAll(List.of("--checkpoint-file", snapshot.toString()));
+            child = new ProcessBuilder(worker)
                     .redirectError(ProcessBuilder.Redirect.INHERIT).start();
             var input = new DataInputStream(new BufferedInputStream(child.getInputStream(), 64 * 1024));
             var writer = new JournalWriter(child.getOutputStream(), input);
@@ -61,11 +65,17 @@ public final class Gateway {
                     throw new IOException("journal node.id differs from configuration");
                 }
             }
+            if (checkpoint) storage.writeCheckpoint(snapshot);
             if (!create) {
                 var commands = child.getOutputStream();
                 commands.write(0xa1);
                 commands.flush();
                 if (input.read() != 1) throw new IOException("failed to claim restored node journal");
+            }
+            if (checkpoint) {
+                if (child.waitFor() != 0) throw new IOException("checkpoint publication failed");
+                System.out.println("Published Kafka journal checkpoint (" + Files.size(snapshot) + " bytes)");
+                return;
             }
             Storage.install(storage);
             var server = new KafkaRaftServer(KafkaConfig.fromProps(config), Time.SYSTEM);

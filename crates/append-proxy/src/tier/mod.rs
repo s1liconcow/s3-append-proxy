@@ -53,6 +53,11 @@ enum Command {
         first: u64,
         last: u64,
     },
+    Retire {
+        key: String,
+        etag: Option<String>,
+        require_archived: bool,
+    },
 }
 
 type Applied = Result<Option<AppendReply>, ProxyError>;

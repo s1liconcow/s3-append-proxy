@@ -1,4 +1,7 @@
 //! Paged append streams with a single conditional publication point per commit.
+mod checkpoint;
+pub use checkpoint::Checkpoint;
+
 use anyhow::{bail, ensure, Context, Result};
 use bytes::{Buf, Bytes, BytesMut};
 use futures::{stream, StreamExt, TryStreamExt};
@@ -20,6 +23,8 @@ const MAGIC: &[u8; 4] = b"RJL1";
 const CLAIM: u8 = 0;
 const DATA: u8 = 1;
 const BLOB: u8 = 2;
+const RESERVE_BLOB: u8 = 3;
+const RESERVE_SNAPSHOT: u8 = 4;
 
 #[derive(Default)]
 struct Cursor {
@@ -79,8 +84,8 @@ impl Journal {
         })
     }
 
-    fn part_key(&self) -> String {
-        format!("{}/log/{:016x}", self.prefix, self.cursor.part)
+    fn part_key(&self, part: u64) -> String {
+        format!("{}/log/{part:016x}", self.prefix)
     }
 
     fn chunk_key(&self, id: &[u8], index: u64) -> String {
@@ -89,7 +94,10 @@ impl Journal {
 
     /// Check the first part of a new cursor before choosing create or reopen.
     pub async fn exists(&self) -> Result<bool> {
-        Ok(self.length(&self.part_key()).await?.is_some())
+        Ok(self
+            .length(&self.part_key(self.cursor.part))
+            .await?
+            .is_some())
     }
 
     async fn length(&self, key: &str) -> Result<Option<u64>> {
@@ -101,6 +109,15 @@ impl Journal {
     }
 
     pub async fn commit(&mut self, data: &[u8]) -> Result<()> {
+        self.commit_data(data, false).await
+    }
+
+    /// Record chunk allocations before staging data for a collectible journal.
+    pub async fn commit_tracked(&mut self, data: &[u8]) -> Result<()> {
+        self.commit_data(data, true).await
+    }
+
+    async fn commit_data(&mut self, data: &[u8], track: bool) -> Result<()> {
         let mut id = [0; 16];
         getrandom::fill(&mut id).context("cannot allocate journal intent")?;
         let kind = if data.is_empty() {
@@ -110,8 +127,7 @@ impl Journal {
         } else {
             BLOB
         };
-        let size = HEADER + if kind == DATA { data.len() } else { 0 };
-        let mut frame = Vec::with_capacity(size);
+        let mut frame = Vec::with_capacity(HEADER + if kind == DATA { data.len() } else { 0 });
         frame.extend_from_slice(MAGIC);
         frame.push(kind);
         frame.extend_from_slice(&(data.len() as u64).to_be_bytes());
@@ -120,6 +136,9 @@ impl Journal {
         if kind == DATA {
             frame.extend_from_slice(data);
         } else if kind == BLOB {
+            if track {
+                self.reserve(RESERVE_BLOB, data.len() as u64, &id).await?;
+            }
             let journal = &*self;
             stream::iter(data.chunks(CHUNK).enumerate())
                 .map(|(i, bytes)| async move {
@@ -140,10 +159,28 @@ impl Journal {
         }
         // Only this CAS publishes the flush, including when payload chunks
         // were staged successfully by a writer that subsequently crashed.
+        self.append_frame(&id, frame).await
+    }
+
+    async fn reserve(&mut self, kind: u8, bytes: u64, allocation: &[u8; 16]) -> Result<()> {
+        let mut frame = Vec::from(MAGIC.as_slice());
+        frame.push(kind);
+        frame.extend_from_slice(&bytes.to_be_bytes());
+        frame.extend_from_slice(allocation);
+        frame.extend_from_slice(&Sha256::digest([]));
+        // The reservation and the subsequent publication can share a page.
+        // They have distinct append intents.
+        let mut request = [0; 16];
+        getrandom::fill(&mut request)?;
+        self.append_frame(&request, frame).await
+    }
+
+    async fn append_frame(&mut self, id: &[u8; 16], frame: Vec<u8>) -> Result<()> {
+        let size = frame.len();
         let receipt = post(
             &self.endpoints,
-            &self.part_key(),
-            &id,
+            &self.part_key(self.cursor.part),
+            id,
             self.cursor.offset,
             frame.into(),
         )
@@ -168,9 +205,19 @@ impl Journal {
 
     /// Replay the validated stream before the caller approves taking over its cursor.
     pub async fn recover(&mut self, output: &mut impl Write) -> Result<()> {
+        self.replay(output, false).await
+    }
+
+    /// A creator may crash after reserving its first large group. Resume at
+    /// that cursor only if no bootstrap payload has ever been published.
+    pub async fn resume_creation(&mut self) -> Result<()> {
+        self.replay(&mut std::io::sink(), true).await
+    }
+
+    async fn replay(&mut self, output: &mut impl Write, require_empty: bool) -> Result<()> {
         loop {
             let part = self.cursor.part;
-            let key = self.part_key();
+            let key = self.part_key(part);
             let Some(end) = self.length(&key).await? else {
                 break;
             };
@@ -189,15 +236,11 @@ impl Journal {
                         self.cursor.part == part,
                         "extra records in a sealed journal part"
                     );
-                    let kind = buffer[4];
-                    let length = u64::from_be_bytes(buffer[5..13].try_into()?);
-                    ensure!(&buffer[..4] == MAGIC, "unknown journal format");
-                    let stored = match kind {
-                        CLAIM if length == 0 => 0,
-                        DATA if (1..=INLINE as u64).contains(&length) => length as usize,
-                        BLOB if length > INLINE as u64 && length <= isize::MAX as u64 => 0,
-                        _ => bail!("invalid journal frame"),
-                    };
+                    let (kind, length, stored) = frame_layout(&buffer)?;
+                    ensure!(
+                        !require_empty || !matches!(kind, DATA | BLOB),
+                        "gateway journal already exists"
+                    );
                     if buffer.len() < HEADER + stored {
                         break;
                     }
@@ -236,6 +279,23 @@ impl Journal {
         }
         Ok(output.flush()?)
     }
+}
+
+fn frame_layout(header: &[u8]) -> Result<(u8, u64, usize)> {
+    ensure!(
+        header.len() >= HEADER && &header[..4] == MAGIC,
+        "unknown or truncated journal header"
+    );
+    let kind = header[4];
+    let length = u64::from_be_bytes(header[5..13].try_into()?);
+    let stored = match kind {
+        CLAIM if length == 0 => 0,
+        DATA if (1..=INLINE as u64).contains(&length) => length as usize,
+        RESERVE_SNAPSHOT if length > 0 => 0,
+        RESERVE_BLOB | BLOB if length > INLINE as u64 && length <= isize::MAX as u64 => 0,
+        _ => bail!("invalid journal frame"),
+    };
+    Ok((kind, length, stored))
 }
 
 async fn post(

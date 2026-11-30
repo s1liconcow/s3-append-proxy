@@ -115,9 +115,39 @@
     "reduced_actions": 1,
     "regression": "missing-commit-regression.json"
   },
+  "checkpoint_collection": {
+    "date": "2026-11-30",
+    "topology": "Three local SSD Raft voters with a RustFS 1.0.7 archive and Apache Kafka 4.4.0.",
+    "checkpoint_bytes": 21235199,
+    "retired_raft_objects": 13,
+    "retired_archive_objects": 13,
+    "swept_archive_segments": 317,
+    "swept_archive_bytes": 25552586,
+    "verified_cold_replay_sha256": "8c2544e0226b56d1934bf95cf743ef635a25466dab7ed4696928a55bed0d9d00",
+    "records_checked_by_partition_after_restore": {
+      "qualification-bench": 10000,
+      "qualification-paced": 5000
+    },
+    "checks": [
+      "All eight measured partition end offsets matched across checkpoint and cold recovery.",
+      "Transactions, group offsets, share acknowledgements, log lifecycle and RF 3 failover/rejoin passed.",
+      "The offline sweep matched its preview. A second scan found zero orphan segments and a fresh direct reader reproduced the Raft replay digest.",
+      "The SSD fault test exercised an interrupted first write, stale projection, failed chunk upload, failed checkpoint index publication, partially completed collection, legacy blob recovery and restart."
+    ],
+    "journal_fault_campaign": {
+      "outcome": "NO_FAILURE_WITHIN_BOUNDS",
+      "runs": 24,
+      "replays": 24,
+      "actions": 288
+    },
+    "reproduce": [
+      "python3 kafka/tests/checkpoints.py",
+      "python3 kafka/tests/broker_integration.py --benchmark 10000 --replication"
+    ]
+  },
   "boundaries": [
     "Tests cover release negotiation and the exercised behaviors; they do not establish exhaustive semantic equivalence.",
-    "Cold restore replays historical journal bytes including superseded data. Physical journal garbage collection is not implemented.",
+    "The November 29 throughput measurements predate checkpointing and chunk reservations. Unregistered Kafka chunks abandoned by pre-upgrade writers can remain.",
     "Real AWS S3, multi-host latency and sustained fleet capacity were not measured. The security fixture used standalone SSD staging."
   ]
 }

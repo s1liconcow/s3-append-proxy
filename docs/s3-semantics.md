@@ -4,7 +4,7 @@
 
 The proxy exposes virtual append objects at `/v1/objects/{key}`. POST appends a nonempty body; GET reads a snapshot, HEAD returns its metadata, and GET supports a single byte range. The proxy supports an optional bearer token and binds to loopback by default. A non-loopback listener requires a bearer token.
 
-The backing bucket stores one mutable manifest and immutable payload segments under the configured prefix. Direct bucket GET returns that storage representation. Clients obtain concatenated object bytes through the proxy. This release does not implement the complete S3 API or native S3 Express append, object deletion, compaction, or garbage collection.
+The backing bucket stores one mutable manifest and immutable payload segments under the configured prefix. Direct bucket GET returns that storage representation. Clients obtain concatenated object bytes through the proxy. Maintenance-enabled deployments support permanent object retirement and an offline sweep of unreferenced segments. The native S3 REST gateway and S3 Express append have separate protocols.
 
 Use an exclusively owned storage prefix. External overwrite, deletion, lifecycle expiration, or mutation of manifests/segments invalidates the persistence assumptions. Each proxy instance must share the same configured size limits and storage prefix for a given virtual object.
 
@@ -64,7 +64,22 @@ Defaults are 8 MiB per append, 4 MiB per manifest, 4,096 committed appends per v
 
 Read memory scales with selected-segment prefetch and the maximum segment size, plus manifest, HTTP, and downstream buffers. Aggregate memory also scales with concurrent requests. POST bodies are bounded and buffered before upload. Configure concurrency and payload bounds together for the target device.
 
-The implementation retains upload orphans. Age alone is insufficient to prove a segment is safe to reclaim: a stalled append may still publish it, and an existing reader may hold an older manifest snapshot. Future garbage collection needs a protocol for outstanding writers and readers. Future long-log scaling can use immutable paged indexes, retained idempotency indexes, and batched manifest commits, with separately verified publication and retention rules.
+## Offline segment garbage collection
+
+Use the same bucket, region, endpoint and exclusive append prefix as the service. The first command reports the number and bytes of unreferenced segments. The second command takes a fresh inventory and deletes the candidates.
+
+```sh
+target/release/append-proxy --bucket "$APPEND_S3_BUCKET" --prefix "$APPEND_PREFIX" --collect-segments
+target/release/append-proxy --bucket "$APPEND_S3_BUCKET" --prefix "$APPEND_PREFIX" --collect-segments --apply-offline
+```
+
+Before applying the sweep, stop all readers, writers, tier drainers and other processes that use the prefix, and let outstanding storage requests finish. Keep the prefix exclusive until the command exits. A writer can pause between segment upload and manifest publication. A reader can still be consuming an older snapshot. A preview taken during traffic is advisory.
+
+The collector validates the manifests under `objects/`, marks their segments, then lists `segments/` and removes unreferenced objects with the proxy's storage naming format. A reference to any interval in a packed segment retains the whole pack. An unreadable manifest aborts the mark phase before deletion. A partial sweep can be rerun. The operation needs strongly consistent listing and memory proportional to the number of reachable segment keys. With bucket versioning, S3 retains noncurrent versions according to the bucket's lifecycle policy.
+
+### Permanent object retirement
+
+The Kafka collector uses the authenticated append route `DELETE /v1/objects/{key}`. Enable it during maintenance with `--allow-retire`. An exact `If-Match` validator retires an existing version. `If-None-Match: *` reserves an unused key against a delayed uploader. GET, HEAD and future appends to a retired name return HTTP 410. Use retirement only after an application has durably replaced the object and its receipts. Each tier keeps a small marker for that name. [Kafka checkpoint and collection procedure](../kafka/README.md#checkpoint-and-collect-a-node-journal)
 
 ## Verification scope
 
