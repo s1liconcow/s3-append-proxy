@@ -1,0 +1,14 @@
+{
+  "killed_leader": 1,
+  "elected": 2,
+  "term": 1,
+  "new_term": 2,
+  "keys": 12,
+  "verified_records": 24,
+  "pending": [
+    0,
+    0
+  ],
+  "cold_bucket_recovery": true,
+  "stalled_head": true
+}

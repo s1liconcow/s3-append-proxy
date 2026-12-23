@@ -325,10 +325,10 @@ function renderSimulator() {
 document.querySelector(".controls").addEventListener("input", renderSimulator);
 
 /* 06 Measured results */
-let perf = "snapshots";
+let perf = "wal";
 let cfCase = 0;
 function renderPerf() {
-  tabs($("perf-tabs"), [["snapshots", "S3 metadata"], ["cf", "Cloudflare: append vs PUT"], ["redis", "Redis"], ["kafka", "Kafka"]], perf, (id) => { perf = id; renderPerf(); });
+  tabs($("perf-tabs"), [["wal", "S2 Lite"], ["snapshots", "S3 metadata"], ["cf", "Cloudflare: append vs PUT"], ["redis", "Redis"], ["kafka", "Kafka"]], perf, (id) => { perf = id; renderPerf(); });
   for (const panel of document.querySelectorAll("[data-perf]")) panel.hidden = panel.dataset.perf !== perf;
   tabs($("cf-tabs"), cloudflareCases.map((c, i) => [i, c[0]]), cfCase, (i) => { cfCase = i; renderPerf(); });
   const [, append, oneShot, rewrite] = cloudflareCases[cfCase];

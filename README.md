@@ -1,6 +1,8 @@
 # S3 Append Proxy
 
-S3 Append Proxy accelerates Amazon S3 and compatible object stores and adds **APPEND** for growing objects. Each append writes the new bytes and commit metadata. This enables an ordered **B+ tree key-value store** and **SQL-on-S3** through the Rust and Python clients.
+S3 Append Proxy accelerates Amazon S3 and compatible object stores and adds **APPEND** for growing objects. The proxy commits new bytes and metadata without rewriting the entire object. This enables an ordered **B+ tree key-value store** and **SQL-on-S3** through the Rust and Python clients.
+
+**Shared S3 WAL.** Group concurrent keys under one conditional commit, send atomic batches or pipelined requests, and follow committed bytes over SSE. The new storage layout includes exact receipt indexes, background compaction and online collection. [Setup and API](docs/shared-wal.md) · [Head-to-head with S2 Lite](docs/s2-benchmark.md)
 
 **96.7% less metadata traffic on a 4,096-append log.** The Rust S3 writer keeps recent receipts in the root and seals older entries into immutable pages. In a local S3 wire test, metadata reads and writes fell from 6.24 GB to 205 MB. Requests rose by 0.53%. [Benchmark and reproduction](docs/snapshot-benchmark.md) · [Interactive walkthrough](https://s1liconcow.github.io/s3-append-proxy/pages/#protocol)
 
@@ -37,7 +39,18 @@ curl --fail-with-body http://127.0.0.1:8787/v1/objects/logs/example
 
 For an S3-backed append service, set `APPEND_S3_BUCKET` and `AWS_REGION`, configure AWS credentials, and run `target/release/append-proxy`. Use `APPEND_PREFIX` to reserve a namespace for the proxy's roots, snapshots and segments. Set `APPEND_S3_ENDPOINT` for a compatible store. [Backend requirements](docs/s3-semantics.md#backend-requirements-and-primary-sources)
 
-## Growing a log on S3
+## Shared log for concurrent writers
+
+Use a fresh prefix. With this configuration the proxy waits for object storage before acknowledging each batch.
+
+```bash
+target/release/append-proxy --bucket "$APPEND_S3_BUCKET" --prefix events-v1 \
+  --shared-wal --wal-flush-ms 5 --max-inflight 128
+```
+
+The object API remains available. See [pipelining, tailing, retention and Raft archival](docs/shared-wal.md) for the additional endpoints and durability settings.
+
+## Growing a log on direct S3
 
 On append 65, the proxy seals the first 64 receipts. It groups every 32 pages into a directory. A single conditional root write publishes each commit. HEAD and recent range reads skip the older pages. Retrying an old request still returns its original offset and generation.
 

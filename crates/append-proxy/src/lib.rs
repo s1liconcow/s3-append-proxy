@@ -7,7 +7,9 @@ mod gc;
 mod snapshots;
 use snapshots::{DirectoryCache, Head, Root};
 pub mod s3;
+mod sessions;
 pub mod tier;
+pub mod wal;
 
 use append_core::{
     digest_hex, manifest_key, validate_object_key, validate_request_id, AppendError, AppendInput,
@@ -96,7 +98,7 @@ impl Config {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ProxyError {
     Invalid(String),
     TooLarge,
@@ -694,6 +696,7 @@ pub fn parse_range(header: Option<&str>, length: u64) -> Result<Range<u64>, Prox
 #[derive(Clone)]
 enum Backend {
     Direct(Arc<AppendService>),
+    Wal(Arc<wal::Wal>),
     Tiered(Arc<tier::Tier>),
 }
 
@@ -701,6 +704,7 @@ impl Backend {
     fn config(&self) -> &Config {
         match self {
             Self::Direct(service) => service.config(),
+            Self::Wal(service) => service.config(),
             Self::Tiered(service) => service.config(),
         }
     }
@@ -714,12 +718,19 @@ impl Backend {
     ) -> Result<AppendReply, ProxyError> {
         match self {
             Self::Direct(service) => service.append(key, id, payload, offset).await,
+            Self::Wal(service) => service.append(key, id, payload, offset).await,
             Self::Tiered(service) => service.append(key, id, payload, offset).await,
         }
     }
 
-    async fn pin(&self, key: &str) -> Result<Pinned<'_>, ProxyError> {
+    async fn pin(
+        &self,
+        key: &str,
+        range: Option<&str>,
+        head: bool,
+    ) -> Result<Pinned<'_>, ProxyError> {
         match self {
+            Self::Wal(service) => Ok(Pinned::Wal(service.view(key, range, head).await?)),
             Self::Direct(service) => Ok(Pinned::Direct(service, service.head(key).await?)),
             Self::Tiered(service) => {
                 let manifest = service.snapshot(key).await?;
@@ -733,6 +744,7 @@ impl Backend {
 // Inspect validators and HEAD without fetching archived pages. GET uses the
 // same pinned root even if another writer commits during page selection.
 enum Pinned<'a> {
+    Wal(wal::View),
     Direct(&'a AppendService, Head),
     Tiered(&'a tier::Tier, Manifest, String),
 }
@@ -740,6 +752,7 @@ enum Pinned<'a> {
 impl Pinned<'_> {
     fn metadata(&self) -> (u64, &str) {
         match self {
+            Self::Wal(view) => (view.length, &view.etag),
             Self::Direct(_, head) => (head.root.length, &head.etag),
             Self::Tiered(_, manifest, tag) => (manifest.length, tag),
         }
@@ -747,6 +760,7 @@ impl Pinned<'_> {
 
     async fn read(self, key: &str, range: Option<&str>) -> Result<ReadResult, ProxyError> {
         match self {
+            Self::Wal(view) => Ok(view.read()),
             Self::Direct(service, head) => service.read_head(head, range).await,
             Self::Tiered(service, manifest, _) => service.read_manifest(key, manifest, range),
         }
@@ -758,6 +772,7 @@ struct AppState {
     backend: Backend,
     bearer: Option<Arc<str>>,
     permits: Arc<Semaphore>,
+    sessions: Arc<Semaphore>,
     internal: bool,
 }
 
@@ -813,6 +828,7 @@ fn object_routes(
         backend,
         bearer: bearer.map(Into::into),
         permits: Arc::new(Semaphore::new(max_inflight.max(1))),
+        sessions: Arc::new(Semaphore::new(max_inflight.max(1))),
         internal,
     };
     let mut router = Router::new();
@@ -827,6 +843,9 @@ fn object_routes(
     } else {
         "/v1/objects/{*key}"
     };
+    if !internal && matches!(state.backend, Backend::Wal(_)) {
+        router = sessions::routes(router);
+    }
     router.route(route, methods).with_state(state)
 }
 
@@ -910,6 +929,7 @@ async fn object_request(
             }
         };
         match &state.backend {
+            Backend::Wal(_) => return Err(ProxyError::Invalid("retirement unavailable".into())),
             Backend::Direct(service) => service.retire(&key, etag).await?,
             Backend::Tiered(service) => service.retire(&key, etag).await?,
         }
@@ -949,7 +969,24 @@ async fn object_request(
         };
         return Ok((status, Json(result)).into_response());
     }
-    let pinned = state.backend.pin(&key).await?;
+    let head = parts.method == Method::HEAD;
+    let range = if head {
+        None
+    } else {
+        parts
+            .headers
+            .get(header::RANGE)
+            .map(|v| {
+                v.to_str()
+                    .map_err(|_| ProxyError::Invalid("invalid Range header".into()))
+            })
+            .transpose()?
+    };
+    let pinned = state.backend.pin(&key, range, head).await?;
+    let floor = match &pinned {
+        Pinned::Wal(view) => Some(view.start),
+        _ => None,
+    };
     let (length, etag) = pinned.metadata();
     if parts
         .headers
@@ -978,14 +1015,6 @@ async fn object_request(
             stream: stream::empty().boxed(),
         }
     } else {
-        let range = parts
-            .headers
-            .get(header::RANGE)
-            .map(|v| {
-                v.to_str()
-                    .map_err(|_| ProxyError::Invalid("invalid Range header".into()))
-            })
-            .transpose()?;
         pinned.read(&key, range).await?
     };
     let status = if read.partial {
@@ -1007,6 +1036,9 @@ async fn object_request(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
+    if let Some(start) = floor {
+        headers.insert("append-start", start.into());
+    }
     headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     headers.insert(
         header::CONTENT_LENGTH,

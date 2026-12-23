@@ -84,7 +84,7 @@ impl DrainRecord {
     }
 }
 
-fn shard_index(key: &str, count: usize) -> usize {
+pub(crate) fn shard_index(key: &str, count: usize) -> usize {
     let digest = append_core::digest_hex(key.as_bytes());
     let shard = u64::from_str_radix(&digest[..16], 16).expect("SHA-256 prefix");
     (shard % count as u64) as usize

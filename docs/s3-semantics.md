@@ -1,5 +1,7 @@
 # S3 append semantics
 
+This page describes the direct per-object layout. For cross-key group commit, live subscriptions and bounded retention, see the [shared S3 WAL](shared-wal.md).
+
 ## Storage and API boundary
 
 The proxy exposes virtual append objects at `/v1/objects/{key}`. POST appends a nonempty body; GET reads a snapshot, HEAD returns its metadata, and GET supports a single byte range. The proxy supports an optional bearer token and binds to loopback by default. A non-loopback listener requires a bearer token.

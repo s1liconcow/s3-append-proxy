@@ -1,6 +1,7 @@
 use append_proxy::{
     router_with_retirement, s3,
     tier::{Tier, TierConfig},
+    wal::{Options as WalOptions, Wal},
     AppendService, Config,
 };
 use clap::Parser;
@@ -89,6 +90,35 @@ struct Args {
         help = "Open peer routes only on this voter"
     )]
     raft_only: bool,
+    /// Group unrelated keys in a shared S3 write-ahead log per shard.
+    #[arg(long, env="APPEND_SHARED_WAL", requires="bucket", conflicts_with_all=["memory","s3_api_upstream","flat_manifests","allow_retire","collect_segments"])]
+    shared_wal: bool,
+    /// Group commit interval. Zero drains only already queued requests.
+    #[arg(long, default_value_t = 5, requires = "shared_wal")]
+    wal_flush_ms: u64,
+    /// Maximum size of the inline WAL tail. Zero stores every batch externally.
+    #[arg(long, default_value_t = 16384, requires = "shared_wal")]
+    wal_inline_bytes: usize,
+    /// Use one shard by default in S3-only mode. SSD mode follows --raft-shards.
+    #[arg(
+        long,
+        default_value_t = 1,
+        requires = "shared_wal",
+        conflicts_with = "ssd_dir"
+    )]
+    wal_shards: usize,
+    #[arg(long, default_value_t = 64, requires = "shared_wal")]
+    wal_compact_after: usize,
+    #[arg(long, default_value_t = 5000, requires = "shared_wal")]
+    wal_maintenance_ms: u64,
+    /// Keep the last N records and receipts per object. Zero retains everything.
+    #[arg(
+        long,
+        default_value_t = 0,
+        requires = "shared_wal",
+        conflicts_with = "ssd_dir"
+    )]
+    wal_retain_records: usize,
     #[arg(long, env = "APPEND_S3_BUCKET")]
     bucket: Option<String>,
     #[arg(long, env = "APPEND_S3_ENDPOINT")]
@@ -215,6 +245,28 @@ async fn append_router(args: Args) -> anyhow::Result<axum::Router> {
         Some((service, target)) => (Some(service), Some(target)),
         None => (None, None),
     };
+    let wal = if args.shared_wal {
+        Some(
+            Wal::open(
+                archive.clone().expect("bucket required"),
+                WalOptions {
+                    shards: if tiered {
+                        args.raft_shards
+                    } else {
+                        args.wal_shards
+                    },
+                    flush: Duration::from_millis(args.wal_flush_ms),
+                    compact_after: args.wal_compact_after,
+                    inline_bytes: args.wal_inline_bytes,
+                    maintenance_interval: Duration::from_millis(args.wal_maintenance_ms),
+                    retain_records: args.wal_retain_records,
+                },
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     if tiered {
         let mut peers = BTreeMap::new();
         for peer in &args.raft_peers {
@@ -226,7 +278,7 @@ async fn append_router(args: Args) -> anyhow::Result<axum::Router> {
                 "duplicate Raft voter ID"
             );
         }
-        let tier = Tier::open(
+        let tier = Tier::open_with_wal(
             config,
             TierConfig {
                 directory: args.ssd_dir,
@@ -240,6 +292,7 @@ async fn append_router(args: Args) -> anyhow::Result<axum::Router> {
                 archive_id,
             },
             archive,
+            wal,
         )
         .await?;
         Ok(tier.router_with_retirement(
@@ -249,6 +302,9 @@ async fn append_router(args: Args) -> anyhow::Result<axum::Router> {
             args.allow_retire,
         ))
     } else {
+        if let Some(wal) = wal {
+            return Ok(wal.router(args.bearer_token, args.max_inflight));
+        }
         let service = archive.ok_or_else(|| {
             anyhow::anyhow!("select --memory, --ssd-dir, or configure APPEND_S3_BUCKET")
         })?;

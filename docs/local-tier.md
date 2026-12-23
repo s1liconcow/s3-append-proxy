@@ -18,6 +18,10 @@ target/release/append-proxy --ssd-dir .local/append-ssd --listen 127.0.0.1:8787
 
 Append backpressure is applied per shard. `--local-state-bytes` (64 MiB by default) budgets retained manifests and undrained payloads. The service returns HTTP 507 when that budget would be exceeded. Successful drainage frees the payload portion. Active objects retain manifests and original receipts. Kafka checkpoint collection retires obsolete objects through Raft and releases their quota. Other growing objects still require rotation and capacity planning. SQLite, WAL files, temporarily retained consensus log entries, and snapshots can use more space than the logical quota.
 
+## Shared WAL archive
+
+With a new SSD directory and bucket prefix, add `--shared-wal` to let each shard leader archive multiple objects together. The archive shares the shard count and only accepts the original committed receipts. The SSD acknowledgment point stays the same. See the [shared WAL protocol](shared-wal.md#replicated-archives) for setup, limits and cold inspection.
+
 ## S3 drain batches
 
 A shard drains consecutive pending appends for one object as a batch. An uncontended batch uses one S3 payload PUT and one conditional root PUT. Each sealed page or directory also requires an immutable PUT. The S3 archive uses [paged manifests](s3-semantics.md#paged-manifests), while each local shard still stores complete manifests. Each append retains its own receipt, offset, checksum, and readable range. The drain takes records that are already queued and publishes a single record when only one is ready.

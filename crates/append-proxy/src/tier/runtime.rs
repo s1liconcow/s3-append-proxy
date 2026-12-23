@@ -103,6 +103,7 @@ impl Group {
 pub struct Tier {
     config: Config,
     archive: Option<Arc<AppendService>>,
+    wal: Option<Arc<crate::wal::Wal>>,
     drain_batch_bytes: usize,
     drain_batch_records: usize,
     recover_from_archive: bool,
@@ -119,9 +120,25 @@ pub struct Tier {
 impl Tier {
     pub async fn open(
         config: Config,
-        mut settings: TierConfig,
+        settings: TierConfig,
         archive: Option<Arc<AppendService>>,
     ) -> Result<Arc<Self>> {
+        Self::open_with_wal(config, settings, archive, None).await
+    }
+    pub async fn open_with_wal(
+        config: Config,
+        mut settings: TierConfig,
+        archive: Option<Arc<AppendService>>,
+        wal: Option<Arc<crate::wal::Wal>>,
+    ) -> Result<Arc<Self>> {
+        if let Some(wal) = &wal {
+            ensure!(
+                settings.directory.is_some()
+                    && archive.is_some()
+                    && wal.compatible_archive(settings.shards, &config),
+                "WAL archive needs matching SSD shards and unlimited retention"
+            );
+        }
         config.validate()?;
         ensure!(
             (1..=32).contains(&settings.shards),
@@ -188,7 +205,11 @@ impl Tier {
         };
         let limits = Limits::new(&config, settings.state_bytes);
         let identity = digest_hex(&serde_json::to_vec(&(
-            "s3-append-tier-v1",
+            if wal.is_some() {
+                "s3-append-tier-wal-v1"
+            } else {
+                "s3-append-tier-v1"
+            },
             &config.prefix,
             settings.shards,
             &limits,
@@ -268,6 +289,7 @@ impl Tier {
             config,
             recover_from_archive: archive.is_some() && settings.directory.is_none(),
             archive,
+            wal,
             drain_batch_bytes: settings.drain_batch_bytes,
             drain_batch_records: settings.drain_batch_records,
             groups,
@@ -373,6 +395,11 @@ impl Tier {
     }
 
     pub(crate) async fn retire(&self, key: &str, etag: Option<&str>) -> Result<(), ProxyError> {
+        if self.wal.is_some() {
+            return Err(ProxyError::Invalid(
+                "retirement unavailable for shared WAL".into(),
+            ));
+        }
         if self.recover_from_archive {
             match self.import_archived(key).await {
                 Err(ProxyError::Retired) => return Ok(()),
@@ -421,6 +448,7 @@ impl Tier {
         let group = self.group(key).clone();
         let key = Arc::<str>::from(key);
         let archive = self.archive.clone();
+        let wal = self.wal.clone();
         let selection = crate::parse_range(range, manifest.length)?;
         let archived_snapshot = Arc::new(Mutex::new(None::<(u64, Vec<append_core::Entry>)>));
         let io_timeout = self.config.io_timeout;
@@ -436,6 +464,7 @@ impl Tier {
                 let group = group.clone();
                 let archive = archive.clone();
                 let archived_snapshot = archived_snapshot.clone();
+                let wal = wal.clone();
                 let selection = selection.clone();
                 async move {
                     let local = group
@@ -446,6 +475,18 @@ impl Tier {
                     match local {
                         Some(bytes) => Ok(bytes),
                         None => {
+                            if let Some(wal) = wal {
+                                let range = format!(
+                                    "bytes={}-{}",
+                                    entry.offset,
+                                    entry.offset + entry.length - 1
+                                );
+                                let read = wal.read(&key, Some(&range)).await?;
+                                use futures::TryStreamExt;
+                                return Ok(Bytes::from(
+                                    read.stream.try_collect::<Vec<_>>().await?.concat(),
+                                ));
+                            }
                             let archive = archive.ok_or(ProxyError::Corrupt)?;
                             // Local manifests retain their original receipt and
                             // validator even when the remote layout is packed.
@@ -838,6 +879,65 @@ async fn drain_next(tier: &Tier, shard: usize, after: &mut String) -> bool {
         return was_at_start;
     };
     after.clone_from(&batch[0].key);
+    if let Some(wal) = &tier.wal {
+        // A single leader gathers consecutive per-key prefixes from the same
+        // Raft shard. Replays after takeover must match every local receipt.
+        let mut bytes = batch.iter().map(|r| r.payload.len()).sum::<usize>();
+        let mut count = batch.len();
+        let mut batches = vec![batch];
+        while count < tier.drain_batch_records && bytes < tier.drain_batch_bytes {
+            let Ok(Some(next)) = group
+                .ask(tier.config.io_timeout, |reply| {
+                    Event::Drain(
+                        after.clone(),
+                        tier.drain_batch_bytes - bytes,
+                        tier.drain_batch_records - count,
+                        reply,
+                    )
+                })
+                .await
+            else {
+                break;
+            };
+            let extra = next.iter().map(|r| r.payload.len()).sum::<usize>();
+            if bytes + extra > tier.drain_batch_bytes {
+                break;
+            }
+            bytes += extra;
+            count += next.len();
+            after.clone_from(&next[0].key);
+            batches.push(next);
+        }
+        let confirmations =
+            futures::future::join_all(batches.into_iter().map(|records| async move {
+                let first = &records[0];
+                let mut lines = Vec::with_capacity(records.len());
+                for record in &records {
+                    if digest_hex(&record.payload) != record.sha256 {
+                        return Err(ProxyError::Corrupt);
+                    }
+                    lines.push(crate::wal::Line {
+                        id: record.receipt.request_id.clone(),
+                        offset: record.expected_offset,
+                        payload: record.payload.clone(),
+                        committed: Some(record.receipt.clone()),
+                    });
+                }
+                wal.submit(&first.key, lines).await?;
+                let command = Command::ArchivedBatch {
+                    key: first.key.clone(),
+                    first: first.receipt.generation,
+                    last: records.last().unwrap().receipt.generation,
+                };
+                group
+                    .ask(tier.config.append_timeout, |reply| {
+                        Event::Write(command, reply)
+                    })
+                    .await
+            }))
+            .await;
+        return confirmations.iter().any(Result::is_err);
+    }
     match super::archive::publish(archive, &batch).await {
         Ok(command) => group
             .ask(tier.config.append_timeout, |reply| {

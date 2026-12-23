@@ -286,7 +286,27 @@
       <p class="lede">Choose a workload to see its measurements and test conditions.</p>
       <div class="tabs" id="perf-tabs" role="group" aria-label="Dataset"></div>
 
-      <div class="card" data-perf="snapshots">
+      <!-- shared-wal-results -->
+      <div class="card" data-perf="wal">
+        <h3>Shared S3 WAL vs S2 Lite</h3>
+        <p>At 32 streams of 64-byte records, the shared WAL delivered 2.04× the direct writer’s throughput with 96.8% fewer storage PUTs.</p>
+        <p class="note">Median records per second over three rounds on one local RustFS server. Each acknowledgment waited for object storage. Both WALs used 5 ms flush intervals except in the last row.</p>
+        <div class="table-scroll">
+          <table class="data num-table">
+            <thead><tr><th scope="col">Workload</th><th scope="col">Direct</th><th scope="col">Shared WAL</th><th scope="col">S2 Lite 0.60</th><th scope="col">WAL vs S2</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">1 stream, 64 B</th><td>33</td><td>67</td><td>54</td><td>+24.8%</td></tr>
+              <tr><th scope="row">32 streams, 64 B</th><td>317</td><td>646</td><td>965</td><td>-33.0%</td></tr>
+              <tr><th scope="row">32 streams, 4 KiB</th><td>233</td><td>512</td><td>564</td><td>-9.1%</td></tr>
+              <tr><th scope="row">16 streams, 32 × 256 B</th><td>n/a</td><td>11,637</td><td>16,190</td><td>-28.1%</td></tr>
+              <tr><th scope="row">32 streams, 64 B, 50 ms</th><td>n/a</td><td>472</td><td>511</td><td>-7.6%</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="note">All 310,035 records, including warmups and durability checks, matched after 39 forced restarts. These short loopback tests measure the REST APIs. <a href="../docs/s2-benchmark.html">Latency, storage traffic and reproduction</a></p>
+      </div>
+
+      <div class="card" data-perf="snapshots" hidden>
         <h3>96.7% less metadata traffic at 4,096 appends</h3>
         <p class="note">One writer appended 64 bytes at a time to one log through the Rust S3 client. The local HTTP fixture counted root, directory and page bytes in both directions.</p>
         <div class="table-scroll">
