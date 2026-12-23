@@ -4,12 +4,14 @@
 //! preconditions, and an exclusively owned prefix. Direct bucket GET returns
 //! the storage representation; the proxy presents concatenated virtual objects.
 mod gc;
+mod snapshots;
+use snapshots::{DirectoryCache, Head, Root};
 pub mod s3;
 pub mod tier;
 
 use append_core::{
-    digest_hex, manifest_key, plan_append, validate_object_key, validate_request_id, AppendError,
-    AppendInput, AppendPlan, Entry, Manifest, Receipt,
+    digest_hex, manifest_key, validate_object_key, validate_request_id, AppendError, AppendInput,
+    Entry, Manifest, Receipt, PACKED_SEGMENT_PREFIX,
 };
 use axum::{
     body::{to_bytes, Body},
@@ -22,7 +24,7 @@ use axum::{
 use bytes::{Bytes, BytesMut};
 use futures::{
     stream::{self, BoxStream},
-    StreamExt,
+    StreamExt, TryStreamExt,
 };
 use object_store::{
     path::Path, GetOptions, GetRange, GetResult, ObjectStore, PutMode, PutOptions, UpdateVersion,
@@ -205,12 +207,29 @@ pub struct ReadResult {
 pub struct AppendService {
     store: Arc<dyn ObjectStore>,
     config: Config,
+    directories: Arc<DirectoryCache>,
+    flat_manifests: bool,
+}
+
+struct Write<'a> {
+    input: AppendInput,
+    committed: Option<&'a Receipt>,
 }
 
 impl AppendService {
     pub fn new(store: Arc<dyn ObjectStore>, config: Config) -> Result<Self, ProxyError> {
         config.validate()?;
-        Ok(Self { store, config })
+        Ok(Self {
+            store,
+            config,
+            directories: Arc::default(),
+            flat_manifests: false,
+        })
+    }
+    /// Keep writing v1 during rolling upgrades. Existing v2 logs remain paged.
+    pub fn with_flat_manifests(mut self, flat: bool) -> Self {
+        self.flat_manifests = flat;
+        self
     }
     pub fn config(&self) -> &Config {
         &self.config
@@ -225,7 +244,7 @@ impl AppendService {
     fn validate_key(key: &str) -> Result<(), ProxyError> {
         validate_object_key(key).map_err(core_error)
     }
-    async fn load(&self, key: &str) -> Result<Option<Snapshot>, ProxyError> {
+    async fn load(&self, key: &str) -> Result<Option<Head>, ProxyError> {
         let result = match timeout(
             self.config.io_timeout,
             self.store.get(&self.location(&manifest_key(key))),
@@ -253,28 +272,34 @@ impl AppendService {
         if bytes.as_ref() == gc::TOMBSTONE {
             return Err(ProxyError::Retired);
         }
-        let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|_| ProxyError::Corrupt)?;
-        manifest.validate().map_err(|_| ProxyError::Corrupt)?;
-        if manifest.entries.len() > self.config.max_entries
-            || manifest
-                .entries
-                .iter()
-                .any(|e| e.length > self.config.max_append_bytes as u64)
-        {
-            return Err(ProxyError::Corrupt);
-        }
-        // A virtual object's validator refers to the complete pinned manifest.
+        let root = Root::decode(&bytes, &self.config)?;
+        // The root commits to every immutable descendant by digest.
         let etag = format!("\"{}\"", digest_hex(&bytes));
-        Ok(Some(Snapshot {
-            manifest,
+        Ok(Some(Head {
+            root,
             version,
             etag,
         }))
     }
-    pub async fn snapshot(&self, key: &str) -> Result<Snapshot, ProxyError> {
+
+    async fn head(&self, key: &str) -> Result<Head, ProxyError> {
         Self::validate_key(key)?;
         self.load(key).await?.ok_or(ProxyError::NotFound)
     }
+
+    pub async fn snapshot(&self, key: &str) -> Result<Snapshot, ProxyError> {
+        let Head {
+            root,
+            version,
+            etag,
+        } = self.head(key).await?;
+        Ok(Snapshot {
+            manifest: root.materialize(self, None).await?,
+            version,
+            etag,
+        })
+    }
+
     pub async fn append(
         &self,
         key: &str,
@@ -289,187 +314,183 @@ impl AppendService {
         }
         let input = AppendInput::from_bytes(key, request_id, &payload, expected_offset);
         input.validate().map_err(core_error)?;
-        timeout(
-            self.config.append_timeout,
-            self.append_inner(key, payload, &input, None),
+        self.publish(
+            key,
+            payload,
+            &[Write {
+                input,
+                committed: None,
+            }],
         )
         .await
-        .map_err(|_| ProxyError::Unavailable)?
     }
-    async fn archive(
+
+    // Single appends and ordered archive batches share one publication path.
+    // A failed conditional write always causes fresh planning against the store.
+    async fn publish(
         &self,
         key: &str,
         payload: Bytes,
-        expected_offset: Option<u64>,
-        committed: &Receipt,
+        writes: &[Write<'_>],
     ) -> Result<AppendReply, ProxyError> {
-        let input = AppendInput::from_bytes(key, &committed.request_id, &payload, expected_offset);
-        timeout(
-            self.config.append_timeout,
-            self.append_inner(key, payload, &input, Some(committed)),
-        )
+        let segment = match writes {
+            [] => return Err(ProxyError::Corrupt),
+            [write] => write.input.segment.clone(),
+            _ => format!("{PACKED_SEGMENT_PREFIX}{}", digest_hex(&payload)),
+        };
+        timeout(self.config.append_timeout, async {
+            let mut uploaded = false;
+            for attempt in 0..self.config.max_attempts {
+                let result = self
+                    .publish_once(key, &payload, &segment, writes, &mut uploaded)
+                    .await;
+                match result {
+                    Err(ProxyError::Backend) => backoff(attempt).await,
+                    other => return other,
+                }
+            }
+            // A last CAS may have committed despite a lost response. Only
+            // resolve existing receipts here, never issue another write.
+            if let Ok(Some(mut head)) = self.load(key).await {
+                if let Ok(reply) = head.root.plan(self, writes, &segment).await {
+                    if reply.replayed {
+                        return Ok(reply);
+                    }
+                }
+            }
+            Err(ProxyError::Unavailable)
+        })
         .await
         .map_err(|_| ProxyError::Unavailable)?
     }
 
-    async fn append_inner(
+    async fn publish_once(
         &self,
         key: &str,
-        payload: Bytes,
-        input: &AppendInput,
-        committed: Option<&Receipt>,
+        payload: &Bytes,
+        segment: &str,
+        writes: &[Write<'_>],
+        uploaded: &mut bool,
     ) -> Result<AppendReply, ProxyError> {
-        let mut uploaded = false;
-        for attempt in 0..self.config.max_attempts {
-            let snapshot = match self.load(key).await {
-                Ok(snapshot) => snapshot,
-                Err(ProxyError::Backend) => {
-                    backoff(attempt).await;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            let empty = Manifest::default();
-            let current = snapshot.as_ref().map(|s| &s.manifest).unwrap_or(&empty);
-            // Receipt resolution intentionally precedes expected-offset validation.
-            let (manifest, receipt) =
-                match plan_append(current, input, self.config.max_entries).map_err(core_error)? {
-                    AppendPlan::Existing(receipt) => {
-                        check_archive_receipt(committed, &receipt)?;
-                        return Ok(AppendReply {
-                            receipt,
-                            replayed: true,
-                        });
-                    }
-                    AppendPlan::Commit { manifest, receipt } => (manifest, receipt),
-                };
-            check_archive_receipt(committed, &receipt)?;
-            let encoded = serde_json::to_vec(&manifest).map_err(|_| ProxyError::Corrupt)?;
-            if encoded.len() > self.config.max_manifest_bytes {
-                return Err(ProxyError::Full);
+        let (mut root, mode) = match self.load(key).await? {
+            Some(head) => (head.root, PutMode::Update(head.version)),
+            None => (Root::from(Manifest::default()), PutMode::Create),
+        };
+        let reply = root.plan(self, writes, segment).await?;
+        if reply.replayed {
+            return Ok(reply);
+        }
+        let prepared = root.prepare(self)?;
+        let data = async {
+            if !*uploaded {
+                self.put_immutable(segment, payload.clone()).await?;
+                *uploaded = true;
             }
-            if !uploaded {
-                let options = PutOptions {
-                    mode: PutMode::Create,
+            Ok::<_, ProxyError>(())
+        };
+        let uploads: Vec<_> = prepared
+            .objects
+            .iter()
+            .map(|(path, bytes)| self.put_immutable(path, bytes.clone()))
+            .collect();
+        let metadata = stream::iter(uploads)
+            .buffer_unordered(self.config.prefetch)
+            .try_collect::<()>();
+        tokio::try_join!(biased; data, metadata)?;
+        timeout(
+            self.config.io_timeout,
+            self.store.put_opts(
+                &self.location(&manifest_key(key)),
+                prepared.root.into(),
+                PutOptions {
+                    mode,
                     ..Default::default()
-                };
-                match timeout(
-                    self.config.io_timeout,
-                    self.store.put_opts(
-                        &self.location(&input.segment),
-                        payload.clone().into(),
-                        options,
-                    ),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => uploaded = true,
-                    Ok(Err(
-                        object_store::Error::AlreadyExists { .. }
-                        | object_store::Error::Precondition { .. },
-                    )) => {
-                        // A hash-named segment is immutable. Verify existing bytes
-                        // before allowing it into a manifest (including a retry).
-                        let get = timeout(
-                            self.config.io_timeout,
-                            self.store.get(&self.location(&input.segment)),
-                        )
-                        .await;
-                        let existing = match get {
-                            Ok(Ok(value)) => value,
-                            _ => {
-                                backoff(attempt).await;
-                                continue;
-                            }
-                        };
-                        let bytes = timeout(
-                            self.config.io_timeout,
-                            read_bounded(existing, self.config.max_append_bytes),
-                        )
-                        .await
-                        .map_err(|_| ProxyError::Unavailable)??;
-                        if bytes.len() as u64 != input.length || digest_hex(&bytes) != input.sha256
-                        {
-                            return Err(ProxyError::Corrupt);
-                        }
-                        uploaded = true;
-                    }
-                    _ => {
-                        backoff(attempt).await;
-                        continue;
-                    }
-                }
-            }
-            let mode = snapshot
-                .map(|s| PutMode::Update(s.version))
-                .unwrap_or(PutMode::Create);
-            let options = PutOptions {
-                mode,
-                ..Default::default()
-            };
-            match timeout(
-                self.config.io_timeout,
-                self.store.put_opts(
-                    &self.location(&manifest_key(key)),
-                    Bytes::from(encoded).into(),
-                    options,
-                ),
-            )
-            .await
-            {
-                Ok(Ok(_)) => {
-                    return Ok(AppendReply {
-                        receipt,
-                        replayed: false,
-                    })
-                }
-                // All uncertain outcomes resolve from durable state on retry.
-                // Persistent auth/config failures eventually become a bounded 503.
-                _ => {
-                    backoff(attempt).await;
-                }
-            }
-        }
-        // Final resolution allows the last attempted CAS to have committed even
-        // when its response was lost. Never issue a new append after this point.
-        if let Ok(Some(snapshot)) = self.load(key).await {
-            if let Ok(AppendPlan::Existing(receipt)) =
-                plan_append(&snapshot.manifest, input, self.config.max_entries)
-            {
-                check_archive_receipt(committed, &receipt)?;
-                return Ok(AppendReply {
-                    receipt,
-                    replayed: true,
-                });
-            }
-        }
-        Err(ProxyError::Unavailable)
+                },
+            ),
+        )
+        .await
+        .map_err(|_| ProxyError::Backend)?
+        .map_err(|_| ProxyError::Backend)?;
+        Ok(reply)
     }
+
+    async fn put_immutable(&self, path: &str, bytes: Bytes) -> Result<(), ProxyError> {
+        let path = self.location(path);
+        let options = PutOptions {
+            mode: PutMode::Create,
+            ..Default::default()
+        };
+        match timeout(
+            self.config.io_timeout,
+            self.store.put_opts(&path, bytes.clone().into(), options),
+        )
+        .await
+        {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(
+                object_store::Error::AlreadyExists { .. }
+                | object_store::Error::Precondition { .. },
+            )) => {
+                // Another writer may have sealed exactly the same prefix.
+                // Never publish an existing immutable object on name alone.
+                let existing = timeout(self.config.io_timeout, async {
+                    let object = self
+                        .store
+                        .get(&path)
+                        .await
+                        .map_err(|_| ProxyError::Backend)?;
+                    read_bounded(object, bytes.len()).await
+                })
+                .await
+                .map_err(|_| ProxyError::Backend)??;
+                if existing != bytes {
+                    return Err(ProxyError::Corrupt);
+                }
+                Ok(())
+            }
+            _ => Err(ProxyError::Backend),
+        }
+    }
+
     pub async fn read(
         &self,
         key: &str,
         range_header: Option<&str>,
     ) -> Result<ReadResult, ProxyError> {
-        let snapshot = self.snapshot(key).await?;
-        self.read_snapshot(snapshot, range_header)
+        self.read_head(self.head(key).await?, range_header).await
     }
+
+    async fn read_head(&self, head: Head, range: Option<&str>) -> Result<ReadResult, ProxyError> {
+        let length = head.root.length;
+        let selection = parse_range(range, length)?;
+        let entries = head.root.entries(self, selection, None).await?;
+        self.read_entries(length, entries, head.etag, range)
+    }
+
     pub fn read_snapshot(
         &self,
         snapshot: Snapshot,
         range_header: Option<&str>,
     ) -> Result<ReadResult, ProxyError> {
-        self.read_manifest(snapshot.manifest, snapshot.etag, range_header)
+        self.read_entries(
+            snapshot.manifest.length,
+            snapshot.manifest.entries,
+            snapshot.etag,
+            range_header,
+        )
     }
 
-    fn read_manifest(
+    fn read_entries(
         &self,
-        manifest: Manifest,
+        length: u64,
+        entries: Vec<Entry>,
         etag: String,
         range_header: Option<&str>,
     ) -> Result<ReadResult, ProxyError> {
         let service = self.clone();
-        read_manifest(
-            manifest,
+        read_entries(
+            length,
+            entries,
             etag,
             range_header,
             &self.config,
@@ -507,20 +528,14 @@ impl AppendService {
     }
 }
 
-fn check_archive_receipt(expected: Option<&Receipt>, actual: &Receipt) -> Result<(), ProxyError> {
-    if expected.is_some_and(|receipt| receipt != actual) {
-        return Err(ProxyError::Corrupt);
-    }
-    Ok(())
-}
-
 fn manifest_etag(manifest: &Manifest) -> Result<String, ProxyError> {
     let encoded = serde_json::to_vec(manifest).map_err(|_| ProxyError::Corrupt)?;
     Ok(format!("\"{}\"", digest_hex(&encoded)))
 }
 
-fn read_manifest<F, Fetch>(
-    manifest: Manifest,
+fn read_entries<F, Fetch>(
+    full_length: u64,
+    entries: Vec<Entry>,
     etag: String,
     range_header: Option<&str>,
     config: &Config,
@@ -530,11 +545,9 @@ where
     F: Fn(u64, Entry) -> Fetch + Send + 'static,
     Fetch: Future<Output = Result<Bytes, ProxyError>> + Send + 'static,
 {
-    let full_length = manifest.length;
     let range = parse_range(range_header, full_length)?;
     let partial = range_header.is_some();
-    let selected: Vec<_> = manifest
-        .entries
+    let selected: Vec<_> = entries
         .into_iter()
         .enumerate()
         .filter_map(|(index, entry)| {
@@ -705,30 +718,37 @@ impl Backend {
         }
     }
 
-    async fn manifest(&self, key: &str) -> Result<(Manifest, String), ProxyError> {
+    async fn pin(&self, key: &str) -> Result<Pinned<'_>, ProxyError> {
         match self {
-            Self::Direct(service) => {
-                let snapshot = service.snapshot(key).await?;
-                Ok((snapshot.manifest, snapshot.etag))
-            }
+            Self::Direct(service) => Ok(Pinned::Direct(service, service.head(key).await?)),
             Self::Tiered(service) => {
                 let manifest = service.snapshot(key).await?;
                 let etag = manifest_etag(&manifest)?;
-                Ok((manifest, etag))
+                Ok(Pinned::Tiered(service, manifest, etag))
             }
         }
     }
+}
 
-    fn read(
-        &self,
-        key: &str,
-        manifest: Manifest,
-        etag: String,
-        range: Option<&str>,
-    ) -> Result<ReadResult, ProxyError> {
+// Inspect validators and HEAD without fetching archived pages. GET uses the
+// same pinned root even if another writer commits during page selection.
+enum Pinned<'a> {
+    Direct(&'a AppendService, Head),
+    Tiered(&'a tier::Tier, Manifest, String),
+}
+
+impl Pinned<'_> {
+    fn metadata(&self) -> (u64, &str) {
         match self {
-            Self::Direct(service) => service.read_manifest(manifest, etag, range),
-            Self::Tiered(service) => service.read_manifest(key, manifest, range),
+            Self::Direct(_, head) => (head.root.length, &head.etag),
+            Self::Tiered(_, manifest, tag) => (manifest.length, tag),
+        }
+    }
+
+    async fn read(self, key: &str, range: Option<&str>) -> Result<ReadResult, ProxyError> {
+        match self {
+            Self::Direct(service, head) => service.read_head(head, range).await,
+            Self::Tiered(service, manifest, _) => service.read_manifest(key, manifest, range),
         }
     }
 }
@@ -929,7 +949,8 @@ async fn object_request(
         };
         return Ok((status, Json(result)).into_response());
     }
-    let (manifest, etag) = state.backend.manifest(&key).await?;
+    let pinned = state.backend.pin(&key).await?;
+    let (length, etag) = pinned.metadata();
     if parts
         .headers
         .get(header::IF_NONE_MATCH)
@@ -943,24 +964,30 @@ async fn object_request(
         let mut response = StatusCode::NOT_MODIFIED.into_response();
         response.headers_mut().insert(
             header::ETAG,
-            HeaderValue::from_str(&etag).expect("digest etag"),
+            HeaderValue::from_str(etag).expect("digest etag"),
         );
         return Ok(response);
     }
     // HEAD ignores Range as required for a full representation's metadata.
-    let range_header = if parts.method == Method::HEAD {
-        None
+    let read = if parts.method == Method::HEAD {
+        ReadResult {
+            full_length: length,
+            range: 0..length,
+            partial: false,
+            etag: etag.to_owned(),
+            stream: stream::empty().boxed(),
+        }
     } else {
-        parts
+        let range = parts
             .headers
             .get(header::RANGE)
             .map(|v| {
                 v.to_str()
                     .map_err(|_| ProxyError::Invalid("invalid Range header".into()))
             })
-            .transpose()?
+            .transpose()?;
+        pinned.read(&key, range).await?
     };
-    let read = state.backend.read(&key, manifest, etag, range_header)?;
     let status = if read.partial {
         StatusCode::PARTIAL_CONTENT
     } else {

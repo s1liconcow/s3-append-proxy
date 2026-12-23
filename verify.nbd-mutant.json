@@ -25,6 +25,8 @@
     "crates/s3-proxy-client/src/append.rs",
     "crates/s3-proxy-client/src/lib.rs",
     "crates/append-core/src/lib.rs",
+    "crates/append-proxy/src/gc.rs",
+    "crates/append-proxy/src/snapshots.rs",
     "crates/append-proxy/src/lib.rs"
   ],
   "contract_files": [

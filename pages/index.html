@@ -103,7 +103,7 @@
     <section class="section" id="protocol" aria-labelledby="protocol-title">
       <p class="num">02</p>
       <h2 id="protocol-title">How one append commits</h2>
-      <p class="lede">The bucket holds one mutable manifest and immutable payload segments per virtual object. There is no correctness-critical lock in the proxy: separate proxy processes serialize through the backend's single-key compare-and-swap. Step through four scenarios.</p>
+      <p class="lede">A single conditional write publishes the new root. It points to immutable payloads and, once a log passes 64 entries, sealed pages of older receipts. Independent proxies use the same storage precondition to agree on the order of commits.</p>
       <div class="tabs" id="scen-tabs" role="group" aria-label="Scenario"></div>
       <div class="card stepper">
         <div class="lanes" id="lanes"></div>
@@ -124,7 +124,7 @@
       </div>
       <div class="status-grid">
         <div class="card small"><code>201 Created</code><p>A new append committed. The receipt carries offset, length, generation and total length.</p></div>
-        <div class="card small"><code>200 OK</code><p>A retry resolved to its original receipt. Costs one manifest GET.</p></div>
+        <div class="card small"><code>200 OK</code><p>A retry returned its original receipt. Recent receipts take one root GET. Older receipts can require page reads.</p></div>
         <div class="card small"><code>409 Conflict</code><p>Expected offset is stale, or an idempotency key was reused for a different intent.</p></div>
         <div class="card small"><code>503 / 507 / 408</code><p>Outcome unknown or overloaded (retry same intent); local staging full; request body stalled.</p></div>
       </div>
@@ -160,7 +160,7 @@
             <div class="bytes" id="pg-bytes"></div>
           </div>
           <div class="card">
-            <p class="meta caps">Manifest (one mutable object in the bucket)</p>
+            <p class="meta caps">Committed entries in logical order</p>
             <div class="table-scroll">
               <table class="data mono-table">
                 <thead><tr><th scope="col">gen</th><th scope="col">offset</th><th scope="col">len</th><th scope="col">request id</th><th scope="col">intent</th><th scope="col">segment</th></tr></thead>
@@ -182,7 +182,7 @@
         <dl class="facts" id="mode-facts"></dl>
       </div>
       <div class="three">
-        <div class="card small"><h3>Drain batching</h3><p>A shard drains consecutive pending appends for one object as a single S3 payload PUT plus one conditional manifest PUT, up to 64 records or 8 MiB by default. Each record keeps its own receipt, offset and checksum.</p></div>
+        <div class="card small"><h3>Drain batching</h3><p>A shard packs up to 64 records or 8 MiB by default into one S3 payload PUT. Any new metadata pages upload alongside it before the root commits. Each record keeps its own receipt, offset and checksum.</p></div>
         <div class="card small"><h3>Backpressure</h3><p><code>--local-state-bytes</code> (64 MiB default) budgets manifests and undrained payloads per shard. When an append would exceed it the proxy returns HTTP 507 until the drain frees space.</p></div>
         <div class="card small"><h3>Safe eviction</h3><p>The archive verifies the committed SHA-256, checks the archived receipt against offset and generation, and evicts staged bytes only after the archival watermark commits. A pinned read can find a record in either tier.</p></div>
       </div>
@@ -283,10 +283,27 @@
     <section class="section" id="numbers" aria-labelledby="numbers-title">
       <p class="num">06</p>
       <h2 id="numbers-title">Measured results</h2>
-      <p class="lede">All figures come from the repo's retained evidence. They are small, specific runs: useful for shape, not as capacity planning numbers.</p>
+      <p class="lede">Choose a workload to see its measurements and test conditions.</p>
       <div class="tabs" id="perf-tabs" role="group" aria-label="Dataset"></div>
 
-      <div class="card" data-perf="cf">
+      <div class="card" data-perf="snapshots">
+        <h3>96.7% less metadata traffic at 4,096 appends</h3>
+        <p class="note">One writer appended 64 bytes at a time to one log through the Rust S3 client. The local HTTP fixture counted root, directory and page bytes in both directions.</p>
+        <div class="table-scroll">
+          <table class="data num-table">
+            <thead><tr><th scope="col">Appends</th><th scope="col">Flat manifest</th><th scope="col">Paged manifest</th><th scope="col">Saved</th><th scope="col">Extra requests</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">64</th><td>1.44 MiB</td><td>1.44 MiB</td><td>0.0%</td><td>+0</td></tr>
+              <tr><th scope="row">512</th><td>92.56 MiB</td><td>14.78 MiB</td><td>84.0%</td><td>+7</td></tr>
+              <tr><th scope="row">2,048</th><td>1,484.41 MiB</td><td>97.37 MiB</td><td>93.4%</td><td>+31</td></tr>
+              <tr><th scope="row">4,096</th><td>5,949.51 MiB</td><td>195.56 MiB</td><td>96.7%</td><td>+65</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="note">At 4,096 appends, 63 page writes, one directory write and one directory read added 0.53% more requests. The test checked every byte after reopening the log. <a href="../docs/snapshot-benchmark.html">Method and raw counters</a></p>
+      </div>
+
+      <div class="card" data-perf="cf" hidden>
         <div class="row between wrap-row">
           <div>
             <h3>Append vs PUT on Cloudflare R2</h3>
@@ -354,7 +371,7 @@
           <table class="data kv">
             <tbody>
               <tr><td>Payload per append</td><td>8 MiB</td></tr>
-              <tr><td>Encoded manifest</td><td>4 MiB</td></tr>
+              <tr><td>Per metadata object</td><td>4 MiB</td></tr>
               <tr><td>Committed appends per object</td><td>4,096</td></tr>
               <tr><td>Idempotency-Key</td><td>1–128 visible ASCII</td></tr>
               <tr><td>Object name</td><td>1–1,024 bytes</td></tr>
@@ -369,10 +386,10 @@
           </table>
         </div>
         <div class="stack-col">
-          <div class="card small"><h3>Manifest grows with every append</h3><p>The v1 manifest is read, validated and rewritten on each commit, so metadata work is O(committed appends). Rotate to a new object before the 4,096-entry or 4 MiB cap. Matching receipts stay resolvable at capacity.</p></div>
+          <div class="card small"><h3>Paged S3 manifests</h3><p>The root holds up to 64 recent entries. Each directory indexes 2,048 earlier records. Set <code>--max-entries</code> up to 100,000 for direct S3. Local shards retain full manifests. Use <code>--flat-manifests</code> during rolling upgrades until every reader supports v2.</p></div>
           <div class="card small"><h3>One hot object, one CAS</h3><p>Appends to a single key serialize at the manifest compare-and-swap. Spread load across keys, or batch with the local tier's drain.</p></div>
-          <div class="card small"><h3>No GC, compaction or delete yet</h3><p>Upload orphans are retained: age alone cannot prove a segment is unreferenced while a stalled writer or old snapshot exists. Redis and Kafka journals and NBD history also stay in the backend.</p></div>
-          <div class="card small"><h3>Own the prefix</h3><p>External overwrites, deletes or lifecycle expiry on manifests and segments break the guarantees. Range reads fetch each intersecting segment whole to verify it.</p></div>
+          <div class="card small"><h3>Offline collection</h3><p><code>--collect-segments</code> traces the complete snapshot tree and reports orphaned metadata and payloads. Stop all users of the prefix before adding <code>--apply-offline</code> to delete those objects.</p></div>
+          <div class="card small"><h3>Own the prefix</h3><p>External overwrites, deletes or lifecycle expiry on roots, snapshots and segments break the guarantees. Range reads fetch each intersecting segment whole to verify it.</p></div>
         </div>
       </div>
     </section>

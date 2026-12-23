@@ -1,0 +1,79 @@
+{
+  "workload": "One direct S3 object, one sequential writer, 64-byte payloads, 4096 appends per layout",
+  "measurement": "Cumulative HTTP body bytes of root, directory and page GETs and PUTs at the S3 wire fixture. Request counts include payload operations. Excludes the subsequent cold read and receipt audit.",
+  "command": "cargo test --release --locked -p append-proxy --test s3_wire compare_manifest_transfer -- --ignored --nocapture",
+  "wire": [
+    {
+      "all_requests": 192,
+      "appends": 64,
+      "flat": true,
+      "read_bytes": 745620,
+      "snapshot_gets": 0,
+      "snapshot_puts": 0,
+      "write_bytes": 769261
+    },
+    {
+      "all_requests": 1536,
+      "appends": 512,
+      "flat": true,
+      "read_bytes": 48432288,
+      "snapshot_gets": 0,
+      "snapshot_puts": 0,
+      "write_bytes": 48622010
+    },
+    {
+      "all_requests": 6144,
+      "appends": 2048,
+      "flat": true,
+      "read_bytes": 777877291,
+      "snapshot_gets": 0,
+      "snapshot_puts": 0,
+      "write_bytes": 778638404
+    },
+    {
+      "all_requests": 12288,
+      "appends": 4096,
+      "flat": true,
+      "read_bytes": 3118492459,
+      "snapshot_gets": 0,
+      "snapshot_puts": 0,
+      "write_bytes": 3120017476
+    },
+    {
+      "all_requests": 192,
+      "appends": 64,
+      "flat": false,
+      "read_bytes": 745620,
+      "snapshot_gets": 0,
+      "snapshot_puts": 0,
+      "write_bytes": 769261
+    },
+    {
+      "all_requests": 1543,
+      "appends": 512,
+      "flat": false,
+      "read_bytes": 7651710,
+      "snapshot_gets": 0,
+      "snapshot_puts": 7,
+      "write_bytes": 7847203
+    },
+    {
+      "all_requests": 6175,
+      "appends": 2048,
+      "flat": false,
+      "read_bytes": 50657788,
+      "snapshot_gets": 0,
+      "snapshot_puts": 31,
+      "write_bytes": 51444098
+    },
+    {
+      "all_requests": 12353,
+      "appends": 4096,
+      "flat": false,
+      "read_bytes": 101756790,
+      "snapshot_gets": 1,
+      "snapshot_puts": 64,
+      "write_bytes": 103307200
+    }
+  ]
+}

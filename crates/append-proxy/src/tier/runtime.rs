@@ -4,7 +4,7 @@ use super::{
     Command, DrainRecord, Limits,
 };
 use crate::{
-    authenticate, manifest_etag, read_manifest, AppendReply, AppendService, Config, ProxyError,
+    authenticate, manifest_etag, read_entries, AppendReply, AppendService, Config, ProxyError,
     ReadResult,
 };
 use anyhow::{anyhow, ensure, Context, Result};
@@ -382,7 +382,7 @@ impl Tier {
         // A separate archive collector may already have retired a drained
         // object before the local confirmation committed.
         let require_archived = match &self.archive {
-            Some(archive) => !matches!(archive.snapshot(key).await, Err(ProxyError::Retired)),
+            Some(archive) => !matches!(archive.head(key).await, Err(ProxyError::Retired)),
             None => false,
         };
         self.group(key)
@@ -421,11 +421,13 @@ impl Tier {
         let group = self.group(key).clone();
         let key = Arc::<str>::from(key);
         let archive = self.archive.clone();
-        let archived_snapshot = Arc::new(Mutex::new(None::<Manifest>));
+        let selection = crate::parse_range(range, manifest.length)?;
+        let archived_snapshot = Arc::new(Mutex::new(None::<(u64, Vec<append_core::Entry>)>));
         let io_timeout = self.config.io_timeout;
         let etag = manifest_etag(&manifest)?;
-        read_manifest(
-            manifest,
+        read_entries(
+            manifest.length,
+            manifest.entries,
             etag,
             range,
             &self.config,
@@ -434,6 +436,7 @@ impl Tier {
                 let group = group.clone();
                 let archive = archive.clone();
                 let archived_snapshot = archived_snapshot.clone();
+                let selection = selection.clone();
                 async move {
                     let local = group
                         .ask(io_timeout, |reply| {
@@ -450,19 +453,21 @@ impl Tier {
                                 entry
                             } else {
                                 let mut cached = archived_snapshot.lock().await;
-                                if cached
-                                    .as_ref()
-                                    .is_none_or(|manifest| manifest.generation < generation)
-                                {
-                                    *cached = Some(archive.snapshot(&key).await?.manifest);
+                                if cached.as_ref().is_none_or(|(last, _)| *last < generation) {
+                                    let root = archive.head(&key).await?.root;
+                                    let last = root.generation;
+                                    let entries = root.entries(&archive, selection, None).await?;
+                                    *cached = Some((last, entries));
                                 }
-                                let stored = cached
-                                    .as_ref()
-                                    .and_then(|manifest| {
-                                        manifest.entries.get(generation as usize - 1)
-                                    })
-                                    .ok_or(ProxyError::Corrupt)?;
-                                if stored.request_id != entry.request_id
+                                // A range may skip entire old metadata pages. Look up
+                                // by absolute byte position in the selected window.
+                                let (last, entries) = cached.as_ref().ok_or(ProxyError::Corrupt)?;
+                                let index = entries
+                                    .binary_search_by_key(&entry.offset, |e| e.offset)
+                                    .map_err(|_| ProxyError::Corrupt)?;
+                                let stored = &entries[index];
+                                if *last < generation
+                                    || stored.request_id != entry.request_id
                                     || stored.length != entry.length
                                     || stored.offset != entry.offset
                                     || stored.expected_offset != entry.expected_offset

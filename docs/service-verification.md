@@ -20,6 +20,15 @@ The workload varies objects, payloads, ranges, router selection, and the orderin
 - `append.service.durable` decodes the actual bytes written at the S3 connector. Every manifest publication must extend its previous prefix by one entry with the correct intent and a previously written immutable segment. The checker uses independent format and receipt types. Published effects account for truly committed but unacknowledged appends.
 - `require_terminal: true` requires each clean run to check a complete history. A step cap, dead end, virtual time limit, or a 50,000-state search budget without a verdict prevents a clean result. Each completed run is replayed in a fresh process. A retained full trace shows invocations, response headers and body bytes, cancellations, timed storage actions, storage publications, and any valid serialization.
 
+## Snapshot coverage
+
+The scheduled service contract caps each object at three appends and exercises the common commit path with v1 roots. Separate tests cover the v2 layout.
+
+- [S3 wire tests](../crates/append-proxy/tests/s3_wire.rs) force snapshot upload failure, concurrent writers sealing one prefix, a lost root response and cold retry. They count historical reads to check that tail requests skip sealed pages.
+- [Service tests](../crates/append-proxy/tests/snapshots.rs) migrate a legacy log, replay every original receipt at capacity, read across page boundaries, damage a page and a lookup filter, and exercise retirement and the offline sweep.
+- [Packed archive tests](../crates/append-proxy/src/tier/archive.rs) cross a directory boundary, retry with changed batch boundaries, check cold receipts and remove a directory after caching it. Offline collection must still catch the missing object.
+- [RustFS integration](../scripts/rustfs-client-test.py) alternates 129 writes between two processes and verifies the bytes and an old receipt through a freshly started proxy.
+
 ## Run locally
 
 ```bash

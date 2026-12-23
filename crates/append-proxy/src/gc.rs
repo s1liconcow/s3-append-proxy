@@ -1,6 +1,6 @@
-//! Reclaim immutable payloads during exclusive archive maintenance.
+//! Reclaim immutable payloads and metadata during exclusive archive maintenance.
 use crate::{read_bounded, AppendService, ProxyError};
-use append_core::{manifest_key, Manifest};
+use append_core::{manifest_key, valid_digest as digest};
 use bytes::Bytes;
 use futures::TryStreamExt;
 use object_store::{path::Path, Error, PutMode, PutOptions};
@@ -16,6 +16,9 @@ pub struct Collection {
     pub orphan_segments: u64,
     pub orphan_bytes: u64,
     pub deleted_segments: u64,
+    pub orphan_snapshots: u64,
+    pub orphan_snapshot_bytes: u64,
+    pub deleted_snapshots: u64,
 }
 
 impl AppendService {
@@ -71,8 +74,8 @@ impl AppendService {
                 report.retired_objects += 1;
                 continue;
             }
-            let manifest: Manifest = serde_json::from_slice(&bytes)?;
-            manifest.validate()?;
+            let root = crate::Root::decode(&bytes, &self.config)?;
+            let manifest = root.materialize(self, Some(&mut live)).await?;
             report.manifests += 1;
             for entry in &manifest.entries {
                 let path = entry
@@ -95,15 +98,26 @@ impl AppendService {
                 report.deleted_segments += 1;
             }
         }
+        let snapshots = self.location("snapshots");
+        let mut listed = self.store.list(Some(&snapshots));
+        while let Some(meta) = listed.try_next().await? {
+            let Some(mut parts) = meta.location.prefix_match(&snapshots) else {
+                continue;
+            };
+            if live.contains(&meta.location)
+                || !matches!((parts.next(),parts.next()), (Some(id),None) if digest(id.as_ref()))
+            {
+                continue;
+            }
+            report.orphan_snapshots += 1;
+            report.orphan_snapshot_bytes += meta.size;
+            if apply {
+                self.store.delete(&meta.location).await?;
+                report.deleted_snapshots += 1;
+            }
+        }
         Ok(report)
     }
-}
-
-fn digest(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn managed_segment(root: &Path, path: &Path) -> bool {

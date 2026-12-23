@@ -45,6 +45,18 @@ pub struct Entry {
 pub const PACKED_SEGMENT_PREFIX: &str = "segments/packed/";
 
 impl Entry {
+    /// Build a descriptor from a validated input and its planned commit.
+    pub fn from_commit(input: &AppendInput, receipt: &Receipt) -> Self {
+        Self {
+            request_id: input.request_id.clone(),
+            offset: receipt.offset,
+            length: input.length,
+            sha256: input.sha256.clone(),
+            segment: input.segment.clone(),
+            expected_offset: input.expected_offset,
+        }
+    }
+
     fn receipt(&self, generation: u64) -> Receipt {
         Receipt {
             request_id: self.request_id.clone(),
@@ -167,7 +179,7 @@ pub fn validate_object_key(key: &str) -> Result<(), AppendError> {
     Ok(())
 }
 
-fn valid_digest(s: &str) -> bool {
+pub fn valid_digest(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
@@ -188,6 +200,54 @@ fn validate_segment(s: &str) -> Result<(), AppendError> {
     Ok(())
 }
 
+/// Validate a contiguous slice of a log, retaining absolute offsets.
+/// A caller combining slices must also enforce request ID uniqueness across slices.
+pub fn validate_entries(entries: &[Entry], start: u64, end: u64) -> Result<(), AppendError> {
+    let mut next = start;
+    let mut seen = BTreeSet::new();
+    for entry in entries {
+        validate_request_id(&entry.request_id)?;
+        validate_segment(&entry.segment)?;
+        if entry.segment.starts_with(PACKED_SEGMENT_PREFIX) && entry.packed_segment().is_none() {
+            return Err(AppendError::Invalid(
+                "invalid packed segment interval".into(),
+            ));
+        }
+        if entry.length == 0 || !valid_digest(&entry.sha256) {
+            return Err(AppendError::Invalid(
+                "invalid segment length or digest".into(),
+            ));
+        }
+        if !seen.insert(&entry.request_id) {
+            return Err(AppendError::Invalid(
+                "duplicate committed request ID".into(),
+            ));
+        }
+        if entry.offset != next {
+            return Err(AppendError::Invalid(
+                "manifest offsets are not contiguous".into(),
+            ));
+        }
+        if entry
+            .expected_offset
+            .is_some_and(|offset| offset != entry.offset)
+        {
+            return Err(AppendError::Invalid(
+                "committed offset differs from append precondition".into(),
+            ));
+        }
+        next = next
+            .checked_add(entry.length)
+            .ok_or(AppendError::Overflow)?;
+    }
+    if next != end {
+        return Err(AppendError::Invalid(
+            "manifest length differs from its segments".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl Manifest {
     pub fn validate(&self) -> Result<(), AppendError> {
         if self.format != FORMAT_VERSION {
@@ -198,50 +258,7 @@ impl Manifest {
                 "generation does not match append count".into(),
             ));
         }
-        let mut next = 0u64;
-        let mut seen = BTreeSet::new();
-        for entry in &self.entries {
-            validate_request_id(&entry.request_id)?;
-            validate_segment(&entry.segment)?;
-            if entry.segment.starts_with(PACKED_SEGMENT_PREFIX) && entry.packed_segment().is_none()
-            {
-                return Err(AppendError::Invalid(
-                    "invalid packed segment interval".into(),
-                ));
-            }
-            if entry.length == 0 || !valid_digest(&entry.sha256) {
-                return Err(AppendError::Invalid(
-                    "invalid segment length or digest".into(),
-                ));
-            }
-            if !seen.insert(&entry.request_id) {
-                return Err(AppendError::Invalid(
-                    "duplicate committed request ID".into(),
-                ));
-            }
-            if entry.offset != next {
-                return Err(AppendError::Invalid(
-                    "manifest offsets are not contiguous".into(),
-                ));
-            }
-            if entry
-                .expected_offset
-                .is_some_and(|offset| offset != entry.offset)
-            {
-                return Err(AppendError::Invalid(
-                    "committed offset differs from append precondition".into(),
-                ));
-            }
-            next = next
-                .checked_add(entry.length)
-                .ok_or(AppendError::Overflow)?;
-        }
-        if next != self.length {
-            return Err(AppendError::Invalid(
-                "manifest length differs from its segments".into(),
-            ));
-        }
-        Ok(())
+        validate_entries(&self.entries, 0, self.length)
     }
 
     pub fn receipt(&self, index: usize) -> Receipt {
@@ -272,14 +289,7 @@ pub fn plan_append(
         ReceiptPlan::Commit(receipt) => receipt,
     };
     let mut manifest = current.clone();
-    manifest.entries.push(Entry {
-        request_id: input.request_id.clone(),
-        offset: receipt.offset,
-        length: input.length,
-        sha256: input.sha256.clone(),
-        segment: input.segment.clone(),
-        expected_offset: input.expected_offset,
-    });
+    manifest.entries.push(Entry::from_commit(input, &receipt));
     manifest.length = receipt.total_length;
     manifest.generation = receipt.generation;
     Ok(AppendPlan::Commit { manifest, receipt })

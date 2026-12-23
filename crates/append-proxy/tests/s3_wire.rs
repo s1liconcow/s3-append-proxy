@@ -33,6 +33,11 @@ struct WireState {
     update_conditions: AtomicUsize,
     rejected_conditions: AtomicUsize,
     signed_requests: AtomicUsize,
+    metadata_read: AtomicU64,
+    metadata_written: AtomicU64,
+    snapshot_gets: AtomicUsize,
+    snapshot_puts: AtomicUsize,
+    reject_snapshot_writes: AtomicBool,
     offline: AtomicBool,
     reject_manifest_writes: AtomicBool,
     fail_after_manifest_commit: AtomicBool,
@@ -62,7 +67,12 @@ async fn wire(State(state): State<Arc<WireState>>, request: Request) -> Response
     if !key.starts_with("/test-bucket/") {
         return xml(StatusCode::NOT_FOUND, "NoSuchBucket");
     }
+    let snapshot = key.contains("/snapshots/");
+    let metadata = snapshot || key.ends_with("/manifest.json");
     if parts.method == Method::PUT {
+        if snapshot && state.reject_snapshot_writes.load(Ordering::Relaxed) {
+            return xml(StatusCode::SERVICE_UNAVAILABLE, "InternalError");
+        }
         if key.ends_with("/manifest.json") && state.reject_manifest_writes.load(Ordering::Relaxed) {
             return xml(StatusCode::SERVICE_UNAVAILABLE, "InternalError");
         }
@@ -70,6 +80,14 @@ async fn wire(State(state): State<Arc<WireState>>, request: Request) -> Response
             Ok(bytes) => bytes,
             Err(_) => return xml(StatusCode::PAYLOAD_TOO_LARGE, "EntityTooLarge"),
         };
+        if metadata {
+            state
+                .metadata_written
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        }
+        if snapshot {
+            state.snapshot_puts.fetch_add(1, Ordering::Relaxed);
+        }
         let mut objects = state.objects.lock().await;
         let current = objects.get(&key);
         let accepted = if let Some(condition) = parts.headers.get(header::IF_NONE_MATCH) {
@@ -117,6 +135,9 @@ async fn wire(State(state): State<Arc<WireState>>, request: Request) -> Response
         {
             return xml(StatusCode::SERVICE_UNAVAILABLE, "InternalError");
         }
+        if snapshot {
+            state.snapshot_gets.fetch_add(1, Ordering::Relaxed);
+        }
         let objects = state.objects.lock().await;
         let response = match objects.get(&key) {
             Some((bytes, etag)) => {
@@ -142,6 +163,11 @@ async fn wire(State(state): State<Arc<WireState>>, request: Request) -> Response
                     HeaderValue::from_str(&slice.len().to_string()).unwrap(),
                 );
                 if parts.method != Method::HEAD {
+                    if metadata {
+                        state
+                            .metadata_read
+                            .fetch_add(slice.len() as u64, Ordering::Relaxed);
+                    }
                     *response.body_mut() = Body::from(slice);
                 }
                 response
@@ -1010,4 +1036,133 @@ async fn drain_packs_backlog_with_bounded_writes_and_preserves_receipts() {
         stream.try_collect::<Vec<_>>().await.unwrap().concat(),
         [&actual[2..], b"iijj"].concat()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn rollover_survives_failed_snapshot_put_competing_cas_and_lost_reply() {
+    use append_proxy::ProxyError;
+
+    let fixture = Fixture::start().await;
+    let state = &fixture.state;
+    let config = Config {
+        max_attempts: 1,
+        ..Config::default()
+    };
+    let writer = fixture.service(config);
+    let key = "shared/log";
+    let payload = Bytes::from_static(b"x");
+    for i in 0..64 {
+        writer
+            .append(key, &format!("id-{i}"), payload.clone(), Some(i))
+            .await
+            .unwrap();
+    }
+    let before = writer.snapshot(key).await.unwrap();
+    state.reject_snapshot_writes.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        writer.append(key, "next", payload.clone(), None).await,
+        Err(ProxyError::Unavailable)
+    ));
+    assert_eq!(writer.snapshot(key).await.unwrap().etag, before.etag);
+    state.reject_snapshot_writes.store(false, Ordering::Relaxed);
+
+    // Both writers seal the identical prefix. The loser must verify that
+    // immutable object, re-read the root and re-plan its blind append.
+    let a = fixture.service(Config::default());
+    let b = fixture.service(Config::default());
+    *state.read_gate.lock().await = Some(Arc::new(Barrier::new(2)));
+    state.gated_reads_remaining.store(2, Ordering::SeqCst);
+    state
+        .fail_after_manifest_commit
+        .store(true, Ordering::Relaxed);
+    let (first, second) = tokio::join!(
+        a.append(key, "next", payload.clone(), None),
+        b.append(key, "other", Bytes::from_static(b"y"), None),
+    );
+    let first = first.unwrap();
+    let second = second.unwrap();
+    assert_ne!(first.receipt.offset, second.receipt.offset);
+    assert!(first.replayed || second.replayed);
+    assert!(state.rejected_conditions.load(Ordering::Relaxed) >= 2);
+    let cold = fixture.service(Config::default());
+    assert_eq!(cold.snapshot(key).await.unwrap().manifest.generation, 66);
+    let replay = cold
+        .append(key, "id-0", payload.clone(), Some(0))
+        .await
+        .unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.receipt.generation, 1);
+    assert_eq!(replay.receipt.total_length, 1);
+    let gets = state.snapshot_gets.load(Ordering::Relaxed);
+    let tail = read(&cold, Some("bytes=-2")).await;
+    assert_eq!(tail[(first.receipt.offset - 64) as usize], b'x');
+    assert_eq!(tail[(second.receipt.offset - 64) as usize], b'y');
+    assert_eq!(state.snapshot_gets.load(Ordering::Relaxed), gets);
+    assert_eq!(
+        read(&cold, Some("bytes=63-65")).await,
+        [b"x".as_slice(), &tail].concat()
+    );
+    assert_eq!(state.snapshot_gets.load(Ordering::Relaxed), gets + 1);
+    assert_eq!(
+        cold.read_snapshot(before, None)
+            .unwrap()
+            .stream
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .concat(),
+        vec![b'x'; 64]
+    );
+}
+
+// Use the real signed HTTP client and count metadata bodies on the receiving
+// side. This intentionally excludes payload objects, headers and the final audit.
+#[tokio::test]
+#[ignore = "one-object 4096-append wire benchmark, run in release mode"]
+async fn compare_manifest_transfer() {
+    let mut totals = Vec::new();
+    for flat in [true, false] {
+        let fixture = Fixture::start().await;
+        let service = fixture
+            .service(Config::default())
+            .as_ref()
+            .clone()
+            .with_flat_manifests(flat);
+        let mut expected = Vec::new();
+        let state = &fixture.state;
+        for i in 0..4096u64 {
+            let payload = Bytes::from(vec![i as u8; 64]);
+            expected.extend_from_slice(&payload);
+            let reply = service
+                .append("shared/log", &format!("request-{i}"), payload, None)
+                .await
+                .unwrap();
+            assert_eq!(reply.receipt.offset, i * 64);
+            assert_eq!(reply.receipt.generation, i + 1);
+            if [64, 512, 2048, 4096].contains(&(i + 1)) {
+                let read_bytes = state.metadata_read.load(Ordering::Relaxed);
+                let write_bytes = state.metadata_written.load(Ordering::Relaxed);
+                let dirs = state.snapshot_gets.load(Ordering::Relaxed);
+                let puts = state.snapshot_puts.load(Ordering::Relaxed);
+                let calls = state.signed_requests.load(Ordering::Relaxed);
+                println!(
+                    "{}",
+                    serde_json::json!({"flat": flat, "appends":i+1, "read_bytes":read_bytes, "write_bytes": write_bytes,"snapshot_gets": dirs,"snapshot_puts": puts,"all_requests":calls})
+                );
+                if i == 4095 {
+                    totals.push(read_bytes + write_bytes);
+                }
+            }
+        }
+        let cold = fixture.service(Config::default());
+        assert_eq!(read(&cold, None).await, expected);
+        let first = cold
+            .append("shared/log", "request-0", Bytes::from(vec![0; 64]), None)
+            .await
+            .unwrap();
+        assert!(first.replayed);
+        assert_eq!(first.receipt.generation, 1);
+        assert_eq!(first.receipt.total_length, 64);
+    }
+    assert!(totals[1] * 10 < totals[0], "metadata bytes: {totals:?}");
 }

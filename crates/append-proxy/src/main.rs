@@ -103,6 +103,13 @@ struct Args {
     max_append_bytes: usize,
     #[arg(long, default_value_t = 4096)]
     max_entries: usize,
+    /// Keep v1 roots during a rolling upgrade. Paged roots stay paged.
+    #[arg(
+        long,
+        env = "APPEND_FLAT_MANIFESTS",
+        conflicts_with = "s3_api_upstream"
+    )]
+    flat_manifests: bool,
     /// Enable permanent conditional retirement of append objects through DELETE.
     #[arg(long, conflicts_with = "s3_api_upstream")]
     allow_retire: bool,
@@ -299,7 +306,13 @@ fn open_archive(
                 &args.prefix,
             ))?;
             let store: Arc<dyn ObjectStore> = Arc::new(builder.build()?);
-            Ok((Arc::new(AppendService::new(store, config.clone())?), target))
+            Ok((
+                Arc::new(
+                    AppendService::new(store, config.clone())?
+                        .with_flat_manifests(args.flat_manifests),
+                ),
+                target,
+            ))
         })
         .transpose()
 }

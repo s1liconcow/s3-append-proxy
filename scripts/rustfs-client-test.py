@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise independent B+ tree and SQLAlchemy clients against real RustFS."""
 
+import json
 import os
 import socket
 import subprocess
@@ -10,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Barrier
+from urllib.request import Request, urlopen
 
 from sqlalchemy import LargeBinary, column, create_engine, select, table
 from sqlalchemy.exc import DBAPIError
@@ -160,18 +162,44 @@ def exercise_clients(tree_origin, sql_origin):
             assert product(fresh) == (NEW_LABEL, PRICE + 1)
 
 
+def snapshot_request(origin, index=None, byte_range=None):
+    headers = {"Authorization": f"Bearer {APPEND_TOKEN}"}
+    body = None
+    if index is not None:
+        headers.update({"Idempotency-Key": f"id-{index}", "Append-Offset": str(index)})
+        body = bytes([index])
+    if byte_range:
+        headers["Range"] = byte_range
+    with urlopen(Request(f"{origin}/v1/objects/rollover", body, headers), timeout=15) as response:
+        if index is None:
+            assert response.status == (206 if byte_range else 200)
+            return response.read()
+        result = json.load(response)
+        assert response.status == (200 if result["replayed"] else 201)
+        assert result["receipt"]["generation"] == index + 1
+        assert result["receipt"]["offset"] == index
+        return result["replayed"]
+
+
 def main():
     with rustfs() as backend:
         with proxy(backend) as tree_origin, proxy(backend) as sql_origin:
             exercise_clients(tree_origin, sql_origin)
+            # Cross two immutable pages. Each writer observes its peer's commits.
+            for i in range(129):
+                assert not snapshot_request(tree_origin if i % 2 else sql_origin, i)
+            assert snapshot_request(sql_origin, 0)
+            assert snapshot_request(tree_origin, byte_range="bytes=63-65") == bytes(range(63, 66))
 
         with proxy(backend) as recovered, catalog_engine(recovered) as engine:
+            assert snapshot_request(recovered, 64)
+            assert snapshot_request(recovered) == bytes(range(129))
             with Session(engine) as fresh:
                 assert product(fresh) == (NEW_LABEL, PRICE + 1), "failed to recover from RustFS"
             with BTree(client(recovered), STORE).transaction() as entries:
                 assert dict(entries) == {SKU: NEW_LABEL}
 
-    print("RustFS multi-client test passed. Verified a pinned snapshot, one winner, retry, and recovery.")
+    print("RustFS multi-client test passed. Verified a pinned snapshot, one winner, paged retries, and recovery.")
 
 
 if __name__ == "__main__":

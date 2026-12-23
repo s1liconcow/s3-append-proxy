@@ -4,7 +4,7 @@ export const capabilities = [
   { id: "append", tag: "Core", title: "Append service", doc: "https://github.com/s1liconcow/s3-append-proxy/blob/main/docs/s3-semantics.md",
     summary: "Virtual append objects at /v1/objects/{key}. POST adds a nonempty body, GET streams a pinned snapshot (optionally one byte range) and HEAD returns metadata. Each append writes only its new bytes plus commit metadata.",
     points: ["Idempotency-Key makes retries safe: a replay returns the original receipt with HTTP 200", "Optional Append-Offset precondition: one winner per offset, the rest get 409", "The conditional manifest PUT (If-Match on the ETag) is the linearization point", "Every segment is length- and SHA-256-verified before its bytes are emitted"],
-    metric: "3 requests", metricLabel: "per uncontended append: manifest GET, segment PUT, conditional manifest PUT. A retry of a committed request costs one GET.",
+    metric: "3 requests", metricLabel: "on the usual warm path. Sealing a page adds a PUT every 64 appends. Older retries can fetch a directory and a receipt page.",
     cmd: "target/release/append-proxy --memory --listen 127.0.0.1:8787\n\ncurl http://127.0.0.1:8787/v1/objects/logs/example \\\n  -H 'Idempotency-Key: record-1' -H 'Append-Offset: 0' \\\n  --data-binary 'hello '" },
   { id: "tier", tag: "Durability", title: "Local tier and Raft", doc: "https://github.com/s1liconcow/s3-append-proxy/blob/main/docs/local-tier.md",
     summary: "Acknowledge on local state and drain to S3 in commit order: in memory, durably on one SSD (SQLite WAL), or on Raft-replicated SSD shards. The API and its guarantees do not change.",
@@ -52,16 +52,22 @@ export const protocolScenarios = [
   { id: "new", label: "New append", outcome: "201 Created. Payload and receipt became visible together in one manifest transition.", steps: [
     { title: "Read the manifest", on: ["Proxy", "Manifest"], body: "GET the object's current manifest and keep its opaque ETag. The new state is computed from this snapshot.", wire: "GET manifest  ->  200 OK, ETag \"e7\", generation 1, length 6" },
     { title: "Resolve the receipt first", on: ["Proxy"], body: "Look the Idempotency-Key up in the manifest's durable receipts before checking the offset or capacity. No receipt: this is a new intent.", wire: "receipt(record-2)  ->  not found" },
-    { title: "Check offset and plan", on: ["Proxy"], body: "If Append-Offset is present it must equal the current length. The shared append-core planner (the same code the simulator runs) prepares a manifest with the new segment descriptor and its receipt.", wire: "Append-Offset 6 == length 6  ->  plan generation 2" },
+    { title: "Check offset and plan", on: ["Proxy"], body: "If Append-Offset is present it must equal the current length. The shared append-core planner computes a receipt. The proxy adds its descriptor to the root.", wire: "Append-Offset 6 == length 6  ->  plan generation 2" },
     { title: "Write the immutable segment", on: ["Proxy", "Segments"], body: "PUT the payload under a hash-derived path. If the segment already exists from an earlier attempt, verify its full length and SHA-256 instead.", wire: "PUT seg/9f2c41...  (5 bytes, sha256 486ea4...)  ->  200" },
     { title: "Publish with compare-and-swap", on: ["Proxy", "Manifest"], body: "PUT the new manifest with If-Match on the ETag just read. This successful conditional write is the append's linearization point.", wire: "PUT manifest  If-Match: \"e7\"  ->  200 OK, ETag \"e8\"" },
     { title: "Acknowledge", on: ["Client"], body: "Return the receipt: offset, length, generation and total length immediately after this append.", wire: "HTTP/1.1 201 Created\n{\"offset\":6,\"length\":5,\"generation\":2,\"total_length\":11}" }
+  ] },
+  { id: "rollover", label: "Append 65", outcome: "201 Created. HEAD and new tail reads use the root. Retrying record 1 loads its page and checks the full intent.", steps: [
+    { title: "Start with 64 receipts", on: ["Proxy", "Manifest"], body: "The writer reads the current root and validates the next append. The existing log fits exactly one page.", wire: "GET manifest  ->  generation 64, 64 inline entries" },
+    { title: "Seal the prefix", on: ["Proxy", "Segments"], body: "The proxy uploads an immutable page of descriptors for records 1 through 64 alongside the new payload. The earlier payloads stay where they are.", wire: "PUT snapshots/<digest>  +  PUT segment 65" },
+    { title: "Publish one root", on: ["Manifest"], body: "After both writes succeed, a conditional PUT publishes the page pointer, request ID fingerprints and receipt 65. A stale writer reads the winning root and plans again.", wire: "PUT manifest  If-Match: previous ETag  ->  generation 65" },
+    { title: "Look up old receipts", on: ["Proxy", "Manifest"], body: "A fingerprint match selects a candidate page. The full ID, checksum, length and original offset intent decide whether this is a replay.", wire: "GET manifest  +  GET snapshots/<digest>  ->  receipt 1" }
   ] },
   { id: "retry", label: "Lost reply, then retry", outcome: "200 OK with the first receipt. Nothing is written twice.", steps: [
     { title: "The reply is lost", on: ["Client", "Proxy"], body: "The manifest CAS succeeded, but a timeout or reset connection hides the outcome from the caller.", wire: "POST /v1/objects/logs/example  ->  connection reset" },
     { title: "Retry with identical intent", on: ["Client", "Proxy"], body: "Same Idempotency-Key, same body bytes, same Append-Offset. The offset is now stale, but that is fine.", wire: "POST  Idempotency-Key: record-2  Append-Offset: 6  body: world" },
     { title: "Receipt wins over offset check", on: ["Proxy", "Manifest"], body: "The proxy reads the manifest and finds the matching receipt before it ever compares offsets.", wire: "GET manifest  ->  receipt(record-2) @6, generation 2" },
-    { title: "Original receipt returned", on: ["Client"], body: "HTTP 200 with the original commit generation and total length. Cost: one manifest GET.", wire: "HTTP/1.1 200 OK\n{\"offset\":6,\"length\":5,\"generation\":2,\"total_length\":11}" }
+    { title: "Original receipt returned", on: ["Client"], body: "The receipt is still inline, so one root GET recovers its generation and total length.", wire: "HTTP/1.1 200 OK\n{\"offset\":6,\"length\":5,\"generation\":2,\"total_length\":11}" }
   ] },
   { id: "conflict", label: "Two writers, one offset", outcome: "A gets 201, B gets 409. Without Append-Offset, B would re-plan at offset 11 and also succeed.", steps: [
     { title: "Both read generation 1", on: ["Proxy", "Manifest"], body: "Writers A and B both see length 6 and ETag e7, and both require Append-Offset 6.", wire: "A: GET -> \"e7\"     B: GET -> \"e7\"" },

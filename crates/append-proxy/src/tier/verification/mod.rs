@@ -6,7 +6,7 @@ use super::{
     store::Store,
     Command, DrainRecord, Limits,
 };
-use crate::{manifest_etag, read_manifest, AppendService, Config, ProxyError};
+use crate::{manifest_etag, read_entries, AppendService, Config, ProxyError};
 use anyhow::{ensure, Context, Result};
 use bytes::Bytes;
 use clap::{Parser, ValueEnum};
@@ -564,8 +564,9 @@ impl World {
                 }
                 let archive = self.archive.clone();
                 let etag = manifest_etag(&pinned.manifest)?;
-                let read = read_manifest(
-                    pinned.manifest,
+                let read = read_entries(
+                    pinned.manifest.length,
+                    pinned.manifest.entries,
                     etag,
                     None,
                     &self.config,

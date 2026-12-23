@@ -22,6 +22,9 @@ struct Args {
     concurrency: usize,
     #[arg(long, default_value_t = 65536)]
     bytes: usize,
+    /// Use the v1 storage layout as a comparison with the default snapshot writer.
+    #[arg(long)]
+    flat_manifests: bool,
 }
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -38,13 +41,16 @@ async fn main() -> anyhow::Result<()> {
         args.records <= 100_000 && args.objects <= 100_000 && args.concurrency <= 1024,
         "benchmark scale exceeds safety limits"
     );
-    let service = Arc::new(AppendService::new(
-        Arc::new(InMemory::new()),
-        Config {
-            max_entries: args.records.min(100_000),
-            ..Default::default()
-        },
-    )?);
+    let service = Arc::new(
+        AppendService::new(
+            Arc::new(InMemory::new()),
+            Config {
+                max_entries: args.records.min(100_000),
+                ..Default::default()
+            },
+        )?
+        .with_flat_manifests(args.flat_manifests),
+    );
     let next = Arc::new(AtomicUsize::new(0));
     let payload = Bytes::from(vec![b'x'; args.bytes]);
     let started = Instant::now();
@@ -92,7 +98,7 @@ async fn main() -> anyhow::Result<()> {
     );
     println!(
         "{}",
-        serde_json::json!({"backend":"object_store::memory::InMemory", "scope":"actual append service; in-process storage, no network or AWS measurement", "records":args.records,"objects":args.objects,"concurrency":args.concurrency,"payload_bytes":args.bytes,"seconds":seconds,"appends_per_second":args.records as f64/seconds,"mib_per_second":(args.records*args.bytes) as f64/1048576.0/seconds,"latency_us":{"p50":latencies[latencies.len()/2],"p95":latencies[(latencies.len()*95/100).min(latencies.len()-1)],"p99":latencies[(latencies.len()*99/100).min(latencies.len()-1)]}})
+        serde_json::json!({"flat_manifests":args.flat_manifests,"backend":"object_store::memory::InMemory", "scope":"actual append service; in-process storage, no network or AWS measurement", "records":args.records,"objects":args.objects,"concurrency":args.concurrency,"payload_bytes":args.bytes,"seconds":seconds,"appends_per_second":args.records as f64/seconds,"mib_per_second":(args.records*args.bytes) as f64/1048576.0/seconds,"latency_us":{"p50":latencies[latencies.len()/2],"p95":latencies[(latencies.len()*95/100).min(latencies.len()-1)],"p99":latencies[(latencies.len()*99/100).min(latencies.len()-1)]}})
     );
     Ok(())
 }

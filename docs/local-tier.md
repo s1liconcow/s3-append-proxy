@@ -20,7 +20,7 @@ Append backpressure is applied per shard. `--local-state-bytes` (64 MiB by defau
 
 ## S3 drain batches
 
-A shard drains consecutive pending appends for one object as a batch. An uncontended batch uses one S3 payload PUT and one conditional manifest PUT. Each append retains its own receipt, offset, checksum, and readable range. The drain takes records that are already queued and publishes a single record when only one is ready.
+A shard drains consecutive pending appends for one object as a batch. An uncontended batch uses one S3 payload PUT and one conditional root PUT. Each sealed page or directory also requires an immutable PUT. The S3 archive uses [paged manifests](s3-semantics.md#paged-manifests), while each local shard still stores complete manifests. Each append retains its own receipt, offset, checksum, and readable range. The drain takes records that are already queued and publishes a single record when only one is ready.
 
 | Flag | Environment | Default |
 | --- | --- | --- |
@@ -29,7 +29,7 @@ A shard drains consecutive pending appends for one object as a batch. An unconte
 
 A zero byte limit or a one-record limit disables packing. An append larger than the batch byte limit drains by itself, subject to the ordinary per-append size limit. Reads use bounded S3 ranges and verify each record's checksum. When records are evicted during a pinned local read, the reader looks up their archive locations and refreshes that lookup as the archive advances.
 
-For an existing cluster, deploy with `--drain-batch-bytes 0` until all voters and other readers of the archive run a version that understands packed segments. Packed data remains readable with batching disabled on the new version. Direct S3 append and native S3 gateway uploads keep their per-request write behavior.
+For an existing cluster, use `--flat-manifests` on all new voters until every archive reader and writer understands v2. Follow the [rolling upgrade procedure](s3-semantics.md#upgrades). If upgrading from a release before packed segments, also deploy with `--drain-batch-bytes 0` until all voters and other readers of the archive run a version that understands packed segments. Packed data remains readable with batching disabled on the new version. Direct S3 append and native S3 gateway uploads keep their per-request write behavior.
 
 ## HA with independently replicated shards
 

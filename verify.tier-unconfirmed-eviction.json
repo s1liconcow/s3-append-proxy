@@ -15,6 +15,8 @@
     "crates/append-core/Cargo.toml",
     "crates/append-core/src/lib.rs",
     "crates/append-proxy/Cargo.toml",
+    "crates/append-proxy/src/gc.rs",
+    "crates/append-proxy/src/snapshots.rs",
     "crates/append-proxy/src/lib.rs",
     "crates/append-proxy/src/bin/tier-sim.rs",
     "crates/append-proxy/src/tier/mod.rs",

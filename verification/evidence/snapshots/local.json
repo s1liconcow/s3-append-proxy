@@ -1,0 +1,124 @@
+{
+  "scope": "In-process release build on a shared Linux x86-64 runner, Rust 1.100.0. Concurrent verification jobs ran on the same host. Each process starts with empty storage. Separate capacity run checks final descriptor count.",
+  "pairs": [
+    {
+      "appends_per_second": 2110.5450615973396,
+      "backend": "object_store::memory::InMemory",
+      "concurrency": 1,
+      "flat_manifests": false,
+      "latency_us": {
+        "p50": 212,
+        "p95": 864,
+        "p99": 2665
+      },
+      "mib_per_second": 0.1288174476072595,
+      "objects": 1,
+      "payload_bytes": 64,
+      "records": 4096,
+      "scope": "actual append service; in-process storage, no network or AWS measurement",
+      "seconds": 1.940730892
+    },
+    {
+      "appends_per_second": 155.0667017948877,
+      "backend": "object_store::memory::InMemory",
+      "concurrency": 1,
+      "flat_manifests": true,
+      "latency_us": {
+        "p50": 4381,
+        "p95": 15922,
+        "p99": 55074
+      },
+      "mib_per_second": 0.009464520373223127,
+      "objects": 1,
+      "payload_bytes": 64,
+      "records": 4096,
+      "scope": "actual append service; in-process storage, no network or AWS measurement",
+      "seconds": 26.414439416
+    },
+    {
+      "appends_per_second": 218.88403689272508,
+      "backend": "object_store::memory::InMemory",
+      "concurrency": 1,
+      "flat_manifests": true,
+      "latency_us": {
+        "p50": 3955,
+        "p95": 8282,
+        "p99": 17253
+      },
+      "mib_per_second": 0.01335962139237824,
+      "objects": 1,
+      "payload_bytes": 64,
+      "records": 4096,
+      "scope": "actual append service; in-process storage, no network or AWS measurement",
+      "seconds": 18.713105159
+    },
+    {
+      "appends_per_second": 4631.186387196563,
+      "backend": "object_store::memory::InMemory",
+      "concurrency": 1,
+      "flat_manifests": false,
+      "latency_us": {
+        "p50": 197,
+        "p95": 404,
+        "p99": 618
+      },
+      "mib_per_second": 0.28266518476541524,
+      "objects": 1,
+      "payload_bytes": 64,
+      "records": 4096,
+      "scope": "actual append service; in-process storage, no network or AWS measurement",
+      "seconds": 0.884438599
+    },
+    {
+      "appends_per_second": 3256.3459817170374,
+      "backend": "object_store::memory::InMemory",
+      "concurrency": 1,
+      "flat_manifests": false,
+      "latency_us": {
+        "p50": 217,
+        "p95": 548,
+        "p99": 1317
+      },
+      "mib_per_second": 0.19875158579815902,
+      "objects": 1,
+      "payload_bytes": 64,
+      "records": 4096,
+      "scope": "actual append service; in-process storage, no network or AWS measurement",
+      "seconds": 1.2578515989999999
+    },
+    {
+      "appends_per_second": 183.71815196844867,
+      "backend": "object_store::memory::InMemory",
+      "concurrency": 1,
+      "flat_manifests": true,
+      "latency_us": {
+        "p50": 3759,
+        "p95": 13948,
+        "p99": 27016
+      },
+      "mib_per_second": 0.01121326611135551,
+      "objects": 1,
+      "payload_bytes": 64,
+      "records": 4096,
+      "scope": "actual append service; in-process storage, no network or AWS measurement",
+      "seconds": 22.295020694
+    }
+  ],
+  "capacity": {
+    "appends_per_second": 1651.9006802132396,
+    "backend": "object_store::memory::InMemory",
+    "concurrency": 1,
+    "flat_manifests": false,
+    "latency_us": {
+      "p50": 314,
+      "p95": 1431,
+      "p99": 5887
+    },
+    "mib_per_second": 0.10082401612629636,
+    "objects": 1,
+    "payload_bytes": 64,
+    "records": 100000,
+    "scope": "actual append service; in-process storage, no network or AWS measurement",
+    "seconds": 60.536327152
+  }
+}

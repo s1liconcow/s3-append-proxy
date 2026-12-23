@@ -73,20 +73,7 @@ struct DrainRecord {
 
 impl DrainRecord {
     async fn publish(&self, archive: &crate::AppendService) -> Result<Command, ProxyError> {
-        if self.payload.len() as u64 != self.receipt.length
-            || append_core::digest_hex(&self.payload) != self.sha256
-        {
-            return Err(ProxyError::Corrupt);
-        }
-        archive
-            .archive(
-                &self.key,
-                self.payload.clone(),
-                self.expected_offset,
-                &self.receipt,
-            )
-            .await?;
-        Ok(self.confirmed())
+        archive::publish(archive, std::slice::from_ref(self)).await
     }
 
     fn confirmed(&self) -> Command {

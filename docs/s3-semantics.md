@@ -4,22 +4,22 @@
 
 The proxy exposes virtual append objects at `/v1/objects/{key}`. POST appends a nonempty body; GET reads a snapshot, HEAD returns its metadata, and GET supports a single byte range. The proxy supports an optional bearer token and binds to loopback by default. A non-loopback listener requires a bearer token.
 
-The backing bucket stores one mutable manifest and immutable payload segments under the configured prefix. Direct bucket GET returns that storage representation. Clients obtain concatenated object bytes through the proxy. Maintenance-enabled deployments support permanent object retirement and an offline sweep of unreferenced segments. The native S3 REST gateway and S3 Express append have separate protocols.
+The backing bucket stores one mutable root manifest, immutable metadata snapshots and immutable payload segments under the configured prefix. Direct bucket GET returns that storage representation. Clients obtain concatenated object bytes through the proxy. Maintenance-enabled deployments support permanent object retirement and an offline sweep of unreferenced segments and metadata snapshots. The native S3 REST gateway and S3 Express append have separate protocols.
 
-Use an exclusively owned storage prefix. External overwrite, deletion, lifecycle expiration, or mutation of manifests/segments invalidates the persistence assumptions. Each proxy instance must share the same configured size limits and storage prefix for a given virtual object.
+Use an exclusively owned storage prefix. External overwrite, deletion, lifecycle expiration, or mutation of roots, snapshots or segments invalidates the persistence assumptions. Each proxy instance must share the same configured size limits and storage prefix for a given virtual object.
 
 ## Commit and retry protocol
 
 The shared `append-core` planner is called by both the HTTP service and the deterministic simulator. The HTTP service performs these storage operations:
 
-1. Read the current manifest and its opaque version/ETag.
+1. Read the current root and its opaque version/ETag. The root pins a specific set of immutable metadata pages.
 2. Resolve an existing idempotency receipt before checking the current append offset or manifest capacity.
-3. For a new request, check its optional expected offset and prepare a manifest containing the new segment descriptor and durable receipt.
-4. Create the immutable segment, verifying its full length and SHA-256 if it already exists.
-5. Publish the manifest with an atomic create/update precondition against the version just read.
+3. Check the optional expected offset and capacity. Plan the new segment descriptor and receipt. Seal any complete prefix pages.
+4. Create the immutable payload and any new metadata objects concurrently. If a conditional create finds an existing object, verify the complete bytes before using it.
+5. After all referenced objects are durable, publish the root with an atomic create/update precondition against the version just read. A conflicting writer forces a fresh read and a new plan.
 6. Acknowledge the append after the manifest commit, or after a subsequent read confirms its receipt.
 
-The successful conditional manifest write is the append's linearization point. Payload publication and the idempotency receipt occur in the same logical manifest transition. The manifest contains a generation in its body, contiguous offsets, payload lengths/digests, immutable segment paths, request IDs, and their original offset intent.
+The successful conditional manifest write is the append's linearization point. Payload publication and the idempotency receipt occur in the same logical manifest transition. The root records the generation and total length. Its inline tail and referenced pages preserve contiguous offsets, lengths, digests, segment paths, request IDs and original offset intent.
 
 `Idempotency-Key` identifies one append intent within one virtual object. A successful retry returns its original receipt, including the original commit generation and total length immediately after that append. Reusing the ID with a different body, length, or `Append-Offset` returns a conflict. Two concurrent blind appends may both succeed after CAS retries. Two new requests requiring the same offset can yield one success and one offset conflict.
 
@@ -27,11 +27,31 @@ The current append planner accepts 1-128 visible ASCII bytes for an idempotency 
 
 A timeout or a lost storage response can leave the commit outcome unknown. The service rereads durable state and resolves the receipt before attempting further work. If the retry/time budget expires, HTTP 503 instructs the caller to retry with the same key, identical body, and identical offset intent. A 503 does not establish that no append occurred. New appends normally return HTTP 201; resolved retries return HTTP 200; conflicting IDs or offsets return HTTP 409.
 
+## Paged manifests
+
+The direct Rust S3 writer and the local tier's S3 archive use a layout inspired by [Chroma WAL3 manifest compaction](https://github.com/chroma-core/chroma/tree/de23e66316caa9edbc571427c9d9e617a8abf458/rust/wal3#manifest-compaction). The proxy keeps byte offsets and per-request idempotency. It uses its own storage format and has no Chroma dependency.
+
+- **Root** at `objects/<key digest>/manifest.json`. Logs through 64 entries keep the original flat JSON format. On append 65 the writer moves the first 64 descriptors into a page and keeps receipt 65 inline. Each later rollover leaves the newest 1-64 entries in the root.
+- **Pages** at `snapshots/<SHA-256 of JSON>`. Each immutable page holds 64 ordered descriptors. Its pointer has an exclusive byte interval, digest and 32-bit SHA-256 prefix for each request ID.
+- **Directories** in the same content-addressed namespace. When 32 pages accumulate, one immutable directory stores those page pointers. Each covers 2,048 entries. At the supported ceiling of 100,000 records the root has at most 48 directory pointers, 31 page pointers and 64 inline records. Directory reads use a per-service cache of up to 128 verified directories. Writers fetch the mutable root on every attempt.
+
+A retry first checks the inline tail. For older history, the proxy scans the page fingerprints, loading missing directories with bounded concurrency. A matching fingerprint only identifies a candidate page. The proxy checks the full request ID, length, payload digest and original offset intent. Generation comes from the absolute position in page order. A fingerprint collision costs an extra page read. An unavailable candidate cannot be treated as an absent receipt.
+
+The v2 root checksum covers its canonical JSON with the checksum field omitted. Each child must match its SHA-256, count and contiguous byte interval. Page fingerprints are checked against the actual entries on load. Full snapshot materialization also checks all request IDs for duplicates. The offline collector reads directories fresh, even when a cached copy exists. Checksums detect corruption under the exclusive-prefix assumption. A principal able to replace the root can replace its checksum too.
+
+### Upgrades
+
+Upgrade readers, writers, drainers and maintenance tools before allowing v2 publication on a shared prefix. During a rolling upgrade start new writers with `--flat-manifests` or `APPEND_FLAT_MANIFESTS=true`. Remove that setting once every process can read v2. The Rust equivalent is `AppendService::with_flat_manifests(true)`.
+
+A successful new append to a longer v1 object seals its existing full pages in the same CAS. Reads and retries leave v1 intact. Older binaries cannot open a v2 root. The compatibility flag preserves existing v2 logs in v2. A failed upgrade attempt can leave unreferenced immutable objects, which the offline collector handles.
+
+SQLite and Raft still retain full local manifests. A memory-tier import from S3 materializes the full log and must fit its local byte and state limits. This change applies to the Rust append service. The native gateway and Cloudflare Durable Object use separate formats.
+
 ## Snapshot reads and integrity
 
-GET reads one current manifest, pins that snapshot, and fetches only its referenced segments. Concurrent appends cannot change the snapshot being streamed. Segment requests run with bounded ordered prefetch. Each selected segment is fully fetched, bounded, and verified against its stored SHA-256 and length before its bytes are emitted. Range requests slice those verified segment buffers, including ranges crossing segment boundaries.
+GET pins one root, reads only directories and pages intersecting the requested bytes, then fetches the selected payloads. HEAD, matching If-None-Match requests and tail-only ranges need no historical metadata. These operations do not audit unrelated pages. Concurrent appends cannot change the snapshot being streamed. Segment requests run with bounded ordered prefetch. Each selected segment is fully fetched, bounded, and verified against its stored SHA-256 and length before its bytes are emitted. Range requests slice those verified segment buffers, including ranges crossing segment boundaries.
 
-This design trades some small-range read amplification for whole-segment verification: a range intersecting a segment still fetches that whole segment. The proxy returns a validator derived from the complete pinned manifest, handles `If-None-Match`, and ignores Range for HEAD. Multiple ranges and the wider S3 conditional/header surface are outside this release's HTTP contract. A later backend failure during an HTTP stream terminates the body; consumers must treat an incomplete body as a failed read.
+This design trades some small-range read amplification for whole-segment verification: a range intersecting a segment still fetches that whole segment. The proxy returns a validator derived from the pinned root bytes, handles `If-None-Match`, and ignores Range for HEAD. Multiple ranges and the wider S3 conditional/header surface are outside this release's HTTP contract. A later backend failure during an HTTP stream terminates the body; consumers must treat an incomplete body as a failed read.
 
 ## Backend requirements and primary sources
 
@@ -49,24 +69,25 @@ The production S3 driver uses `object_store` with ETag-match conditional writes.
 
 ## Operation cost and bounds
 
-| Operation | Uncontended storage requests |
+| Operation | Uncontended direct S3 requests |
 | --- | --- |
-| New append | One manifest GET, one segment PUT, one conditional manifest PUT |
-| Existing successful request retry | One manifest GET |
-| Queued tier drain batch for one object | One manifest GET, one packed payload PUT, one conditional manifest PUT |
-| Whole-object GET | One manifest GET plus one GET per referenced segment |
-| Range GET | One manifest GET plus one full GET per intersecting segment |
-| HEAD | One manifest GET |
+| New append | One root GET, one segment PUT and one conditional root PUT, plus rollover and lookup costs below |
+| Existing receipt in tail | One root GET |
+| Older receipt | One root GET, one GET per uncached directory and one per candidate page |
+| Queued tier drain batch | Same as new append with a single packed payload, plus any new pages and directories |
+| Whole-object GET | One root GET, one per uncached directory and page, and one per logical payload |
+| Range GET | One root GET, intersecting uncached directories and pages, and one GET per intersecting payload |
+| HEAD | One root GET |
 
-Conflicts, ambiguous failures, and segment-existence verification add requests. Each append uploads only its new payload bytes. The v1 vector manifest is fully read, validated, cloned, and rewritten, making metadata work and metadata transfer O(number of committed appends). A single hot object also serializes at the manifest CAS. Benchmarks with the in-memory backend quantify local implementation overhead; they do not measure remote S3 service throughput or cost.
+A full page adds one PUT every 64 entries once the next record arrives. Every 32 pages add a directory PUT. For an unseen ID, directory cache misses add one GET per missing directory. A fingerprint hit adds a page GET. Warm checks still scan fingerprints in memory. Conflicts, failed responses and immutable-object verification can add requests. Writes to a single key serialize at the root CAS. [Reproduce the transfer benchmark](snapshot-benchmark.md).
 
-Defaults are 8 MiB per append, 4 MiB per manifest, 4,096 committed appends per virtual object, four prefetched segments, 32 application retry attempts, a 10-second I/O timeout, a 30-second append deadline, and 16 active HTTP requests. The manifest capacity is explicit: rotate to a new object when it fills. Existing matching receipts remain resolvable when capacity is reached. The entry limit and byte limit both apply.
+Defaults are 8 MiB per append, 4 MiB per encoded metadata object, 4,096 committed appends per virtual object, four prefetched segments, 32 application retry attempts, a 10-second I/O timeout, a 30-second append deadline and 16 active HTTP requests. Use `--max-entries` to set a consistent entry limit up to 100,000 on every reader, writer and collector. Both limits apply. Matching retries still resolve at capacity.
 
-Read memory scales with selected-segment prefetch and the maximum segment size, plus manifest, HTTP, and downstream buffers. Aggregate memory also scales with concurrent requests. POST bodies are bounded and buffered before upload. Configure concurrency and payload bounds together for the target device.
+Read memory scales with selected metadata, segment prefetch, maximum segment size and downstream buffers. A full read, public Rust snapshot or archive import can materialize all descriptors. POST bodies are bounded and buffered before upload. Configure concurrency and payload bounds together.
 
 ## Offline segment garbage collection
 
-Use the same bucket, region, endpoint and exclusive append prefix as the service. The first command reports the number and bytes of unreferenced segments. The second command takes a fresh inventory and deletes the candidates.
+Use the same bucket, region, endpoint and exclusive append prefix as the service. The first command reports the number and bytes of unreferenced segments and metadata snapshots. The second command takes a fresh inventory and deletes the candidates.
 
 ```sh
 target/release/append-proxy --bucket "$APPEND_S3_BUCKET" --prefix "$APPEND_PREFIX" --collect-segments
@@ -75,7 +96,7 @@ target/release/append-proxy --bucket "$APPEND_S3_BUCKET" --prefix "$APPEND_PREFI
 
 Before applying the sweep, stop all readers, writers, tier drainers and other processes that use the prefix, and let outstanding storage requests finish. Keep the prefix exclusive until the command exits. A writer can pause between segment upload and manifest publication. A reader can still be consuming an older snapshot. A preview taken during traffic is advisory.
 
-The collector validates the manifests under `objects/`, marks their segments, then lists `segments/` and removes unreferenced objects with the proxy's storage naming format. A reference to any interval in a packed segment retains the whole pack. An unreadable manifest aborts the mark phase before deletion. A partial sweep can be rerun. The operation needs strongly consistent listing and memory proportional to the number of reachable segment keys. With bucket versioning, S3 retains noncurrent versions according to the bucket's lifecycle policy.
+The collector validates all roots under `objects/` and their complete snapshot trees before deleting anything. It marks every reachable directory, page and segment, then sweeps managed names in `segments/` and `snapshots/`. Unknown names remain untouched. A reference to any interval in a packed segment retains the whole pack. An unreadable manifest aborts the mark phase before deletion. A partial sweep can be rerun. The operation needs strongly consistent listing and memory proportional to the number of reachable object keys. With bucket versioning, S3 retains noncurrent versions according to the bucket's lifecycle policy.
 
 ### Permanent object retirement
 

@@ -2,6 +2,8 @@
 
 S3 Append Proxy accelerates Amazon S3 and compatible object stores and adds **APPEND** for growing objects. Each append writes the new bytes and commit metadata. This enables an ordered **B+ tree key-value store** and **SQL-on-S3** through the Rust and Python clients.
 
+**96.7% less metadata traffic on a 4,096-append log.** The Rust S3 writer keeps recent receipts in the root and seals older entries into immutable pages. In a local S3 wire test, metadata reads and writes fell from 6.24 GB to 205 MB. Requests rose by 0.53%. [Benchmark and reproduction](docs/snapshot-benchmark.md) · [Interactive walkthrough](https://s1liconcow.github.io/s3-append-proxy/pages/#protocol)
+
 - **S3 gateway.** Existing SDKs can use the native S3 REST API with optional RAM or SSD read caching and durable PUT writeback. [Gateway setup](docs/s3-api.md)
 - **Append service.** Add bytes with idempotent retries, optional expected offsets, and snapshot reads. Appends can commit directly to object storage or stage locally and drain in the background. [Append semantics](docs/s3-semantics.md) · [SSD staging and Raft replication](docs/local-tier.md)
 - **Client interfaces.** The B+ tree supports indexed point lookups and ordered range scans. SQLite runs in the client and persists changed pages through APPEND. SQL can query the same tree through `shared_btree`. [Rust client](crates/s3-proxy-client/README.md)
@@ -33,7 +35,15 @@ curl --fail-with-body http://127.0.0.1:8787/v1/objects/logs/example \
 curl --fail-with-body http://127.0.0.1:8787/v1/objects/logs/example
 ```
 
-For an S3-backed append service, set `APPEND_S3_BUCKET` and `AWS_REGION`, configure AWS credentials, and run `target/release/append-proxy`. Use `APPEND_PREFIX` to reserve a namespace for the proxy's manifests and segments. Set `APPEND_S3_ENDPOINT` for a compatible store. [Backend requirements](docs/s3-semantics.md#backend-requirements-and-primary-sources)
+For an S3-backed append service, set `APPEND_S3_BUCKET` and `AWS_REGION`, configure AWS credentials, and run `target/release/append-proxy`. Use `APPEND_PREFIX` to reserve a namespace for the proxy's roots, snapshots and segments. Set `APPEND_S3_ENDPOINT` for a compatible store. [Backend requirements](docs/s3-semantics.md#backend-requirements-and-primary-sources)
+
+## Growing a log on S3
+
+On append 65, the proxy seals the first 64 receipts. It groups every 32 pages into a directory. A single conditional root write publishes each commit. HEAD and recent range reads skip the older pages. Retrying an old request still returns its original offset and generation.
+
+Direct S3 defaults to 4,096 entries per object. Set `--max-entries 100000` for longer logs. The SQLite and Raft tiers still keep full local manifests. [Storage layout and limits](docs/s3-semantics.md#paged-manifests)
+
+**Rolling upgrades** require `--flat-manifests` on new writers until every reader, writer and collector supports v2. The next new write to a log longer than 64 entries can upgrade the root. Older binaries cannot read upgraded logs. [Upgrade procedure](docs/s3-semantics.md#upgrades)
 
 ## Python examples
 
