@@ -7,12 +7,13 @@ import json
 import math
 import os
 import platform
+import shutil
 import socket
 import subprocess
 import tempfile
 import time
 from collections import Counter
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 
 import aiohttp
@@ -49,27 +50,53 @@ def clean_env():
 
 
 @contextmanager
-def storage(binary):
-    if not binary:
-        with rustfs() as origin:
-            yield origin
-        return
+def local_rustfs(binary, directory, initialize):
     env = clean_env()
     env.update(RUSTFS_ACCESS_KEY=ACCESS_KEY, RUSTFS_SECRET_KEY=SECRET_KEY,
                RUSTFS_CONSOLE_ENABLE="false", RUSTFS_OBS_LOG_LEVEL="error")
     address = f"127.0.0.1:{port()}"
     origin = f"http://{address}"
     sig = ("--aws-sigv4", f"aws:amz:{REGION}:s3", "--user", f"{ACCESS_KEY}:{SECRET_KEY}")
-    with tempfile.TemporaryDirectory() as directory, subprocess.Popen(
+    with subprocess.Popen(
             [binary, "server", "--address", address, directory], env=env,
             stdout=subprocess.DEVNULL) as process:
         try:
             curl(origin + "/", *sig, *RETRY_STARTUP)
-            curl(f"{origin}/{BUCKET}", *sig, "-X", "PUT", "--data", "")
+            if initialize:
+                curl(f"{origin}/{BUCKET}", *sig, "-X", "PUT", "--data", "")
+            else:
+                curl(f"{origin}/{BUCKET}", *sig, "--head", *RETRY_STARTUP)
             yield origin
         finally:
             process.kill()
             process.wait()
+
+
+def disk_workspace():
+    # /tmp is commonly tmpfs. Keep the bucket and the failover voters on
+    # the project volume, and record the actual filesystem in the evidence.
+    path = ROOT / ".tools"
+    path.mkdir(exist_ok=True)
+    return tempfile.TemporaryDirectory(prefix="rustfs-", dir=path)
+
+
+@contextmanager
+def storage(binary):
+    if not binary:
+        with rustfs() as origin:
+            yield origin, "docker", None
+        return
+    with disk_workspace() as directory, ExitStack() as servers:
+        fs = subprocess.check_output(
+            ["findmnt", "-n", "-o", "FSTYPE", "-T", directory], text=True).strip()
+        if not fs or fs in {"tmpfs", "ramfs", "devtmpfs"}:
+            raise RuntimeError(f"benchmark requires a disk-backed working directory, found {fs!r}")
+
+        def restart():
+            servers.close()  # SIGKILL RustFS. Keep the data directory.
+            return servers.enter_context(local_rustfs(binary, directory, False))
+
+        yield servers.enter_context(local_rustfs(binary, directory, True)), fs, restart
 
 
 class Meter:
@@ -259,7 +286,7 @@ def quantile(values, fraction):
     return sorted(values)[math.ceil(len(values) * fraction) - 1]
 
 
-async def trial(client, args, meter, engine, case, repeat, period, run_gate):
+async def trial(client, args, meter, engine, case, repeat, period, run_gate, restart):
     streams, size, batch, count = CASES[case]
     if args.smoke:
         streams, count = min(4, streams), 3
@@ -282,7 +309,9 @@ async def trial(client, args, meter, engine, case, repeat, period, run_gate):
         series = await asyncio.gather(*(writer(row) for row in reqs))
         elapsed = time.perf_counter() - t0
         counters = dict(meter.counts)
-    # SIGKILL above. New process, same bucket, no local state.
+    # SIGKILL above. Restart the storage server too when we own its volume.
+    if restart:
+        meter.origin = restart()
     t1 = time.perf_counter()
     async with server(engine, args, meter, prefix, period, client) as recovered:
         ready = time.perf_counter() - t1
@@ -296,19 +325,33 @@ async def trial(client, args, meter, engine, case, repeat, period, run_gate):
                 streams=streams, bytes=size, batch=batch, records=n, seconds=elapsed,
                 records_s=n/elapsed, p50_ms=quantile(lat, .5), p95_ms=quantile(lat, .95),
                 p99_ms=quantile(lat, .99), storage=counters, restart_s=ready,
-                verified=n + streams*batch + (2 if guarded else 0), gate=bool(guarded))
+                verified=n + streams*batch + (2 if guarded else 0), gate=bool(guarded),
+                storage_restarted=bool(restart))
 
 
 async def main(args):
-    assert __debug__, "do not run with -O"
+    if not __debug__:
+        raise RuntimeError("verification requires Python assertions, remove -O")
+    if args.rounds < 1:
+        raise ValueError("rounds must be positive")
+    executables = {"proxy": args.proxy, "s2": args.s2}
+    if args.rustfs:
+        executables["rustfs"] = args.rustfs
+
+    def hashes():
+        return {name + "_sha256": hashlib.sha256(Path(shutil.which(path) or path).read_bytes()).hexdigest()
+                for name, path in executables.items()}
+
+    binaries = hashes()
     out = dict(s2=subprocess.check_output([args.s2, "--version"], text=True).strip(),
-               proxy_sha256=hashlib.sha256(Path(args.proxy).read_bytes()).hexdigest(),
+               **binaries,
                rustfs=(subprocess.check_output([args.rustfs, "--version"], text=True).splitlines()[0]
                        if args.rustfs else RUSTFS_IMAGE),
                python=platform.python_version(), aiohttp=aiohttp.__version__, host=platform.machine(),
                smoke=args.smoke, trials=[])
     checked_gate = set()
-    with storage(args.rustfs) as origin:
+    with storage(args.rustfs) as (origin, filesystem, restart):
+        out["storage_filesystem"] = filesystem
         async with aiohttp.ClientSession(auto_decompress=False) as backend, aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=90)) as client:
             meter = Meter(origin, backend)
@@ -323,7 +366,9 @@ async def main(args):
                         for engine in engines:
                             period = 50 if case == "50ms" else 5
                             result = await trial(client, args, meter, engine, case, repeat,
-                                                 period, engine not in checked_gate)
+                                                 period, engine not in checked_gate, restart)
+                            if hashes() != binaries:
+                                raise RuntimeError("binary changed during measurement, rerun from stable executables")
                             checked_gate.add(engine)
                             print(json.dumps(result), flush=True)
                             out["trials"].append(result)

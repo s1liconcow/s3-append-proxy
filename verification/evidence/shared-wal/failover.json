@@ -10,5 +10,7 @@
     0
   ],
   "cold_bucket_recovery": true,
-  "stalled_head": true
+  "stalled_head": true,
+  "storage_restarted": true,
+  "storage_filesystem": "ext4"
 }

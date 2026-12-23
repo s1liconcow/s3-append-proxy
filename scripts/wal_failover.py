@@ -8,11 +8,10 @@ import json
 from pathlib import Path
 import sqlite3
 import subprocess
-import tempfile
 
 import aiohttp
 from compare_s2 import (ACCESS_KEY, BUCKET, Meter, ROOT, SECRET_KEY, checked,
-                        clean_env, port, server, storage)
+                        clean_env, disk_workspace, port, server, storage)
 
 
 def ballot(directory):
@@ -37,7 +36,7 @@ def ballot(directory):
     return fields.get(1), fields.get(2)
 
 
-async def scenario(args, client, meter, root):
+async def scenario(args, client, meter, root, restart):
     voters = [1, 2, 3]
     urls = {i: f"http://127.0.0.1:{port()}" for i in voters}
     peers = ",".join(f"{i}={url}" for i, url in urls.items())
@@ -115,21 +114,26 @@ async def scenario(args, client, meter, root):
             assert recovered == b"0000000000000001"
             assert (await put(survivors[0], key, 0))["replayed"]
     # All voters have stopped. Rebuild from the bucket without any SQLite state.
+    if restart:
+        meter.origin = restart()
     async with server("proxy", args, meter, prefix, 5, client) as cold:
         for key in keys:
             assert await checked(client, "GET", f"{cold}/v1/objects/{key}") == b"0000000000000001"
     return dict(killed_leader=leader, elected=elected, term=term, new_term=new_term,
                 keys=len(keys), verified_records=2*len(keys), pending=pending,
-                cold_bucket_recovery=True, stalled_head=True)
+                cold_bucket_recovery=True, stalled_head=True, storage_restarted=bool(restart))
 
 
 async def main(args):
-    assert __debug__
-    with tempfile.TemporaryDirectory() as root, storage(args.rustfs) as origin:
+    if not __debug__:
+        raise RuntimeError("verification requires Python assertions, remove -O")
+    with disk_workspace() as root, storage(args.rustfs) as (origin, filesystem, restart):
         async with aiohttp.ClientSession(auto_decompress=False) as backend, aiohttp.ClientSession() as client:
             meter = Meter(origin, backend)
             async with meter.serve():
-                print(json.dumps(await scenario(args, client, meter, Path(root)), indent=2))
+                result = await scenario(args, client, meter, Path(root), restart)
+                result["storage_filesystem"] = filesystem
+                print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":
