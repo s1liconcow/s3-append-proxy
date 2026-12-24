@@ -1,11 +1,13 @@
 //! Local append state machines, sharded Raft replication, and ordered S3 archival.
 mod archive;
+mod manifests;
 mod replica;
 mod runtime;
 mod store;
 #[doc(hidden)]
 pub mod verification;
 
+pub(crate) use manifests::Record;
 pub use runtime::{Tier, TierConfig};
 
 use crate::{AppendReply, Config, ProxyError};

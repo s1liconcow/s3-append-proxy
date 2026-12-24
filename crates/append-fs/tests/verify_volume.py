@@ -11,9 +11,10 @@ from hashlib import sha256
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from rig import PREFIX, CApi, Http, Posix, Rig, lock
+from rig import EAGER, PREFIX, CApi, Http, Posix, Rig, lock
 
 LEASE = 2
+OPTIONS = ("--lease-seconds", str(LEASE), *EAGER)
 STAGES = [("create",), ("overwrite", "truncate"), ("append", "rename"), ("before",), ("after",),
           ("crash",), ("unlink", "replace"), ("race",), ("pause",)]
 FAULTS = {"before", "after", "crash", "race", "pause"}
@@ -77,7 +78,7 @@ class System:
         self.gate.fault, self.gate.marker, self.gate.drop_offset = None, b"", False
         self.gate.hits = set()
         threading.Thread(target=self.gate.serve_forever, daemon=True).start()
-        self.second = rig.gateway("second", "--lease-seconds", str(LEASE), mount=False)
+        self.second = rig.gateway("second", *OPTIONS, mount=False)
         self.others = {"second C": CApi(self.second.socket), "second HTTP": Http(self.second.http),
                        "second preload": Posix(PREFIX, self.second.preload_env())}
         self.start()
@@ -87,7 +88,7 @@ class System:
         self.main = "/w/file"
 
     def start(self):
-        self.first = self.rig.gateway("first", "--lease-seconds", str(LEASE), mount=False,
+        self.first = self.rig.gateway("first", *OPTIONS, mount=False,
                                       proxy=f"http://127.0.0.1:{self.gate.server_port}")
         self.c = CApi(self.first.socket)
         self.mine = {"first C": self.c, "first HTTP": Http(self.first.http),

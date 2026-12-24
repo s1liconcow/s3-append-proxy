@@ -531,6 +531,7 @@ pub async fn status(fs: &Fs) -> Res<Value> {
             "commits": load(|s| &s.batches),
             "commit_conflicts": load(|s| &s.conflicts),
             "freshness_probes": load(|s| &s.probes),
+            "granted_reads": load(|s| &s.granted),
             "uploaded_bytes": load(|s| &s.uploaded),
             "fetched_bytes": load(|s| &s.fetched),
             "cache_hits": load(|s| &s.cache_hits),

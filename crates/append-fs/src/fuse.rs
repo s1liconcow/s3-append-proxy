@@ -1,8 +1,10 @@
 //! FUSE frontend. The kernel checks permissions against fresh attributes.
 
 use crate::{
+    lend::Recall,
     model::BLOCK,
     ops::{self, Cred, New, Res},
+    readers::Readers,
     vfs::{Fs, Handle},
 };
 use bytes::Bytes;
@@ -11,21 +13,26 @@ use fuser::{
     INodeNo, InitFlags, KernelConfig, LockOwner, LockType, Mode, MountOption, OpenFlags, Owner,
     RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty,
     ReplyEntry, ReplyLock, ReplyOpen, ReplyStatfs, ReplyWrite, Request, RequestId, SecurityContext,
-    SessionACL, SetAttr, TimeOrNow, WriteFlags,
+    Session, SessionACL, SetAttr, TimeOrNow, WriteFlags,
 };
 use parking_lot::Mutex;
 use s3afs::protocol::{self, Attr, Kind, Lock, LockClass, LockKind, SetTime};
 use std::{
     collections::HashMap,
     ffi::OsStr,
+    fs::File,
     future::Future,
-    io,
-    os::unix::ffi::OsStrExt,
+    io::{self, Write},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    },
     path::Path,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
+    task::{Context, Waker},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -34,10 +41,13 @@ use tokio::{
 };
 
 const MAX_WRITE: u32 = 1024 * 1024;
+/// Copying this much takes long enough to let another thread serve meanwhile.
+const LARGE: usize = 256 * 1024;
 
 pub struct Mount {
     fs: Fs,
     runtime: runtime::Handle,
+    readers: Arc<Readers>,
     handles: Arc<Mutex<HashMap<u64, Arc<Handle>>>>,
     next: Arc<AtomicU64>,
     /// Lock requests that a signal can cancel.
@@ -127,6 +137,37 @@ fn lock(
     }
 }
 
+impl Drop for Mount {
+    fn drop(&mut self) {
+        self.fs.volume.connect_kernel(None);
+    }
+}
+
+/// Whether recalling attributes also stops a reply that is on its way. That
+/// came between Linux 5.4 and 5.10.
+fn recalls_replies() -> bool {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let mut parts = release.split(|c: char| !c.is_ascii_digit());
+    let mut part = || parts.next()?.parse::<u32>().ok();
+    (part(), part()) >= (Some(5), Some(10))
+}
+
+/// Make the kernel forget the attributes of an inode, but keep its pages.
+/// `fuser::Notifier` would not tell that the kernel does not know the inode.
+fn recall(device: OwnedFd) -> Recall {
+    const INVAL_INODE: u32 = 2;
+    let device = File::from(device);
+    Box::new(move |ino| {
+        let mut message = [0; 40];
+        message[..4].copy_from_slice(&40u32.to_ne_bytes());
+        message[4..8].copy_from_slice(&INVAL_INODE.to_ne_bytes());
+        message[16..24].copy_from_slice(&ino.to_ne_bytes());
+        // A negative offset leaves the page cache alone.
+        message[24..32].copy_from_slice(&(-1i64).to_ne_bytes());
+        (&device).write_all(&message)
+    })
+}
+
 impl Mount {
     /// Mount in the background. Dropping the session unmounts. The channel
     /// closes if someone else unmounts.
@@ -148,18 +189,27 @@ impl Mount {
         if allow_other {
             config.acl = SessionACL::All;
         }
-        config.n_threads = Some(std::thread::available_parallelism()?.get().clamp(2, 8));
+        let threads = std::thread::available_parallelism()?.get().clamp(2, 8);
+        config.n_threads = Some(threads);
+        let readers = Arc::new(Readers::new(threads));
         config.clone_fd = true;
         let mount = Self {
             ttl: fs.volume.options.max_staleness,
             fs,
             runtime: runtime::Handle::current(),
+            readers: readers.clone(),
             handles: Arc::default(),
             next: Arc::new(AtomicU64::new(1)),
             waiting: Arc::default(),
             _ended: ended,
         };
-        fuser::spawn_mount(mount, path, &config)
+        let volume = mount.fs.volume.clone();
+        let session = Session::new(mount, path, &config)?;
+        readers.watch(session.as_fd().try_clone_to_owned()?);
+        if recalls_replies() {
+            volume.connect_kernel(Some(recall(session.as_fd().try_clone_to_owned()?)));
+        }
+        session.spawn()
     }
 
     fn cred(uid: u32, gid: u32) -> Cred {
@@ -182,12 +232,24 @@ impl Mount {
         handles.get(&fh.0).cloned().ok_or(ops::Errno(libc::EBADF))
     }
 
+    /// Finish a request on this thread if it never has to wait. Most lookups
+    /// and cached reads do not, and handing them over would cost more than
+    /// the work itself.
     fn run(&self, task: impl Future<Output = ()> + Send + 'static) {
-        self.runtime.spawn(task);
+        let _handling = self.readers.begin();
+        let mut task = Box::pin(task);
+        let _entered = self.runtime.enter();
+        // Nothing needs to wake this poll. The new task polls again at once.
+        let mut context = Context::from_waker(Waker::noop());
+        if task.as_mut().poll(&mut context).is_pending() {
+            self.runtime.spawn(task);
+        }
     }
 
-    fn open_flags(ttl: Duration) -> FopenFlags {
-        if ttl.is_zero() {
+    /// The page cache splits a write where a new page begins, so that appends
+    /// of two mounts could mix. Files opened for appending bypass it.
+    fn open_flags(ttl: Duration, flags: i32) -> FopenFlags {
+        if ttl.is_zero() || flags & libc::O_APPEND != 0 {
             FopenFlags::FOPEN_DIRECT_IO | FopenFlags::FOPEN_PARALLEL_DIRECT_WRITES
         } else {
             FopenFlags::FOPEN_KEEP_CACHE
@@ -250,7 +312,9 @@ impl Filesystem for Mount {
         let mut wanted = InitFlags::FUSE_POSIX_LOCKS
             | InitFlags::FUSE_FLOCK_LOCKS
             | InitFlags::FUSE_ATOMIC_O_TRUNC
-            | InitFlags::FUSE_PARALLEL_DIROPS;
+            | InitFlags::FUSE_PARALLEL_DIROPS
+            // Shared mappings, which linkers and databases write through.
+            | InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP;
         if !self.ttl.is_zero() {
             wanted |= InitFlags::FUSE_AUTO_INVAL_DATA
                 | InitFlags::FUSE_DO_READDIRPLUS
@@ -278,16 +342,22 @@ impl Filesystem for Mount {
 
     fn lookup(&self, _request: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let (fs, name) = (self.fs.clone(), name.as_bytes().to_vec());
-        self.entry(reply, async move {
-            fs.lookup(&Self::cred(0, 0), parent.0, &name).await
+        let ttl = self.ttl;
+        self.run(async move {
+            match fs.lookup_lent(parent.0, &name).await {
+                Ok((attr, lent)) => {
+                    reply.entry_with_ttls(&ttl.max(lent), &ttl, &file_attr(&attr), Generation(0))
+                }
+                Err(code) => reply.error(error(code)),
+            }
         });
     }
 
     fn getattr(&self, _request: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
         let (fs, ttl) = (self.fs.clone(), self.ttl);
         self.run(async move {
-            match fs.getattr(ino.0).await {
-                Ok(attr) => reply.attr(&ttl, &file_attr(&attr)),
+            match fs.getattr_lent(ino.0).await {
+                Ok((attr, lent)) => reply.attr(&ttl.max(lent), &file_attr(&attr)),
                 Err(code) => reply.error(error(code)),
             }
         });
@@ -459,7 +529,7 @@ impl Filesystem for Mount {
                 Ok(handle) => {
                     let fh = next.fetch_add(1, Ordering::Relaxed);
                     handles.lock().insert(fh, handle);
-                    reply.opened(FileHandle(fh), Self::open_flags(ttl));
+                    reply.opened(FileHandle(fh), Self::open_flags(ttl, flags.0));
                 }
                 Err(code) => reply.error(error(code)),
             }
@@ -490,7 +560,7 @@ impl Filesystem for Mount {
                     let fh = next.fetch_add(1, Ordering::Relaxed);
                     let attr = file_attr(&handle.attr);
                     handles.lock().insert(fh, handle);
-                    let flags = Self::open_flags(ttl);
+                    let flags = Self::open_flags(ttl, flags);
                     reply.created(&ttl, &attr, Generation(0), FileHandle(fh), flags);
                 }
                 Err(code) => reply.error(error(code)),
@@ -513,7 +583,11 @@ impl Filesystem for Mount {
             Ok(handle) => handle,
             Err(code) => return reply.error(error(code)),
         };
+        let readers = self.readers.clone();
         self.run(async move {
+            if size as usize >= LARGE {
+                readers.copy();
+            }
             // The page cache also reads through write-only descriptors.
             let fs = &handle.fs;
             let result = if handle.readable() {
@@ -552,7 +626,11 @@ impl Filesystem for Mount {
             flags.0 & libc::O_APPEND != 0 && !write_flags.contains(WriteFlags::FUSE_WRITE_CACHE);
         let at = (!append).then_some(offset);
         let data = Bytes::copy_from_slice(data);
+        let readers = self.readers.clone();
         self.run(async move {
+            if data.len() >= LARGE {
+                readers.copy();
+            }
             match handle.write(at, data, None, false).await {
                 Ok((_, count)) => reply.written(count as u32),
                 Err(code) => reply.error(error(code)),
@@ -636,8 +714,11 @@ impl Filesystem for Mount {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        let handle = self.handle(fh);
+        let (handle, readers) = (self.handle(fh), self.readers.clone());
         self.run(async move {
+            if offset == 0 {
+                readers.long();
+            }
             let entries = async { handle?.listing(offset == 0).await };
             match entries.await {
                 Ok(entries) => {
@@ -664,7 +745,11 @@ impl Filesystem for Mount {
         mut reply: ReplyDirectoryPlus,
     ) {
         let (handle, ttl) = (self.handle(fh), self.ttl);
+        let readers = self.readers.clone();
         self.run(async move {
+            if offset == 0 {
+                readers.long();
+            }
             let entries = async {
                 let handle = handle?;
                 Ok((handle.listing(offset == 0).await?, handle.fs.clone()))

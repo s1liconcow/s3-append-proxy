@@ -29,6 +29,7 @@ protobuf = "2"
 raft = { version = "0.7", default-features = false, features = ["protobuf-codec"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
+s3-proxy-client = { path = "../s3-proxy-client" }
 s3s-sigv4 = "0.17"
 serde.workspace = true
 serde_json.workspace = true
@@ -36,6 +37,7 @@ sha2.workspace = true
 slog = "2"
 subtle = "2"
 tokio.workspace = true
+tower.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tempfile = "3"
@@ -44,7 +46,7 @@ verify-protocol.workspace = true
 [dev-dependencies]
 async-trait = "0.1"
 s3-proxy-client = { path = "../s3-proxy-client", features = ["database"] }
-tower.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [[bin]]
 name = "append-proxy"

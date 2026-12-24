@@ -18,7 +18,7 @@ use object_store::memory::InMemory;
 use s3_proxy_client::append::AppendClient;
 use std::{
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
@@ -31,6 +31,8 @@ pub struct Faults {
     pub rate: AtomicU64,
     /// Out of 100 pack reads, how many return a flipped bit.
     pub corrupt: AtomicU64,
+    /// Appends fail at once, and take effect some time after this ends.
+    pub delay_appends: AtomicBool,
     pub injected: AtomicU64,
     seed: AtomicU64,
 }
@@ -53,6 +55,19 @@ impl Faults {
 async fn inject(State(faults): State<Arc<Faults>>, request: Request, next: Next) -> Response {
     let read = request.method() == Method::GET && request.uri().path().contains("pack");
     let post = request.method() == Method::POST;
+    if post && faults.delay_appends.load(Ordering::SeqCst) {
+        let (parts, body) = request.into_parts();
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        tokio::spawn(async move {
+            while faults.delay_appends.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            next.run(Request::from_parts(parts, Body::from(bytes)))
+                .await;
+        });
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     if faults.hit(&faults.rate) {
         if post && faults.roll() < 50 {
             // The append commits, but its reply is lost.

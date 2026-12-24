@@ -533,14 +533,7 @@ async fn ssd_stages_during_s3_outage_restarts_and_frees_space_after_drain() {
     .await;
     assert_eq!(unblocked.receipt.offset, accepted * 1024);
     eventually(async || {
-        let db = rusqlite::Connection::open(directory.path().join("shard-0.sqlite")).ok()?;
-        let archived = db
-            .query_row(
-                "SELECT archived FROM objects WHERE key = 'ssd/log'",
-                [],
-                |r| r.get::<_, u64>(0),
-            )
-            .ok()?;
+        let archived = archived(&directory.path().join("shard-0.sqlite"), "ssd/log")?;
         (archived == accepted + 1).then_some(())
     })
     .await;
@@ -863,6 +856,14 @@ async fn memory_tier_recovers_archived_prefix_and_original_receipt_after_restart
     assert_eq!(all, b"first next");
 }
 
+/// The generation up to which a shard dropped the payloads of an object. Its
+/// tables may lack recent appends, so an empty queue there proves nothing.
+fn archived(database: &std::path::Path, key: &str) -> Option<u64> {
+    let db = rusqlite::Connection::open(database).ok()?;
+    let sql = "SELECT archived FROM objects WHERE key = ?1";
+    db.query_row(sql, [key], |row| row.get(0)).ok()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn drain_packs_backlog_with_bounded_writes_and_preserves_receipts() {
     use append_proxy::tier::{Tier, TierConfig};
@@ -935,14 +936,7 @@ async fn drain_packs_backlog_with_bounded_writes_and_preserves_receipts() {
         .unwrap();
 
     let database = dir.path().join("shard-0.sqlite");
-    eventually(async || {
-        let db = rusqlite::Connection::open(&database).ok()?;
-        let count: u64 = db
-            .query_row("SELECT count(*) FROM pending", [], |r| r.get(0))
-            .ok()?;
-        (count == 0).then_some(())
-    })
-    .await;
+    eventually(async || (archived(&database, key)? == 8).then_some(())).await;
 
     // Two capped packs, one singleton before the oversized append, that
     // oversized singleton, and one final pack. Each uses one data and one
@@ -1024,14 +1018,7 @@ async fn drain_packs_backlog_with_bounded_writes_and_preserves_receipts() {
         .state
         .reject_manifest_writes
         .store(false, Ordering::Relaxed);
-    eventually(async || {
-        let db = rusqlite::Connection::open(&database).ok()?;
-        let count: u64 = db
-            .query_row("SELECT count(*) FROM pending", [], |r| r.get(0))
-            .ok()?;
-        (count == 0).then_some(())
-    })
-    .await;
+    eventually(async || (archived(&database, key)? == 10).then_some(())).await;
     assert_eq!(
         stream.try_collect::<Vec<_>>().await.unwrap().concat(),
         [&actual[2..], b"iijj"].concat()

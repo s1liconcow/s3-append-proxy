@@ -15,7 +15,10 @@ from pathlib import Path
 from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[3]
-BIN = ROOT / "target/release"
+BIN = Path(os.environ.get("S3AFS_TEST_BIN", ROOT / "target/release"))
+# Take read grants at the first chance.
+EAGER = ("--grant-probes", "1", "--grant-quiet-ms", "40")
+SHARDS = ("--local-state-bytes", "530000000", "--raft-shards", "8")
 PREFIX = "/s3afs-test"  # Never exists locally, so a bypass cannot go unnoticed.
 
 
@@ -40,9 +43,10 @@ def free_port():
 
 
 class Rig:
-    """`proxy_args` choose the storage behind the proxy."""
+    """`proxy_args` choose the storage behind the proxy. If `embedded` names a
+    gateway, that one must start first and runs the proxy in its own process."""
 
-    def __init__(self, directory, proxy_args=("--memory",), env=None):
+    def __init__(self, directory, proxy_args=("--memory",), env=None, embedded=None):
         self.directory = Path(directory)
         self.env = {**os.environ, "NO_PROXY": "127.0.0.1", **(env or {})}
         self.children = []
@@ -50,10 +54,12 @@ class Rig:
         port = free_port()
         self.origin = f"http://127.0.0.1:{port}"
         self.env.update(S3AFS_PROXY=self.origin, S3AFS_VOLUME="test")
-        shards = ["--local-state-bytes", "500000000", "--raft-shards", "4"]
-        self.spawn("proxy", [BIN / "append-proxy", "--listen", f"127.0.0.1:{port}",
-                             "--max-inflight", "256",
-                             *(shards if "--memory" in proxy_args else []), *proxy_args])
+        self.embedded = embedded
+        self.proxy_args = ("--listen", f"127.0.0.1:{port}", "--max-inflight", "256",
+                           *(SHARDS if "--memory" in proxy_args else []), *proxy_args)
+        if embedded:
+            return
+        self.spawn("proxy", [BIN / "append-proxy", *self.proxy_args])
         self.wait(lambda: self.healthy(port), "the proxy to start")
         # Every method then acts as the user running the test.
         self.s3afs("format", "--uid", str(os.getuid()), "--gid", str(os.getgid()))
@@ -123,6 +129,8 @@ class Gateway:
         if mount:
             rig.mounts.append(str(self.mount))
             options = ("--mount", self.mount, *options)
+        if name == rig.embedded:
+            options = (*options, "--create", "--", *rig.proxy_args)
         self.child = rig.spawn(name, [
             BIN / "s3afs", "serve", "--socket", self.socket,
             "--http", f"127.0.0.1:{self.http}", "--nfs", f"127.0.0.1:{self.nfs}",

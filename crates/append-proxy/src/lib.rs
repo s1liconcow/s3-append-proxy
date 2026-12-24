@@ -7,8 +7,10 @@ mod gc;
 mod snapshots;
 use snapshots::{DirectoryCache, Head, Root};
 pub mod s3;
+pub mod server;
 mod sessions;
 pub mod tier;
+mod turns;
 pub mod wal;
 
 use append_core::{
@@ -33,6 +35,7 @@ use object_store::{
 };
 use serde::Serialize;
 use std::{
+    borrow::Borrow,
     future::Future,
     ops::Range,
     sync::{
@@ -134,9 +137,10 @@ impl std::fmt::Display for ProxyError {
     }
 }
 impl std::error::Error for ProxyError {}
-impl IntoResponse for ProxyError {
-    fn into_response(self) -> Response {
-        let (status, code) = match &self {
+impl ProxyError {
+    /// The HTTP status and the name of this error.
+    fn code(&self) -> (StatusCode, &'static str) {
+        match self {
             Self::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
             Self::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
             Self::NotFound => (StatusCode::NOT_FOUND, "not_found"),
@@ -149,7 +153,12 @@ impl IntoResponse for ProxyError {
             Self::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "retry_same_request"),
             Self::RequestTimeout => (StatusCode::REQUEST_TIMEOUT, "request_timeout"),
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
-        };
+        }
+    }
+}
+impl IntoResponse for ProxyError {
+    fn into_response(self) -> Response {
+        let (status, code) = self.code();
         let mut response = (
             status,
             Json(serde_json::json!({"error":code,"message":self.to_string()})),
@@ -537,7 +546,7 @@ fn manifest_etag(manifest: &Manifest) -> Result<String, ProxyError> {
 
 fn read_entries<F, Fetch>(
     full_length: u64,
-    entries: Vec<Entry>,
+    entries: impl IntoIterator<Item = impl Borrow<Entry>>,
     etag: String,
     range_header: Option<&str>,
     config: &Config,
@@ -553,11 +562,12 @@ where
         .into_iter()
         .enumerate()
         .filter_map(|(index, entry)| {
+            let entry = entry.borrow();
             let start = range.start.max(entry.offset);
             let end = range.end.min(entry.offset + entry.length);
             (start < end).then(|| {
                 let slice = (start - entry.offset) as usize..(end - entry.offset) as usize;
-                (index as u64 + 1, entry, slice)
+                (index as u64 + 1, entry.clone(), slice)
             })
         })
         .collect();
@@ -732,11 +742,7 @@ impl Backend {
         match self {
             Self::Wal(service) => Ok(Pinned::Wal(service.view(key, range, head).await?)),
             Self::Direct(service) => Ok(Pinned::Direct(service, service.head(key).await?)),
-            Self::Tiered(service) => {
-                let manifest = service.snapshot(key).await?;
-                let etag = manifest_etag(&manifest)?;
-                Ok(Pinned::Tiered(service, manifest, etag))
-            }
+            Self::Tiered(service) => Ok(Pinned::Tiered(service, service.record(key).await?)),
         }
     }
 }
@@ -746,23 +752,39 @@ impl Backend {
 enum Pinned<'a> {
     Wal(wal::View),
     Direct(&'a AppendService, Head),
-    Tiered(&'a tier::Tier, Manifest, String),
+    Tiered(&'a tier::Tier, Arc<tier::Record>),
 }
 
 impl Pinned<'_> {
-    fn metadata(&self) -> (u64, &str) {
+    fn length(&self) -> u64 {
         match self {
-            Self::Wal(view) => (view.length, &view.etag),
-            Self::Direct(_, head) => (head.root.length, &head.etag),
-            Self::Tiered(_, manifest, tag) => (manifest.length, tag),
+            Self::Wal(view) => view.length,
+            Self::Direct(_, head) => head.root.length,
+            Self::Tiered(_, record) => record.manifest.length,
         }
     }
 
-    async fn read(self, key: &str, range: Option<&str>) -> Result<ReadResult, ProxyError> {
+    /// A tier hashes the whole manifest for it, once per version.
+    fn etag(&self) -> &str {
+        match self {
+            Self::Wal(view) => &view.etag,
+            Self::Direct(_, head) => &head.etag,
+            Self::Tiered(_, record) => record.etag(),
+        }
+    }
+
+    async fn read(
+        self,
+        key: &str,
+        range: Option<&str>,
+        etag: String,
+    ) -> Result<ReadResult, ProxyError> {
         match self {
             Self::Wal(view) => Ok(view.read()),
             Self::Direct(service, head) => service.read_head(head, range).await,
-            Self::Tiered(service, manifest, _) => service.read_manifest(key, manifest, range),
+            Self::Tiered(service, record) => {
+                service.read_committed(key, &record.manifest, etag, range)
+            }
         }
     }
 }
@@ -987,17 +1009,24 @@ async fn object_request(
         Pinned::Wal(view) => Some(view.start),
         _ => None,
     };
-    let (length, etag) = pinned.metadata();
-    if parts
+    let length = pinned.length();
+    let condition = parts
         .headers
         .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.split(',')
-                .map(str::trim)
-                .any(|tag| tag == "*" || tag == etag)
-        })
-    {
+        .and_then(|v| v.to_str().ok());
+    // A client that follows a growing object asks for each version once, and
+    // needs no validator.
+    let minimal = condition.is_none()
+        && parts
+            .headers
+            .get("prefer")
+            .is_some_and(|v| v == "return=minimal");
+    let etag = if minimal { "" } else { pinned.etag() };
+    if condition.is_some_and(|v| {
+        v.split(',')
+            .map(str::trim)
+            .any(|tag| tag == "*" || tag == etag)
+    }) {
         let mut response = StatusCode::NOT_MODIFIED.into_response();
         response.headers_mut().insert(
             header::ETAG,
@@ -1015,7 +1044,8 @@ async fn object_request(
             stream: stream::empty().boxed(),
         }
     } else {
-        pinned.read(&key, range).await?
+        let etag = etag.to_owned();
+        pinned.read(&key, range, etag).await?
     };
     let status = if read.partial {
         StatusCode::PARTIAL_CONTENT
@@ -1045,10 +1075,12 @@ async fn object_request(
         HeaderValue::from_str(&(read.range.end - read.range.start).to_string())
             .expect("numeric header"),
     );
-    headers.insert(
-        header::ETAG,
-        HeaderValue::from_str(&read.etag).expect("digest etag"),
-    );
+    if !minimal {
+        headers.insert(
+            header::ETAG,
+            HeaderValue::from_str(&read.etag).expect("digest etag"),
+        );
+    }
     if read.partial {
         headers.insert(
             header::CONTENT_RANGE,

@@ -3,7 +3,7 @@ mod oracle;
 
 use super::{
     replica::{Position, Replica},
-    store::Store,
+    store::{Store, FRESH_ENTRIES, LOG_TAIL},
     Command, DrainRecord, Limits,
 };
 use crate::{manifest_etag, read_entries, AppendService, Config, ProxyError};
@@ -205,10 +205,10 @@ impl Group {
         let reachable = !self.partitioned(from, to);
         if reachable {
             let follower = self.nodes[to].as_mut().unwrap();
-            let old = follower.store.applied()?;
+            let old = follower.store.applied();
             follower.step(message)?;
             self.poll(to, verdicts)?;
-            if snapshot && self.nodes[to].as_ref().unwrap().store.applied()? > old {
+            if snapshot && self.nodes[to].as_ref().unwrap().store.applied() > old {
                 verdicts.witness("snapshot_catchup");
             }
         }
@@ -254,7 +254,7 @@ impl Group {
         verdicts: &mut Verdicts,
     ) -> Result<()> {
         let replica = self.nodes[node].as_mut().unwrap();
-        let position = replica.propose(Command::Append {
+        let position = replica.propose(&Command::Append {
             key: self.key.clone(),
             request_id: intent.id.clone(),
             payload: Bytes::copy_from_slice(&intent.data),
@@ -324,7 +324,8 @@ impl World {
             max_append_bytes: 4096,
             ..Config::default()
         };
-        let limits = Limits::new(&config, 64 * 1024);
+        // Large enough for the cache to keep manifests from the tables for a while.
+        let limits = Limits::new(&config, 256 * 1024);
         let archive = Arc::new(AppendService::new(
             Arc::new(InMemory::new()),
             config.clone(),
@@ -505,13 +506,17 @@ impl World {
                 if replica.store.manifest(&group.key)?.is_some() {
                     verdicts.witness("ssd_restart_with_data");
                 }
+                if replica.store.behind() > 0 {
+                    verdicts.witness("ssd_restart_repeats_log");
+                }
                 group.nodes[node] = Some(replica);
                 group.poll(node, verdicts)?;
                 group.advance(6, verdicts)?;
             }
             "compact" => {
                 let node = group.leader().unwrap();
-                for _ in 0..34 {
+                // Enough to drop log entries that a stopped follower lacks.
+                for _ in 0..FRESH_ENTRIES + LOG_TAIL + 2 {
                     group.generated += 1;
                     let intent = Intent {
                         id: format!("id-{}", group.generated),
@@ -601,7 +606,7 @@ impl World {
                 recovered.campaign()?;
                 recovered.poll()?;
                 let position = recovered
-                    .propose(Command::ImportArchive {
+                    .propose(&Command::ImportArchive {
                         key: group.key.clone(),
                         manifest: archived.manifest,
                     })?
@@ -653,7 +658,7 @@ impl World {
                 if verb == "lose_archive" && command.is_ok() {
                     group.lost_drain_reply = true;
                 } else if let (Ok(command), Some(node)) = (command, group.leader()) {
-                    group.nodes[node].as_mut().unwrap().propose(command)?;
+                    group.nodes[node].as_mut().unwrap().propose(&command)?;
                     group.poll(node, verdicts)?;
                     if group.lost_drain_reply {
                         group.lost_drain_reply = false;
@@ -669,7 +674,7 @@ impl World {
     fn check(&mut self) -> Result<()> {
         for group in &self.groups {
             for replica in group.nodes.iter().flatten() {
-                let expected = group.history.applied_count(replica.store.applied()?);
+                let expected = group.history.applied_count(replica.store.applied());
                 let (manifest, archived) =
                     replica.store.local_state(&group.key)?.unwrap_or_default();
                 self.verdicts.check(
@@ -709,7 +714,7 @@ impl World {
                             Ok::<_, anyhow::Error>((
                                 replica.leader(),
                                 replica.is_leader(),
-                                replica.store.applied()?,
+                                replica.store.applied(),
                             ))
                         })
                         .transpose()

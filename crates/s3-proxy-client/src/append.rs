@@ -3,16 +3,19 @@
 pub use append_core::Receipt;
 use append_core::{validate_object_key, validate_request_id};
 use bytes::Bytes;
-use http::{header, uri::PathAndQuery, HeaderMap, HeaderValue, Method, Response, StatusCode, Uri};
-use http_body_util::{BodyExt, Full, Limited};
+use http::{
+    header, uri::PathAndQuery, HeaderMap, HeaderName, HeaderValue, Method, Request, Response,
+    StatusCode, Uri,
+};
+use http_body_util::{BodyExt, Either, Full, Limited};
 use hyper::body::Incoming;
 use percent_encoding::utf8_percent_encode;
 use serde::Deserialize;
-use std::{ops::Range, sync::Arc, time::Duration};
+use std::{future::Future, ops::Range, pin::Pin, sync::Arc, time::Duration};
 use thiserror::Error;
 use tokio::time::timeout;
 
-use crate::{endpoint_host, new_transport, request, Transport, QUERY_ESCAPE};
+use crate::{endpoint_host, new_transport, request, RequestBody, Transport, QUERY_ESCAPE};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct AppendReply {
@@ -67,6 +70,16 @@ impl AppendClientBuilder {
     }
 
     pub fn build(self) -> Result<AppendClient, Error> {
+        let http = Box::new(new_transport()?);
+        self.build_on(Route::Http(http))
+    }
+
+    /// Use an append service in this process instead of the endpoint.
+    pub fn build_local(self, service: Arc<dyn LocalService>) -> Result<AppendClient, Error> {
+        self.build_on(Route::Local(service))
+    }
+
+    fn build_on(self, route: Route) -> Result<AppendClient, Error> {
         endpoint_host(&self.endpoint, self.allow_http)?;
         let authorization = self
             .bearer
@@ -86,7 +99,7 @@ impl AppendClientBuilder {
                 authorization,
                 timeout: self.timeout,
             }),
-            http: new_transport()?,
+            route,
         })
     }
 }
@@ -97,11 +110,51 @@ struct Config {
     timeout: Duration,
 }
 
+type ResponseBody = Either<Incoming, Full<Bytes>>;
+
+pub type LocalFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// An append service in the process of its client.
+pub trait LocalService: Send + Sync {
+    /// Answer a request to its HTTP interface.
+    fn request(
+        &self,
+        request: Request<RequestBody>,
+    ) -> LocalFuture<'static, Result<Response<Bytes>, Error>>;
+
+    /// Whether the methods below can serve this object. They do the same as
+    /// the HTTP requests, without the cost of building and parsing messages.
+    fn serves(&self, key: &str) -> bool;
+
+    fn append<'a>(
+        &'a self,
+        key: &'a str,
+        request_id: &'a str,
+        payload: Bytes,
+        expected_offset: Option<u64>,
+    ) -> LocalFuture<'a, Result<AppendReply, StatusCode>>;
+
+    fn length<'a>(&'a self, key: &'a str) -> LocalFuture<'a, Result<u64, StatusCode>>;
+
+    /// Return this range, or less if the object ends within it.
+    fn read<'a>(
+        &'a self,
+        key: &'a str,
+        range: Range<u64>,
+    ) -> LocalFuture<'a, Result<Bytes, StatusCode>>;
+}
+
+#[derive(Clone)]
+enum Route {
+    Http(Box<Transport>),
+    Local(Arc<dyn LocalService>),
+}
+
 /// Clone the client to reuse its connection pool.
 #[derive(Clone)]
 pub struct AppendClient {
     config: Arc<Config>,
-    http: Transport,
+    route: Route,
 }
 
 impl AppendClient {
@@ -129,6 +182,23 @@ impl AppendClient {
             return Err(Error::Intent);
         }
         let target = object_target(key)?;
+        let length = payload.len() as u64;
+        let valid = |receipt: &Receipt| {
+            receipt.request_id == request_id
+                && receipt.length == length
+                && expected_offset.is_none_or(|offset| receipt.offset == offset)
+                && receipt.offset.checked_add(length) == Some(receipt.total_length)
+                && receipt.generation != 0
+        };
+        if let Some(service) = self.local(key) {
+            let reply = service.append(key, request_id, payload, expected_offset);
+            let reply = self.finish(reply).await?;
+            return if valid(&reply.receipt) {
+                Ok(reply)
+            } else {
+                Err(Error::Response)
+            };
+        }
         let mut headers = HeaderMap::new();
         headers.insert(
             "idempotency-key",
@@ -137,7 +207,6 @@ impl AppendClient {
         if let Some(offset) = expected_offset {
             headers.insert("append-offset", offset.into());
         }
-        let length = payload.len() as u64;
         timeout(self.config.timeout, async {
             let response = self.send(Method::POST, target, headers, payload).await?;
             let status = response.status();
@@ -146,14 +215,7 @@ impl AppendClient {
             }
             let bytes = response_bytes(response, 8192).await?;
             let reply: AppendReply = serde_json::from_slice(&bytes).map_err(|_| Error::Response)?;
-            let receipt = &reply.receipt;
-            if receipt.request_id != request_id
-                || receipt.length != length
-                || expected_offset.is_some_and(|offset| receipt.offset != offset)
-                || receipt.offset.checked_add(length) != Some(receipt.total_length)
-                || receipt.generation == 0
-                || reply.replayed != (status == StatusCode::OK)
-            {
+            if !valid(&reply.receipt) || reply.replayed != (status == StatusCode::OK) {
                 return Err(Error::Response);
             }
             Ok(reply)
@@ -162,15 +224,31 @@ impl AppendClient {
         .map_err(|_| Error::Timeout)?
     }
 
-    async fn head(&self, key: &str) -> Result<Response<Incoming>, Error> {
+    /// Wait for a service in this process as long as for one elsewhere.
+    async fn finish<T>(&self, reply: LocalFuture<'_, Result<T, StatusCode>>) -> Result<T, Error> {
+        timeout(self.config.timeout, reply)
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(Error::Status)
+    }
+
+    /// Whether the service runs in this process.
+    pub fn is_local(&self) -> bool {
+        matches!(self.route, Route::Local(_))
+    }
+
+    /// The service in this process, if it can serve this object directly.
+    fn local(&self, key: &str) -> Option<&dyn LocalService> {
+        match &self.route {
+            Route::Local(service) if service.serves(key) => Some(&**service),
+            _ => None,
+        }
+    }
+
+    async fn head(&self, key: &str, headers: HeaderMap) -> Result<Response<ResponseBody>, Error> {
         timeout(
             self.config.timeout,
-            self.send(
-                Method::HEAD,
-                object_target(key)?,
-                HeaderMap::new(),
-                Bytes::new(),
-            ),
+            self.send(Method::HEAD, object_target(key)?, headers, Bytes::new()),
         )
         .await
         .map_err(|_| Error::Timeout)?
@@ -178,7 +256,14 @@ impl AppendClient {
 
     /// Return the current length, or `None` for an absent object.
     pub async fn length(&self, key: &str) -> Result<Option<u64>, Error> {
-        let response = self.head(key).await?;
+        if let Some(service) = self.local(key) {
+            return match self.finish(service.length(key)).await {
+                Ok(length) => Ok(Some(length)),
+                Err(Error::Status(StatusCode::NOT_FOUND)) => Ok(None),
+                Err(error) => Err(error),
+            };
+        }
+        let response = self.head(key, without_validator()).await?;
         match response.status() {
             StatusCode::OK => response
                 .headers()
@@ -193,7 +278,7 @@ impl AppendClient {
 
     /// Return the current object validator used for conditional retirement.
     pub async fn validator(&self, key: &str) -> Result<String, Error> {
-        let response = self.head(key).await?;
+        let response = self.head(key, HeaderMap::new()).await?;
         if response.status() != StatusCode::OK {
             return Err(Error::Status(response.status()));
         }
@@ -235,7 +320,15 @@ impl AppendClient {
         }
         let size = usize::try_from(range.end - range.start).map_err(|_| Error::Range)?;
         let target = object_target(key)?;
-        let mut headers = HeaderMap::new();
+        if let Some(service) = self.local(key) {
+            let bytes = self.finish(service.read(key, range)).await?;
+            return if bytes.len() == size {
+                Ok(bytes)
+            } else {
+                Err(Error::Response)
+            };
+        }
+        let mut headers = without_validator();
         let bounds = format!("{}-{}", range.start, range.end - 1);
         headers.insert(
             header::RANGE,
@@ -278,7 +371,7 @@ impl AppendClient {
         target: PathAndQuery,
         mut headers: HeaderMap,
         body: Bytes,
-    ) -> Result<Response<Incoming>, Error> {
+    ) -> Result<Response<ResponseBody>, Error> {
         if let Some(authorization) = &self.config.authorization {
             headers.insert(header::AUTHORIZATION, authorization.clone());
         }
@@ -289,8 +382,25 @@ impl AppendClient {
             headers,
             Full::new(body),
         )?;
-        self.http.request(request).await.map_err(Error::Transport)
+        match &self.route {
+            Route::Http(http) => {
+                let response = http.request(request).await.map_err(Error::Transport)?;
+                Ok(response.map(Either::Left))
+            }
+            Route::Local(service) => {
+                let response = service.request(request).await?;
+                Ok(response.map(|body| Either::Right(body.into())))
+            }
+        }
     }
+}
+
+/// Computing an ETag that nobody reads can take longer than the request.
+fn without_validator() -> HeaderMap {
+    HeaderMap::from_iter([(
+        HeaderName::from_static("prefer"),
+        HeaderValue::from_static("return=minimal"),
+    )])
 }
 
 fn object_target(key: &str) -> Result<PathAndQuery, Error> {
@@ -300,7 +410,7 @@ fn object_target(key: &str) -> Result<PathAndQuery, Error> {
         .map_err(|_| Error::Key)
 }
 
-async fn response_bytes(response: Response<Incoming>, limit: usize) -> Result<Bytes, Error> {
+async fn response_bytes(response: Response<ResponseBody>, limit: usize) -> Result<Bytes, Error> {
     Ok(Limited::new(response.into_body(), limit)
         .collect()
         .await

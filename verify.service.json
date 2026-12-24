@@ -16,6 +16,8 @@
     "crates/append-proxy/src/snapshots.rs",
     "crates/append-proxy/src/lib.rs",
     "crates/append-proxy/src/main.rs",
+    "crates/append-proxy/src/server.rs",
+    "crates/append-proxy/src/turns.rs",
     "crates/append-verification/Cargo.toml",
     "crates/append-verification/src/main.rs",
     "crates/append-verification/src/wire.rs",

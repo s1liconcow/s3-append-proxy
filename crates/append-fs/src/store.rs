@@ -38,6 +38,11 @@ impl Store {
         }
     }
 
+    /// Whether an append can finish without waiting for a connection.
+    pub fn is_local(&self) -> bool {
+        self.client.is_local()
+    }
+
     fn key(&self, name: &str) -> String {
         format!("{}/{name}", self.base)
     }

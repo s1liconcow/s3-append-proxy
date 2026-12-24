@@ -33,7 +33,7 @@ impl Replica {
         let wire_limit = (limits.append + 8192) as u64;
         let config = Config {
             id,
-            applied: store.applied()?,
+            applied: store.applied(),
             election_tick: 12,
             heartbeat_tick: 2,
             min_election_tick: election_tick.unwrap_or(0),
@@ -89,13 +89,13 @@ impl Replica {
         }
     }
 
-    pub fn propose(&mut self, command: Command) -> Result<Option<Position>> {
+    pub fn propose(&mut self, command: &Command) -> Result<Option<Position>> {
         if !self.is_leader() {
             return Ok(None);
         }
         let index = self.raw.raft.raft_log.last_index() + 1;
         let term = self.raw.raft.term;
-        match self.raw.propose(Vec::new(), bincode::serialize(&command)?) {
+        match self.raw.propose(Vec::new(), bincode::serialize(command)?) {
             Ok(()) => Ok(Some((index, term))),
             Err(raft::Error::ProposalDropped) => Ok(None),
             Err(error) => Err(error.into()),
@@ -116,6 +116,24 @@ impl Replica {
 
     pub fn poll(&mut self) -> Result<Output> {
         let mut out = Output::default();
+        if self.raw.has_ready() {
+            // Everything in `out` leaves this replica after the transaction.
+            // One transaction, and so one sync, then covers the whole round.
+            let store = self.store.clone();
+            store.atomically(|| self.advance(&mut out))?;
+        }
+        let applied = self.store.applied();
+        self.reads.retain(|ticket, index| {
+            if *index > applied {
+                return true;
+            }
+            out.reads.push(*ticket);
+            false
+        });
+        Ok(out)
+    }
+
+    fn advance(&mut self, out: &mut Output) -> Result<()> {
         while self.raw.has_ready() {
             let mut ready = self.raw.ready();
             let snapshot = (ready.snapshot() != &Snapshot::default()).then_some(ready.snapshot());
@@ -148,14 +166,6 @@ impl Replica {
             );
             self.raw.advance_apply();
         }
-        let applied = self.store.applied()?;
-        self.reads.retain(|ticket, index| {
-            if *index > applied {
-                return true;
-            }
-            out.reads.push(*ticket);
-            false
-        });
-        Ok(out)
+        Ok(())
     }
 }

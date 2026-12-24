@@ -119,6 +119,16 @@ pub async fn check(fs: &Fs, data: bool) -> Result<Report> {
             }
             previous = (ino, end);
         }
+        let (low, high) = grants();
+        for (key, value) in catalog.range(&low, &high) {
+            let session = key_id(key);
+            decode::<Grant>(value).context("damaged grant record")?;
+            if catalog.get(&session_key(session)).is_none() {
+                report
+                    .problems
+                    .push(format!("session {session:016x} ended but holds a grant"));
+            }
+        }
         let control: Control = decode(catalog.get(&control_key()).context("missing totals")?)?;
         if (control.inodes, control.bytes) != (inodes.len() as u64, report.bytes) {
             report.problems.push("the volume totals are wrong".into());

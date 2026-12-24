@@ -19,6 +19,7 @@
     "crates/append-proxy/src/bin/tier-sim.rs",
     "crates/append-proxy/src/tier/mod.rs",
     "crates/append-proxy/src/tier/archive.rs",
+    "crates/append-proxy/src/tier/manifests.rs",
     "crates/append-proxy/src/tier/replica.rs",
     "crates/append-proxy/src/tier/runtime.rs",
     "crates/append-proxy/src/tier/store.rs",

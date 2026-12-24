@@ -192,8 +192,7 @@ impl Volume {
             receipt,
             clear_ids: options.clear_ids,
         };
-        let outcome = self.enqueue(op, options.lease)?;
-        match outcome.await.map_err(|_| Errno(libc::EIO))?? {
+        match self.submit_as(op, options.lease).await? {
             Out::Wrote { start, count } => {
                 if small {
                     self.count_small(ino, 1);
@@ -234,6 +233,8 @@ impl Volume {
         if let Some(error) = file.error.take() {
             return Err(error);
         }
+        // The file is marked as dirty, so nothing is lent from here on.
+        self.recall([ino]).await;
         let end = file.start + file.run.len() as u64;
         let extends = at == end && file.lease == options.lease;
         if !file.run.is_empty() && !extends {
@@ -359,7 +360,7 @@ impl Volume {
         if self.is_dirty(ino) {
             self.settle(ino).await;
         }
-        self.refresh().await
+        self.refresh_for(&[ino]).await
     }
 
     /// Start publishing runs that stopped growing, so other gateways see them.

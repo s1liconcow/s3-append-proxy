@@ -25,6 +25,13 @@ from rustfs_service import ACCESS_KEY, BUCKET, REGION, SECRET_KEY, rustfs
 RELEASE = ROOT / "target/release"
 
 
+def random_id():
+    """Like Kafka's own IDs, without a leading dash that would read as an option."""
+    while (made := base64.urlsafe_b64encode(uuid.uuid4().bytes).decode().rstrip("=")).startswith("-"):
+        pass
+    return made
+
+
 def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
@@ -144,10 +151,10 @@ def validate_archive(stack, work, name, voter, origin, env):
 
 
 def replicated_brokers(stack, work, kafka, endpoints, env):
-    cluster = base64.urlsafe_b64encode(uuid.uuid4().bytes).decode().rstrip("=")
+    cluster = random_id()
     brokers = [f"127.0.0.1:{port()}" for _ in range(3)]
     controllers = [f"127.0.0.1:{port()}" for _ in range(3)]
-    initial = ",".join(f"{i}@{address}:" + base64.urlsafe_b64encode(uuid.uuid4().bytes).decode().rstrip("=")
+    initial = ",".join(f"{i}@{address}:" + random_id()
                        for i, address in enumerate(controllers, 1))
     base = (ROOT / "kafka/single-node.properties").read_text()
     commands, nodes = [], []

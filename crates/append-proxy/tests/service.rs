@@ -1,4 +1,8 @@
-use append_proxy::{router, AppendService, Config, ProxyError};
+use append_proxy::{
+    router,
+    tier::{Tier, TierConfig},
+    AppendService, Config, ProxyError,
+};
 use axum::{
     body::Body,
     http::{Request, StatusCode},
@@ -445,4 +449,126 @@ async fn offline_collection_preserves_shared_packs_and_fences_retired_keys() {
             .deleted_segments,
         0
     );
+}
+
+/// Small appends run on the connection's thread while the shard is free, and
+/// the rest on the shard's own thread. Clients must not notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_shards_order_concurrent_appends_of_any_size() {
+    let disk = tempfile::tempdir().unwrap();
+    for directory in [None, Some(disk.path().to_owned())] {
+        let settings = TierConfig {
+            directory,
+            node_id: 1,
+            peers: Default::default(),
+            peer_token: None,
+            shards: 2,
+            state_bytes: 64 * 1024 * 1024,
+            drain_batch_bytes: 0,
+            drain_batch_records: 64,
+            archive_id: None,
+        };
+        let tier = Tier::open(Config::default(), settings, None).await.unwrap();
+        let writers = (0..8u8).map(|writer| {
+            let tier = tier.clone();
+            tokio::spawn(async move {
+                let mut receipts = Vec::new();
+                for step in 0..30usize {
+                    let id = format!("{writer}-{step}");
+                    let size = [1, 5000, 100_000][(usize::from(writer) + step) % 3];
+                    let payload = Bytes::from(vec![writer; size]);
+                    let reply = tier.append("shared", &id, payload.clone(), None);
+                    let first = reply.await.unwrap();
+                    let again = tier.append("shared", &id, payload, None).await.unwrap();
+                    assert!(!first.replayed && again.replayed);
+                    assert_eq!(first.receipt, again.receipt);
+                    let own = format!("own-{writer}");
+                    let own = tier.append(&own, &id, Bytes::from_static(b"x"), Some(step as u64));
+                    assert_eq!(own.await.unwrap().receipt.total_length, step as u64 + 1);
+                    // A read begun after the acknowledgment includes the append.
+                    let manifest = tier.snapshot("shared").await.unwrap();
+                    assert!(manifest.length >= first.receipt.total_length);
+                    receipts.push((first.receipt, writer));
+                }
+                receipts
+            })
+        });
+        let mut receipts = Vec::new();
+        for writer in futures::future::join_all(writers).await {
+            receipts.extend(writer.unwrap());
+        }
+        receipts.sort_by_key(|(receipt, _)| receipt.offset);
+        let mut expected = Vec::new();
+        for ((receipt, writer), generation) in receipts.iter().zip(1..) {
+            assert_eq!(receipt.offset, expected.len() as u64);
+            assert_eq!(receipt.generation, generation);
+            expected.resize(expected.len() + receipt.length as usize, *writer);
+        }
+        let manifest = tier.snapshot("shared").await.unwrap();
+        let read = tier.read_manifest("shared", manifest, None).unwrap();
+        let read = read.stream.try_collect::<Vec<_>>().await.unwrap().concat();
+        assert!(read == expected);
+    }
+}
+/// Raft bounds the size of a round by the append limit. Appends that wait
+/// together for the disk may exceed it, and must all succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_small_append_limit_does_not_refuse_concurrent_appends() {
+    let disk = tempfile::tempdir().unwrap();
+    let settings = TierConfig {
+        directory: Some(disk.path().to_owned()),
+        node_id: 1,
+        peers: Default::default(),
+        peer_token: None,
+        shards: 1,
+        state_bytes: 64 * 1024 * 1024,
+        drain_batch_bytes: 0,
+        drain_batch_records: 64,
+        archive_id: None,
+    };
+    let config = Config {
+        max_append_bytes: 16 * 1024,
+        ..Config::default()
+    };
+    let tier = Tier::open(config, settings, None).await.unwrap();
+    let appends = (0..100).map(|id| {
+        let tier = tier.clone();
+        tokio::spawn(async move {
+            let payload = Bytes::from(vec![1; 16 * 1024]);
+            tier.append(&format!("log-{}", id % 8), &id.to_string(), payload, None)
+                .await
+        })
+    });
+    for reply in futures::future::join_all(appends).await {
+        assert!(!reply.unwrap().unwrap().replayed);
+    }
+}
+
+#[tokio::test]
+async fn a_client_can_decline_the_validator() {
+    let app = router(service(Arc::new(InMemory::new())), None, 4);
+    let send = |method: &str, headers: &[(&str, &str)]| {
+        let mut request = Request::builder().method(method).uri("/v1/objects/log");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let app = app.clone();
+        async move { app.oneshot(request.body(Body::from("body")).unwrap()).await }
+    };
+    let created = send("POST", &[("idempotency-key", "1")]).await.unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    for method in ["HEAD", "GET"] {
+        let full = send(method, &[]).await.unwrap();
+        let tag = full.headers()["etag"].to_str().unwrap();
+        let minimal = ("prefer", "return=minimal");
+        let short = send(method, &[minimal]).await.unwrap();
+        assert_eq!(short.status(), StatusCode::OK);
+        assert!(!short.headers().contains_key("etag"));
+        assert_eq!(short.headers()["content-length"], "4");
+        // A condition needs it.
+        let same = send(method, &[minimal, ("if-none-match", tag)]).await;
+        assert_eq!(same.unwrap().status(), StatusCode::NOT_MODIFIED);
+        let other = send(method, &[minimal, ("if-none-match", "\"x\"")]).await;
+        assert_eq!(other.unwrap().headers()["etag"], tag);
+    }
 }

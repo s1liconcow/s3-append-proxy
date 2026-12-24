@@ -113,7 +113,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install the FUSE and NFS clients
-        run: sudo apt-get update -qq && sudo apt-get install -y fuse3 nfs-common
+        run: sudo apt-get update -qq && sudo apt-get install -y fuse3 nfs-common libnfs14
       - run: >-
           cargo build --release --locked -p append-proxy -p append-fs
           -p append-fs-client -p append-fs-preload
@@ -121,6 +121,10 @@ jobs:
         run: sudo python3 crates/append-fs/tests/frontends.py --kernel-nfs
       - name: Compare them on RustFS
         run: sudo python3 crates/append-fs/tests/frontends.py --kernel-nfs --rustfs
+      - name: Compare them with the append service in a gateway
+        run: sudo python3 crates/append-fs/tests/frontends.py --kernel-nfs --embedded
+      - name: Change files under attributes that kernels keep
+        run: sudo python3 crates/append-fs/tests/attributes.py
       - run: python3 scripts/install-verifier.py
       - name: Verify visibility, retries, crash recovery and fencing
         run: .tools/bin/verify-local run verify.filesystem.json --out .verify/filesystem --runs 12 --steps 10 --seconds 240 --timeout 30 --seed 17
