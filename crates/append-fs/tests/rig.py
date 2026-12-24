@@ -55,7 +55,8 @@ class Rig:
                              "--max-inflight", "256",
                              *(shards if "--memory" in proxy_args else []), *proxy_args])
         self.wait(lambda: self.healthy(port), "the proxy to start")
-        self.s3afs("format")
+        # Every method then acts as the user running the test.
+        self.s3afs("format", "--uid", str(os.getuid()), "--gid", str(os.getgid()))
 
     def spawn(self, name, command, **env):
         log = open(self.directory / f"{name}.log", "ab")
@@ -125,7 +126,8 @@ class Gateway:
         self.child = rig.spawn(name, [
             BIN / "s3afs", "serve", "--socket", self.socket,
             "--http", f"127.0.0.1:{self.http}", "--nfs", f"127.0.0.1:{self.nfs}",
-            "--nfs-no-root-squash", *options], S3AFS_PROXY=proxy)
+            "--nfs-no-root-squash", "--http-uid", os.getuid(), "--http-gid", os.getgid(),
+            *options], S3AFS_PROXY=proxy)
         rig.wait(lambda: "\nready" in log.read_text(errors="replace")[before:]
                  or self.child.poll() is not None, f"gateway {name}")
         if self.child.poll() is not None:
