@@ -26,7 +26,6 @@ use super::super::test::test_user;
 use super::super::test::wait_until;
 use super::super::xdr::Reader;
 use super::super::xdr::Writer;
-use super::Error;
 use super::NOBODY;
 use super::Nfs4;
 use super::lock::LockType;
@@ -4503,33 +4502,72 @@ fn what_has_ended_can_be_named() {
             });
             [putfh(&file), (OP_LOCKU, unlock)]
         };
-        let locks = |harness: &Harness| harness.nfs.state.lock().locks.len();
-        // A lock stateid that was freed: unlocked, and locked, which brings it back
+        let kept = |harness: &Harness| {
+            let state = harness.nfs.state.lock();
+            (state.opens.len(), state.locks.len())
+        };
+        let held = |harness: &mut Harness| {
+            if filesystem_locks {
+                harness.nfs.state.lock().locks.len() == 1
+            } else {
+                harness.status(&lockt_ops(&file, clientid, b"other")) == DENIED
+            }
+        };
+        // A lock stateid that was freed: unlocked, and locked, which gives a new one
         let first = harness.ok(&lock_new(b"first"))[..16].to_vec();
         harness.ok(&unlock(&first));
         harness.ok(&[(OP_FREE_STATEID, first.clone())]);
-        assert_eq!(locks(&harness), 0);
+        assert_eq!(kept(&harness), (1, 0));
         harness.ok(&unlock(&first));
         harness.ok(&unlock(&ANONYMOUS_STATEID));
         let again = harness.ok(&known(&first))[..16].to_vec();
-        assert_eq!(again[4..], first[4..]);
-        assert_eq!(locks(&harness), 1);
+        assert_ne!(again[4..], first[4..]);
+        assert!(held(&mut harness));
         // The lock-owner is the same as before: its own lock is not in its way
-        harness.ok(&lock_new(b"first"));
-        assert_eq!(locks(&harness), 1);
-        // Its open, closed: another lock-owner's first lock, and a lock with a stateid
-        for lock in [lock_new(b"second"), known(&first)] {
-            harness.close(&file, &stateid);
-            assert_eq!(locks(&harness), 0);
-            harness.ok(&unlock(&first));
-            let taken = harness.ok(&lock)[..16].to_vec();
-            assert_eq!(locks(&harness), 1);
-            harness.ok(&unlock(&taken));
-        }
-        // It is closed by the stateid it had, with its locks, and leaves nothing open
+        assert_eq!(harness.ok(&lock_new(b"first"))[4..16], again[4..]);
+        assert_eq!(kept(&harness), (1, 1));
+        // Its open, closed: another lock-owner's first lock, through that open or none, and a
+        // lock with a stateid that has ended, or with none
         harness.close(&file, &stateid);
-        assert_eq!(locks(&harness), 0);
-        assert!(harness.nfs.state.lock().opens.is_empty());
+        assert_eq!(kept(&harness), (0, 0));
+        harness.ok(&unlock(&first));
+        let anonymous = lock_args(&ANONYMOUS_STATEID, clientid, b"second", 0, 100);
+        for lock in [
+            lock_new(b"second"),
+            [putfh(&file), (OP_LOCK, anonymous)],
+            known(&first),
+            known(&ANONYMOUS_STATEID),
+        ] {
+            let taken = harness.ok(&lock)[..16].to_vec();
+            assert!(held(&mut harness));
+            assert_eq!(kept(&harness), (1, 1));
+            // Closing the open that has ended does not drop it
+            harness.close(&file, &stateid);
+            assert!(held(&mut harness));
+            // The open made for it ends with it
+            harness.ok(&unlock(&taken));
+            assert_eq!(kept(&harness), (0, 0));
+        }
+        // Or with its stateid
+        let taken = harness.ok(&lock_new(b"second"))[..16].to_vec();
+        assert_eq!(kept(&harness), (1, 1));
+        if filesystem_locks {
+            harness.ok(&[(OP_FREE_STATEID, taken)]);
+            assert_eq!(kept(&harness), (0, 0));
+        } else {
+            // Or with the last part of what is locked
+            for (offset, left) in [(0, (1, 1)), (50, (0, 0))] {
+                let unlock = args(|out| {
+                    out.put_u32(2);
+                    out.put_u32(0);
+                    out.put_fixed(&taken);
+                    out.put_u64(offset);
+                    out.put_u64(50);
+                });
+                harness.ok(&[putfh(&file), (OP_LOCKU, unlock)]);
+                assert_eq!(kept(&harness), left);
+            }
+        }
         harness.finish();
     }
 }

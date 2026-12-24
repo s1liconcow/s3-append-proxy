@@ -120,6 +120,8 @@ pub(super) struct Open {
     handles: Vec<Arc<Handle>>,
     pub(super) owner: Owner,
     seqid: u32,
+    /// Made in place of one that ended, for the locks through it: see `Nfs4::open_to_lock`
+    pub(super) is_substitute: bool,
 }
 
 impl Open {
@@ -268,7 +270,7 @@ fn try_grant_open(
     let existing = state
         .opens
         .iter_mut()
-        .find(|(_, open)| open.node == node && open.owner == *owner);
+        .find(|(_, open)| open.node == node && open.owner == *owner && !open.is_substitute);
     let Some((id, open)) = existing else {
         let handle = take_handle()?;
         let keeps_cache = handle.file.keeps_cache();
@@ -278,6 +280,7 @@ fn try_grant_open(
             handles: vec![handle],
             owner: owner.clone(),
             seqid: 1,
+            is_substitute: false,
         };
         state.opens.insert(id, open);
         if !keeps_cache {
@@ -374,7 +377,7 @@ impl Nfs4 {
             let mut state = self.state.lock();
             let open = state.open_of(id, node)?;
             let Some(open) = open.and_then(|id| state.opens.get_mut(&id)) else {
-                // Not refused, though it has ended: see `revive`
+                // Not refused, though it has ended: see `open_to_lock`
                 put_stateid(out, 1, id);
                 return Ok(());
             };
@@ -421,7 +424,7 @@ impl Nfs4 {
         };
         context.stateid = None;
         let Some(EndedOpen { open, lock_owners }) = ended else {
-            // Not refused, as nothing is left to close: see `revive`
+            // Not refused, as nothing is left to close: see `open_to_lock`
             put_stateid(out, u32::MAX, 0);
             return Ok(());
         };
@@ -451,7 +454,7 @@ impl Nfs4 {
     /// [`Open::handle_for`]. None for the special stateids, which name no open, and where the
     /// open has no such handle: what is asked is then done as without an open, rather than
     /// refused, as macOS's client names its user's open whatever that open's access. So it is
-    /// where the open has ended: see `revive`
+    /// where the open has ended: see `open_to_lock`
     pub(super) fn open_handle(
         &self,
         id: Option<u64>,
@@ -467,61 +470,54 @@ impl Nfs4 {
         Ok(open.and_then(|open| open.handle_for(write).cloned()))
     }
 
-    /// Brings back what a LOCK of `node` names, if it has ended: the open `open`, or with none
-    /// the open of the lock stateid `lock`, and that stateid. Fails if it is not known.
+    /// The open that a LOCK of `node` goes through: the one it names, or if that has ended, one
+    /// that is made in its place, which all such locks of the file's share.
     ///
-    /// macOS's client shares one open of a file among all processes of a user, and one lock
-    /// stateid among the threads of a process. Where one of them closes the file while another
-    /// is about to lock it, the client may end the open or the lock stateid, and then use it all
-    /// the same. Told NFS4ERR_BAD_STATEID, it recovers the state of the whole mount, which may
+    /// macOS's client shares one open of a file among all processes of a user. Where one of them
+    /// closes the file while another is about to lock it, the client may end the open and the
+    /// lock stateids of all, and then name them all the same, or name none, by the anonymous
+    /// stateid. Told NFS4ERR_BAD_STATEID, it recovers the state of the whole mount, which may
     /// wait for the very operation that asked for it, and never ends. So that error is not
     /// answered: what ended already is no error to end, reading and writing are done as without
-    /// an open, and for a lock, the open is made anew. The client closes it by the same id
-    pub(super) fn revive(
-        &self,
-        open: Option<u64>,
-        lock: Option<u64>,
-        node: u64,
-        context: &Context,
-    ) -> Result {
+    /// an open, and a lock is taken through an open that lasts as long as such locks do, as no
+    /// CLOSE can be counted on: see `unlocked`
+    pub(super) fn open_to_lock(&self, named: u64, node: u64, context: &Context) -> Result<u64> {
+        let clientid = context.client(0);
         let mut handle = None;
         loop {
             let mut state = self.state.lock();
             if state.shut_down {
                 return Err(Error::Errno(libc::ENOTCONN));
             }
-            let ended = lock
-                .filter(|lock| !state.locks.contains_key(lock))
-                .map(|lock| state.ended_locks.iter().rposition(|(id, _)| *id == lock))
-                .map(|index| index.ok_or(NFS4ERR_IO))
-                .transpose()?;
-            let open = match (open, ended, lock) {
-                (Some(open), _, _) => open,
-                (_, Some(index), _) => state.ended_locks[index].1.open,
-                (_, _, Some(lock)) => state.locks[&lock].open,
-                (None, None, None) => return Ok(()),
+            if let Some(id) = state.open_of(named, node)? {
+                return Ok(id);
+            }
+            let substitute = state.opens.iter().find(|(_, open)| {
+                open.is_substitute && open.node == node && open.owner.clientid == clientid
+            });
+            if let Some((id, _)) = substitute {
+                return Ok(*id);
+            }
+            let Some(handle) = handle.take() else {
+                drop(state);
+                let file = self.fuse.open_file(node, libc::O_RDONLY)?;
+                handle = Some(Handle::new(&self.fuse, node, file));
+                continue;
             };
-            if state.open_of(open, node)?.is_none() {
-                let Some(handle) = handle.take() else {
-                    drop(state);
-                    let file = self.fuse.open_file(node, libc::O_RDONLY)?;
-                    handle = Some(Handle::new(&self.fuse, node, file));
-                    continue;
-                };
-                debug!("NFSv4 LOCK: open {open} of node {node} had ended");
-                let open_again = Open {
-                    node,
-                    handles: vec![handle],
-                    owner: Owner::of_ended(context.client(0), open),
-                    seqid: 1,
-                };
-                state.opens.insert(open, open_again);
-            }
-            if let Some((id, lock)) = ended.and_then(|index| state.ended_locks.remove(index)) {
-                debug!("NFSv4 LOCK: lock stateid {id} of node {node} had ended");
-                state.locks.insert(id, lock);
-            }
-            return Ok(());
+            debug!("NFSv4 LOCK: open {named} of node {node} had ended");
+            let id = state.next_id();
+            let open = Open {
+                node,
+                handles: vec![handle],
+                owner: Owner {
+                    clientid,
+                    name: Vec::new(),
+                },
+                seqid: 1,
+                is_substitute: true,
+            };
+            state.opens.insert(id, open);
+            return Ok(id);
         }
     }
 

@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::time::Instant;
 
 use super::super::xdr::Reader;
 use super::Context;
@@ -44,12 +45,6 @@ impl Owner {
             name: name.to_vec(),
         })
     }
-
-    /// The owner of an open made again after it ended, which no OPEN of the client's shares
-    pub(super) fn of_ended(clientid: u64, open: u64) -> Self {
-        let name = format!("ended open {open}").into_bytes();
-        Self { clientid, name }
-    }
 }
 
 #[derive(Debug, Default)]
@@ -61,8 +56,8 @@ pub(super) struct State {
     /// `Nfs4::shutdown` has closed every open, and none is made from then on
     pub(super) shut_down: bool,
     pub(super) locks: HashMap<u64, LockState>,
-    /// The last lock stateids that ended, the latest last: see `Nfs4::revive`
-    pub(super) ended_locks: VecDeque<(u64, LockState)>,
+    /// The last lock stateids that ended, the latest last: see `Nfs4::lock_stateid`
+    pub(super) ended_locks: VecDeque<EndedLock>,
     /// The ids FUSE locks carry for lock-owners
     pub(super) lock_owners: HashMap<Owner, u64>,
     /// The files opened so that what clients cached of their data no longer holds, each with
@@ -74,6 +69,14 @@ pub(super) struct State {
     all_cache_drop: u64,
     /// The last id given to a client, a stateid or a lock-owner
     last_id: u64,
+}
+
+/// A lock stateid that has ended
+#[derive(Debug)]
+pub(super) struct EndedLock {
+    pub(super) id: u64,
+    pub(super) lock: LockState,
+    pub(super) ended: Instant,
 }
 
 /// An open that has ended, and the lock-owners whose locks through it are to be dropped
@@ -101,7 +104,7 @@ impl State {
     }
 
     /// The open that a stateid names, its own or that of a lock-owner's through it, which must
-    /// be of `node`. None if it has ended: see `Nfs4::revive`
+    /// be of `node`. None if it has ended: see `Nfs4::open_to_lock`
     pub(super) fn open_of(&self, id: u64, node: u64) -> Result<Option<u64>> {
         let id = self.locks.get(&id).map_or(id, |lock| lock.open);
         match self.opens.get(&id) {
@@ -129,22 +132,21 @@ impl State {
         Some(EndedOpen { open, lock_owners })
     }
 
-    /// Forgets a lock stateid, but for what brings it back: see `Nfs4::revive`. Returns whether
-    /// there was one
-    pub(super) fn end_lock(&mut self, id: u64) -> bool {
+    /// Forgets a lock stateid, but for who had it: see `Nfs4::lock_stateid`
+    pub(super) fn end_lock(&mut self, id: u64) {
         let Some(lock) = self.locks.remove(&id) else {
-            return false;
+            return;
         };
         if self.ended_locks.len() == ENDED_LOCKS_MAX {
             self.ended_locks.pop_front();
         }
-        self.ended_locks.push_back((id, lock));
-        true
+        let ended = Instant::now();
+        self.ended_locks.push_back(EndedLock { id, lock, ended });
     }
 
     /// Forgets the lock-owners no lock stateid is for any more
     pub(super) fn remove_unused_lock_owners(&mut self) {
-        let ended = self.ended_locks.iter().map(|(_, lock)| lock);
+        let ended = self.ended_locks.iter().map(|ended| &ended.lock);
         let used: HashSet<u64> = self
             .locks
             .values()

@@ -5,6 +5,8 @@
 //! `Fuse::set_lock`.
 
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use super::super::fuse::ByteRange;
 use super::super::fuse::HeldLock;
@@ -23,9 +25,13 @@ use super::open::Open;
 use super::proto::*;
 use super::put_stateid;
 use super::state::Owner;
+use super::state::State;
 
 /// How often a LOCK is tried while what it names keeps ending
 const LOCK_TRIES: usize = 5;
+
+/// How long a client may take to forget a lock stateid once its FREE_STATEID was answered
+const FORGETTING_TIME: Duration = Duration::from_millis(50);
 
 /// The bytes that NFS's offset and length name, where a length of all ones is to the end of
 /// the file
@@ -171,17 +177,9 @@ impl Nfs4 {
         let length = args.u64()?;
         let locker = Locker::decode(args, context)?;
         let range = byte_range(offset, length)?;
-        // What it names may end, before or meanwhile, by the client's own CLOSE or FREE_STATEID:
-        // it is then brought back, see `revive`
+        // What it names may end meanwhile, by the client's own CLOSE or FREE_STATEID
         for _ in 0..LOCK_TRIES {
-            let (open, lock) = match &locker {
-                Locker::Known(id) => (None, Some(*id)),
-                Locker::New { open, .. } => (Some(*open), None),
-            };
-            self.revive(open, lock, node, context)?;
-            let Some((id, is_new)) = self.lock_stateid(&locker) else {
-                continue;
-            };
+            let (id, is_new) = self.lock_stateid(&locker, node, context)?;
             let Some(target) = self.lock_target(id, node, lock_type)? else {
                 continue;
             };
@@ -240,16 +238,18 @@ impl Nfs4 {
         // The lock type and seqid, which 4.1 does not check
         args.u32()?;
         args.u32()?;
-        // The anonymous one is what macOS's client has for a lock-owner that was given no lock
-        let id = context.stateid(args)?.unwrap_or(0);
+        let id = context.regular_stateid(args)?;
         let offset = args.u64()?;
         let length = args.u64()?;
         let range = byte_range(offset, length)?;
-        // The locks of one that has ended went with it, which is no error: see `revive`
-        let seqid = match self.lock_target(id, context.file()?, LockType::Unlock)? {
-            Some(target) => self.change_lock(id, &target, range, LockType::Unlock)?,
-            None => None,
-        };
+        // The locks of one that has ended went with it, which is no error: see `open_to_lock`
+        let mut seqid = None;
+        if let Some(target) = self.lock_target(id, context.file()?, LockType::Unlock)? {
+            seqid = self.change_lock(id, &target, range, LockType::Unlock)?;
+            if let Some(seqid) = seqid {
+                self.unlocked(id, seqid, &target, range);
+            }
+        }
         put_stateid(out, seqid.unwrap_or(1), id);
         context.stateid = Some(id);
         Ok(())
@@ -306,8 +306,12 @@ impl Nfs4 {
         if has_locks {
             return Err(NFS4ERR_LOCKS_HELD.into());
         }
-        if state.end_lock(id) {
+        let open = state.locks.get(&id).map(|lock| lock.open);
+        if let Some(open) = open {
+            state.end_lock(id);
             state.remove_unused_lock_owners();
+            drop(state);
+            self.end_unused_substitute(open);
         } else if state.opens.contains_key(&id) {
             // An open's is freed by CLOSE
             return Err(NFS4ERR_LOCKS_HELD.into());
@@ -328,40 +332,102 @@ impl Nfs4 {
         }
     }
 
-    /// The id of the lock stateid that a LOCK names, and whether it was made for it: an
-    /// existing one, or one for the first lock of a lock-owner through an open. None if the
-    /// open has ended
-    fn lock_stateid(&self, locker: &Locker) -> Option<(u64, bool)> {
+    /// The id of the lock stateid that a LOCK of `node` names, and whether it was made for it:
+    /// an existing one, or one for the first lock of a lock-owner through an open. So it is
+    /// where the lock stateid has ended: see `open_to_lock`
+    fn lock_stateid(&self, locker: &Locker, node: u64, context: &Context) -> Result<(u64, bool)> {
         let (open, owner) = match locker {
-            Locker::Known(id) => return Some((*id, false)),
-            Locker::New { open, owner } => (*open, owner),
+            Locker::New { open, owner } => {
+                let open = self.open_to_lock(*open, node, context)?;
+                (open, self.state.lock().lock_owner_id(owner.clone()))
+            }
+            Locker::Known(id) => {
+                let mut state = self.state.lock();
+                if state.open_of(*id, node)?.is_some() {
+                    return Ok((*id, false));
+                }
+                let ended = state.ended_locks.iter().rfind(|ended| ended.id == *id);
+                let (open, owner, ended) = match ended {
+                    Some(ended) => (ended.lock.open, ended.lock.owner, Some(ended.ended)),
+                    // The anonymous one, which the client has in place of one it has freed. Who
+                    // locks cannot be told
+                    None => (0, state.next_id(), None),
+                };
+                drop(state);
+                // The client may be yet to learn that it was freed, and then forgets whatever
+                // stateid it has: which must not be the one this answers with
+                if let Some(ended) = ended {
+                    thread::sleep(FORGETTING_TIME.saturating_sub(ended.elapsed()));
+                }
+                (self.open_to_lock(open, node, context)?, owner)
+            }
         };
         let mut state = self.state.lock();
-        if !state.opens.contains_key(&open) {
-            return None;
-        }
-        let owner = state.lock_owner_id(owner.clone());
         let existing = state
             .locks
             .iter()
             .find(|(_, lock)| lock.open == open && lock.owner == owner)
             .map(|(id, _)| *id);
         if let Some(id) = existing {
-            return Some((id, false));
+            return Ok((id, false));
         }
         let id = state.next_id();
         let seqid = 0;
         state.locks.insert(id, LockState { open, owner, seqid });
-        Some((id, true))
+        Ok((id, true))
+    }
+
+    /// Forgets the lock stateid `id` once it was unlocked, by the LOCKU that gave it `seqid`,
+    /// if it goes through an open in place of one that ended, and holds no more locks: which
+    /// ends that open with the last of them. See `open_to_lock`
+    fn unlocked(&self, id: u64, seqid: u32, target: &LockTarget, range: ByteRange) {
+        let holds_locks = || {
+            let (node, fh) = (target.node, Some(target.handle.file.fh));
+            let whole = ByteRange::WHOLE_FILE;
+            // Anyone's: then it is forgotten later, or as the session ends
+            let tested = self.fuse.test_lock(node, fh, NO_LOCK_OWNER, whole, true);
+            range != whole && tested.is_err()
+        };
+        let is_substitute = |state: &State| {
+            let lock = state.locks.get(&id)?;
+            let open = state.opens.get(&lock.open)?;
+            // Not if a lock was taken meanwhile
+            (open.is_substitute && lock.seqid == seqid).then_some(lock.open)
+        };
+        if is_substitute(&self.state.lock()).is_none() || holds_locks() {
+            return;
+        }
+        let mut state = self.state.lock();
+        if let Some(open) = is_substitute(&state) {
+            state.end_lock(id);
+            state.remove_unused_lock_owners();
+            drop(state);
+            self.end_unused_substitute(open);
+        }
+    }
+
+    /// Ends an open made in place of one that ended, if no lock stateid is left for it
+    fn end_unused_substitute(&self, id: u64) {
+        let mut state = self.state.lock();
+        let is_substitute = state.opens.get(&id).is_some_and(|open| open.is_substitute);
+        if is_substitute && !state.locks.values().any(|lock| lock.open == id) {
+            let ended = state.end_open(id);
+            drop(state);
+            // Which closes its handle
+            drop(ended);
+        }
     }
 
     /// Forgets a lock stateid made for a LOCK that then failed, which its client was never
     /// told of: unless a lock has been taken with it meanwhile
     fn forget_unused_lock_stateid(&self, id: u64) {
         let mut state = self.state.lock();
-        if state.locks.get(&id).is_some_and(|lock| lock.seqid == 0) {
+        let unused = state.locks.get(&id).filter(|lock| lock.seqid == 0);
+        if let Some(open) = unused.map(|lock| lock.open) {
             state.locks.remove(&id);
             state.remove_unused_lock_owners();
+            drop(state);
+            self.end_unused_substitute(open);
         }
     }
 

@@ -222,9 +222,11 @@ impl Context {
         }
     }
 
-    /// Decodes a stateid that must be one made here, not a special one
+    /// Decodes a stateid that should be one made here, not a special one. The anonymous one is
+    /// what macOS's client has in place of one that it has ended, and names all the same: 0,
+    /// which no id is, stands for it. See `Nfs4::open_to_lock`
     fn regular_stateid(&self, args: &mut Reader<'_>) -> Result<u64> {
-        Ok(self.stateid(args)?.ok_or(NFS4ERR_BAD_STATEID)?)
+        Ok(self.stateid(args)?.unwrap_or(0))
     }
 }
 
