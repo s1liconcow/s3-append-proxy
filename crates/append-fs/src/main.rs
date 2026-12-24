@@ -362,6 +362,11 @@ async fn run(serve: Serve) -> Result<()> {
         let mount = fuse::Mount::spawn(fs.clone(), path, serve.allow_other, unmounted)
             .with_context(|| format!("mount at {}", path.display()))?;
         tracing::info!("mounted at {}", path.display());
+        if cfg!(target_os = "macos") {
+            tracing::info!(
+                "if programs hang on the mount, answer the macOS prompt about network volumes"
+            );
+        }
         session = Some(mount);
     } else {
         // Keep the channel open so that only a real unmount ends the process.

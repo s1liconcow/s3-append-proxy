@@ -89,7 +89,8 @@ The library handles paths below `S3AFS_ROOT` in dynamically linked glibc program
 
 Everything works on macOS 26 and later except where this section says otherwise. Build it with the same command, with Rust and Xcode's command line tools installed. Nothing else is needed, and nothing asks for `sudo`.
 
-- **Mount.** `--mount` uses the NFS client of macOS over a private Unix socket, so macFUSE is not needed. Start the gateway as the user who works with the files. macOS may ask once if a program may access files on a network volume.
+- **Mount.** `--mount` uses the NFS client of macOS over a private Unix socket, so macFUSE is not needed. Start the gateway as the user who works with the files.
+- **Permission.** macOS asks once for each app, such as Terminal, if it may access files on a network volume. The first access to a mount waits, without an error, until someone answers. For a Mac that nobody sits at, allow the app beforehand under System Settings > Privacy & Security > Files & Folders, or use an access method without a mount.
 - **NFSv3.** Mount it with these options. Run `mkdir` for the directory first:
 
   ```bash
