@@ -99,6 +99,9 @@ struct Args {
     /// Maximum size of the inline WAL tail. Zero stores every batch externally.
     #[arg(long, default_value_t = 16384, requires = "shared_wal")]
     wal_inline_bytes: usize,
+    /// Largest group committed inside the root write. Its block follows in the background.
+    #[arg(long, default_value_t = 1048576, requires = "shared_wal")]
+    wal_commit_bytes: usize,
     /// Use one shard by default in S3-only mode. SSD mode follows --raft-shards.
     #[arg(
         long,
@@ -258,6 +261,7 @@ async fn append_router(args: Args) -> anyhow::Result<axum::Router> {
                     flush: Duration::from_millis(args.wal_flush_ms),
                     compact_after: args.wal_compact_after,
                     inline_bytes: args.wal_inline_bytes,
+                    commit_bytes: args.wal_commit_bytes,
                     maintenance_interval: Duration::from_millis(args.wal_maintenance_ms),
                     retain_records: args.wal_retain_records,
                 },
