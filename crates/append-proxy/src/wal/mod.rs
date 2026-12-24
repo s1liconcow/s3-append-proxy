@@ -13,12 +13,16 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
     ops::Range,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use storage::{Block, Contents, Root, Row, Storage, Version, MAX_BLOCK};
 use tokio::{
     sync::{mpsc, oneshot, watch, Mutex, RwLock},
+    task::JoinHandle,
     time::{timeout, Instant},
 };
 
@@ -27,10 +31,23 @@ pub struct Options {
     pub shards: usize,
     pub flush: Duration,
     pub compact_after: usize,
+    /// Small consecutive groups merge into one inline tail up to this size.
+    /// Zero stores every group externally before its commit.
     pub inline_bytes: usize,
+    /// Groups up to this size commit inside the root write. Their immutable
+    /// blocks are written afterwards, and later roots then drop the payload.
+    pub commit_bytes: usize,
     pub maintenance_interval: Duration,
     /// A nonzero horizon requires expected offsets to make stale retries safe.
     pub retain_records: usize,
+}
+impl Options {
+    fn commit_limit(&self) -> usize {
+        match self.inline_bytes {
+            0 => 0,
+            tail => tail.max(self.commit_bytes),
+        }
+    }
 }
 impl Default for Options {
     fn default() -> Self {
@@ -39,6 +56,7 @@ impl Default for Options {
             flush: Duration::from_millis(5),
             compact_after: 64,
             inline_bytes: 16 << 10,
+            commit_bytes: 1 << 20,
             maintenance_interval: Duration::from_secs(5),
             retain_records: 0,
         }
@@ -59,6 +77,8 @@ struct Shard {
     index: Mutex<Option<Index>>,
     readers: Arc<RwLock<()>>,
     notify: watch::Sender<()>,
+    /// Root revision seen by the previous maintenance pass.
+    idle_rev: AtomicU64,
 }
 #[derive(Default)]
 struct Index {
@@ -66,6 +86,9 @@ struct Index {
     version: Version,
     discarded: std::collections::HashSet<String>,
     objects: HashMap<String, Log>,
+    /// Background copies of committed inline blocks, by digest. Losing this
+    /// map is harmless because the root still holds every payload.
+    spills: HashMap<String, JoinHandle<Result<(), ProxyError>>>,
 }
 #[derive(Default)]
 struct Log {
@@ -112,6 +135,7 @@ impl Wal {
         options: Options,
     ) -> Result<Arc<Self>, ProxyError> {
         if options.inline_bytes > 1 << 20
+            || options.commit_bytes > 4 << 20
             || !(1..=32).contains(&options.shards)
             || options.flush > Duration::from_secs(1)
             || !(2..=4096).contains(&options.compact_after)
@@ -138,6 +162,7 @@ impl Wal {
                 index: Mutex::new(None),
                 readers: Arc::default(),
                 notify: watch::channel(()).0,
+                idle_rev: AtomicU64::new(0),
             });
             shard.refresh(&mut *shard.index.lock().await).await?;
             let (tx, rx) = mpsc::channel(1024);
@@ -410,7 +435,10 @@ impl Pending {
 
 impl Shard {
     async fn refresh<'a>(&self, slot: &'a mut Option<Index>) -> Result<&'a mut Index, ProxyError> {
-        let (root, version) = self.storage.load().await?;
+        let known = slot.as_ref().and_then(|c| c.version.as_ref());
+        let Some((root, version)) = self.storage.load(known).await? else {
+            return slot.as_mut().ok_or(ProxyError::Corrupt);
+        };
         if slot
             .as_ref()
             .is_some_and(|c| c.root.rev == root.rev && c.version == version)
@@ -420,6 +448,12 @@ impl Shard {
         let mut index = slot.take().unwrap_or_default();
         if !root.blocks.starts_with(&index.root.blocks) {
             index = Index::default();
+        }
+        // Another process may have moved a block we hold inline.
+        for i in 0..index.root.blocks.len() {
+            if !index.root.blocks[i].inline.is_empty() && root.blocks[i].inline.is_empty() {
+                self.unload(&mut index, i).await?;
+            }
         }
         let start = index.root.blocks.len();
         for chunk in root.blocks[start..].chunks(8) {
@@ -432,6 +466,66 @@ impl Shard {
         index.root = root;
         index.version = version;
         Ok(slot.insert(index))
+    }
+
+    /// Copy every inline block that can no longer grow to its own object.
+    fn spill(&self, index: &mut Index) {
+        let blocks = &index.root.blocks;
+        let frozen: HashMap<_, _> = blocks
+            .iter()
+            .enumerate()
+            .filter(|(i, b)| {
+                !b.inline.is_empty()
+                    && (i + 1 < blocks.len() || b.size > self.options.inline_bytes as u64)
+            })
+            .map(|(_, b)| (&b.digest, b))
+            .collect();
+        index.spills.retain(|digest, _| frozen.contains_key(digest));
+        for (digest, block) in frozen {
+            if !index.spills.contains_key(digest) {
+                let (storage, block) = (self.storage.clone(), block.clone());
+                let task = tokio::spawn(async move { storage.externalize(&block).await });
+                index.spills.insert(digest.clone(), task);
+            }
+        }
+    }
+
+    /// Drop inline payloads whose copies are durable. Wait for more copies,
+    /// oldest first, only while the root holds over `room` inline bytes.
+    async fn settle(&self, index: &mut Index, room: usize) -> Result<(), ProxyError> {
+        let mut held: usize = index.root.blocks.iter().map(|b| b.inline.len()).sum();
+        for i in 0..index.root.blocks.len() {
+            let block = &index.root.blocks[i];
+            let Some(task) = index.spills.get_mut(&block.digest) else {
+                continue;
+            };
+            let required = held > room;
+            if !required && !task.is_finished() {
+                continue;
+            }
+            let result = task.await.unwrap_or(Err(ProxyError::Backend));
+            index.spills.remove(&block.digest);
+            match result {
+                Ok(()) => {
+                    held -= block.inline.len();
+                    self.unload(index, i).await?;
+                }
+                Err(error) if required => return Err(error),
+                // The payload stays in the root and the next spill retries.
+                Err(error) => tracing::warn!(%error, "WAL block copy will retry"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Point a block's records at its external copy, releasing the payload.
+    async fn unload(&self, index: &mut Index, i: usize) -> Result<(), ProxyError> {
+        let mut block = index.root.blocks[i].clone();
+        let rows = self.storage.header(&block).await?;
+        block.inline = Bytes::new();
+        index.relocate(&block, rows)?;
+        index.root.blocks[i] = block;
+        Ok(())
     }
 
     async fn attempt(&self, jobs: &[Job]) -> Result<Vec<Replies>, ProxyError> {
@@ -454,12 +548,21 @@ impl Shard {
             index = guard.take().ok_or(ProxyError::Corrupt)?;
         }
         let rev = index.root.rev.checked_add(1).ok_or(ProxyError::Full)?;
-        // Small groups take one CAS. Once the hot suffix crosses the
-        // budget, freeze it and the new writes in one immutable block.
+        // A group within the commit limit takes one CAS that carries its
+        // payload. Larger ones need their immutable block to be durable first.
+        let limit = self.options.commit_limit();
+        let size = storage::encoded_len(&pending.rows)?;
+        let external = size > limit;
+        self.spill(&mut index);
+        let room = if external { limit } else { limit - size };
+        self.settle(&mut index, room).await?;
+        // Extend a small tail while it stays small. An external block absorbs
+        // it too. Otherwise the tail freezes and is copied after this commit.
+        let small = self.options.inline_bytes;
         let mut rows = Vec::new();
         if let Some(old) = index.root.blocks.last().filter(|b| !b.inline.is_empty()) {
-            let size: usize = pending.rows.iter().map(|r| r.1.len()).sum();
-            if size + old.inline.len() <= MAX_BLOCK {
+            let tail = old.inline.len();
+            if tail <= small && size + tail <= if external { MAX_BLOCK } else { small } {
                 rows = self.storage.contents(old).await?;
                 index.discarded.remove(&old.digest);
                 index.root.blocks.pop();
@@ -467,15 +570,15 @@ impl Shard {
         }
         let previous = rows.len();
         rows.append(&mut pending.rows);
-        let block = self
-            .storage
-            .upload(rev, &rows, false, self.options.inline_bytes)
-            .await?;
+        let block = self.storage.upload(rev, &rows, false, limit).await?;
         let mut iter = rows.into_iter().map(|r| r.0);
         let pos = index.relocate(&block, iter.by_ref().take(previous))?;
         index.add(&block, iter, self.options.retain_records, pos)?;
         index.root.blocks.push(block);
         index.root.rev = rev;
+        // The copy races this commit. Until the root lists it, its revision
+        // protects it from sweeps, like any block uploaded ahead of a commit.
+        self.spill(&mut index);
         index.version = self.storage.publish(&index.root, index.version).await?;
         *guard = Some(index);
         self.notify.send_replace(());

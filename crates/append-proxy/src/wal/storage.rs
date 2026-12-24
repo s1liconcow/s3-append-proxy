@@ -2,7 +2,7 @@
 //! are immutable and belong to one candidate revision. This also
 //! lets the sweep distinguish abandoned PUTs from in-flight publications.
 use super::*;
-use object_store::{PutMode, PutOptions, UpdateVersion};
+use object_store::{GetOptions, PutMode, PutOptions, UpdateVersion};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -10,7 +10,7 @@ pub(super) const MAX_BLOCK: usize = 64 << 20;
 const MAX_HEADER: usize = 16 << 20;
 const MAX_ROOT: usize = 16 << 20;
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug)]
 pub(super) struct Block {
     pub rev: u64,
     pub digest: String,
@@ -18,7 +18,15 @@ pub(super) struct Block {
     pub header_len: u64,
     pub size: u64,
     pub sealed: bool,
+    /// The whole block, until a copy at its path is known to be durable.
     pub inline: Bytes,
+}
+
+/// The digest covers every byte. Where those bytes live is not identity.
+impl PartialEq for Block {
+    fn eq(&self, other: &Self) -> bool {
+        self.rev == other.rev && self.digest == other.digest && self.sealed == other.sealed
+    }
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -60,6 +68,16 @@ impl Row {
 pub(super) type Contents = Vec<(Row, Bytes)>;
 pub(super) type Version = Option<UpdateVersion>;
 
+/// Size of the block these rows encode to, before hashing or copying them.
+pub(super) fn encoded_len(rows: &[(Row, Bytes)]) -> Result<usize, ProxyError> {
+    let mut len = 8;
+    for (row, payload) in rows {
+        let header = bincode::serialized_size(row).map_err(|_| ProxyError::Corrupt)?;
+        len += header as usize + payload.len();
+    }
+    Ok(len)
+}
+
 #[derive(Clone)]
 pub(super) struct Storage {
     pub service: Arc<AppendService>,
@@ -74,10 +92,19 @@ impl Storage {
         format!("{}/blocks/{:020}-{}", self.prefix, block.rev, block.digest)
     }
 
-    pub async fn load(&self) -> Result<(Root, Version), ProxyError> {
-        let object = match self.service.store.get(&self.head()).await {
+    /// Returns nothing when the root still has the `known` version.
+    pub async fn load(
+        &self,
+        known: Option<&UpdateVersion>,
+    ) -> Result<Option<(Root, Version)>, ProxyError> {
+        let options = GetOptions {
+            if_none_match: known.and_then(|v| v.e_tag.clone()),
+            ..Default::default()
+        };
+        let object = match self.service.store.get_opts(&self.head(), options).await {
             Ok(obj) => obj,
-            Err(object_store::Error::NotFound { .. }) => return Ok((Root::default(), None)),
+            Err(object_store::Error::NotModified { .. }) if known.is_some() => return Ok(None),
+            Err(object_store::Error::NotFound { .. }) => return Ok(Some((Root::default(), None))),
             Err(_) => return Err(ProxyError::Backend),
         };
         let version = UpdateVersion {
@@ -113,7 +140,7 @@ impl Storage {
         {
             return Err(ProxyError::Corrupt);
         }
-        Ok((root, Some(version)))
+        Ok(Some((root, Some(version))))
     }
 
     pub async fn publish(&self, root: &Root, previous: Version) -> Result<Version, ProxyError> {
@@ -180,6 +207,12 @@ impl Storage {
             .put_immutable(&self.path(&block), Bytes::from(bytes))
             .await?;
         Ok(block)
+    }
+    /// Write an inline block to the path that readers use once it is unloaded.
+    pub async fn externalize(&self, block: &Block) -> Result<(), ProxyError> {
+        self.service
+            .put_immutable(&self.path(block), block.inline.clone())
+            .await
     }
     pub async fn range(&self, block: &Block, range: Range<u64>) -> Result<Bytes, ProxyError> {
         if range.end > block.size || range.start >= range.end {

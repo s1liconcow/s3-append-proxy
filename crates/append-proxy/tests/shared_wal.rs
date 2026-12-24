@@ -10,8 +10,17 @@ use axum::{
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use http_body_util::BodyExt;
-use object_store::{memory::InMemory, ObjectStore};
-use std::{sync::Arc, time::Duration};
+use object_store::{
+    memory::InMemory, path::Path, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::time::timeout;
 use tower::ServiceExt;
 
@@ -181,10 +190,20 @@ async fn compact_while_streaming_then_sweep_and_recover() {
 
 #[tokio::test]
 async fn retention_never_renumbers_or_reappends_expired_retries() {
+    check_retention(opts()).await;
+    // Every record exceeds this tail and commits inline before its copy.
+    check_retention(Options {
+        inline_bytes: 64,
+        ..opts()
+    })
+    .await;
+}
+
+async fn check_retention(base: Options) {
     let store = Arc::new(InMemory::new());
     let settings = Options {
         retain_records: 2,
-        ..opts()
+        ..base
     };
     let wal = Wal::open(service(store.clone()), settings.clone())
         .await
@@ -576,4 +595,205 @@ async fn duplex_session_acks_while_request_is_still_open() {
         assert_eq!(reply["acks"][0]["receipt"]["offset"], i);
     }
     server.abort();
+}
+
+/// Rejects immutable block writes on demand and counts root downloads.
+#[derive(Debug, Default)]
+struct FaultyStore {
+    inner: Arc<InMemory>,
+    reject_blocks: AtomicBool,
+    root_downloads: AtomicUsize,
+}
+impl std::fmt::Display for FaultyStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FaultyStore")
+    }
+}
+#[async_trait::async_trait]
+impl ObjectStore for FaultyStore {
+    async fn put_opts(
+        &self,
+        path: &Path,
+        payload: PutPayload,
+        options: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        if path.as_ref().contains("/blocks/") && self.reject_blocks.load(Ordering::SeqCst) {
+            return Err(object_store::Error::Generic {
+                store: "FaultyStore",
+                source: "rejected block".into(),
+            });
+        }
+        self.inner.put_opts(path, payload, options).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        path: &Path,
+        options: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(path, options).await
+    }
+    async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+        let result = self.inner.get_opts(path, options).await?;
+        if path.as_ref().ends_with("/head") {
+            self.root_downloads.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(result)
+    }
+    async fn delete(&self, path: &Path) -> object_store::Result<()> {
+        self.inner.delete(path).await
+    }
+    fn list(
+        &self,
+        prefix: Option<&Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+        self.inner.copy(from, to).await
+    }
+    async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+        self.inner.copy_if_not_exists(from, to).await
+    }
+}
+
+fn large_groups() -> Options {
+    Options {
+        inline_bytes: 512,
+        commit_bytes: 4096,
+        compact_after: 64,
+        ..opts()
+    }
+}
+async fn root_bytes(store: &InMemory) -> u64 {
+    let objects = store.list(None).try_collect::<Vec<_>>().await.unwrap();
+    let root = objects
+        .iter()
+        .find(|m| m.location.as_ref().ends_with("/head"));
+    root.unwrap().size
+}
+
+#[tokio::test]
+async fn acknowledged_groups_do_not_depend_on_their_block_copies() {
+    let inner = Arc::new(InMemory::new());
+    let store = Arc::new(FaultyStore {
+        inner: inner.clone(),
+        ..Default::default()
+    });
+    let faulty = Arc::new(AppendService::new(store.clone(), Config::default()).unwrap());
+    let wal = Wal::open(faulty, large_groups()).await.unwrap();
+    let follower = Wal::open(service(inner.clone()), large_groups())
+        .await
+        .unwrap();
+    let body = |i: u8| Bytes::from(vec![i; 1000]);
+    let mut expected = Vec::new();
+
+    // With every copy failing, the root alone must carry what was acknowledged.
+    store.reject_blocks.store(true, Ordering::SeqCst);
+    for i in 0..3u8 {
+        wal.append("k", &i.to_string(), body(i), Some(i as u64 * 1000))
+            .await
+            .unwrap();
+        expected.extend_from_slice(&body(i));
+        assert_eq!(read(&follower, "k", None).await, expected);
+    }
+    assert_eq!(count(&inner).await, 0);
+    let crashed = Wal::open(service(inner.clone()), large_groups())
+        .await
+        .unwrap();
+    assert_eq!(read(&crashed, "k", None).await, expected);
+
+    // A full root applies backpressure instead of acknowledging or growing.
+    assert!(wal.append("k", "3", body(3), Some(3000)).await.is_err());
+    assert!(root_bytes(&inner).await < 5000);
+    assert_eq!(read(&follower, "k", None).await, expected);
+
+    store.reject_blocks.store(false, Ordering::SeqCst);
+    let reply = wal.append("k", "3", body(3), Some(3000)).await.unwrap();
+    assert!(!reply.replayed);
+    assert_eq!(reply.receipt.generation, 4);
+    expected.extend_from_slice(&body(3));
+    assert_eq!(read(&follower, "k", None).await, expected);
+
+    // Two quiet passes release the payloads. The sweep keeps their copies.
+    wal.maintain().await.unwrap();
+    wal.maintain().await.unwrap();
+    assert!(root_bytes(&inner).await < 1500);
+    assert_eq!(count(&inner).await, 4);
+    let cold = Wal::open(service(inner.clone()), large_groups())
+        .await
+        .unwrap();
+    for reader in [&wal, &follower, &cold] {
+        assert_eq!(read(reader, "k", None).await, expected);
+    }
+    let replay = cold.append("k", "0", body(0), Some(0)).await.unwrap();
+    assert!(replay.replayed);
+
+    let downloads = store.root_downloads.load(Ordering::SeqCst);
+    read(&wal, "k", None).await;
+    read(&wal, "k", None).await;
+    assert_eq!(store.root_downloads.load(Ordering::SeqCst), downloads);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn competing_writers_keep_large_groups_through_maintenance() {
+    let store = Arc::new(InMemory::new());
+    let settings = Options {
+        compact_after: 4,
+        ..large_groups()
+    };
+    let mut writers = Vec::new();
+    for _ in 0..2 {
+        writers.push(
+            Wal::open(service(store.clone()), settings.clone())
+                .await
+                .unwrap(),
+        );
+    }
+    // Sizes cross the tail limit and the commit limit in both directions.
+    let body = |w: usize, i: usize| Bytes::from(vec![(w * 40 + i) as u8; [40, 900, 5000][i % 3]]);
+    let tasks = writers.iter().cloned().enumerate().map(|(w, wal)| {
+        tokio::spawn(async move {
+            let key = format!("writer-{w}");
+            let mut offset = 0;
+            for i in 0..40 {
+                let data = body(w, i);
+                // A lost race can exhaust one call's attempts. Retry it as a client would.
+                let reply = loop {
+                    match wal
+                        .append(&key, &i.to_string(), data.clone(), Some(offset))
+                        .await
+                    {
+                        Ok(reply) => break reply,
+                        Err(ProxyError::Unavailable | ProxyError::Backend) => {}
+                        Err(error) => panic!("{error}"),
+                    }
+                };
+                assert_eq!(reply.receipt.generation, i as u64 + 1);
+                offset += data.len() as u64;
+                if i % 5 == 0 {
+                    let _ = wal.maintain().await;
+                }
+            }
+        })
+    });
+    timeout(
+        Duration::from_secs(60),
+        futures::future::try_join_all(tasks),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    for _ in 0..3 {
+        writers[0].maintain().await.unwrap();
+    }
+    let cold = Wal::open(service(store), settings).await.unwrap();
+    for w in 0..2 {
+        let expected = (0..40).flat_map(|i| body(w, i)).collect::<Vec<_>>();
+        for reader in [&cold, &writers[0], &writers[1]] {
+            assert_eq!(read(reader, &format!("writer-{w}"), None).await, expected);
+        }
+    }
 }
