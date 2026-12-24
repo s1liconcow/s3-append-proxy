@@ -77,13 +77,43 @@ FUSE and the Unix socket check permissions with the caller's own user ID. The so
 
 ## `LD_PRELOAD` limits
 
-The library handles paths below `S3AFS_ROOT` in dynamically linked glibc programs, including their child processes. Shells, coreutils, tar, sed, compilers, Python and SQLite with a rollback journal have been run on it.
+The library handles paths below `S3AFS_ROOT` in dynamically linked glibc programs on Linux, and on [macOS](#macos), including their child processes. Shells, coreutils, tar, sed, compilers, Python and SQLite with a rollback journal have been run on it.
 
 - Static programs, Go programs that make their own system calls, and setuid programs bypass it. They see no such path, or get an error on an inherited file.
 - The kernel cannot execute a file from the volume.
 - A private `mmap` reads a copy of the file into memory. A shared one fails with `ENODEV`. Use FUSE for shared mappings.
 - `freopen` onto the volume, `fallocate`, special files and extended attributes are not supported.
 - An unreachable gateway is an error. The library never falls back to a local path.
+
+## macOS
+
+Everything works on macOS 26 and later except where this section says otherwise. Build it with the same command, with Rust and Xcode's command line tools installed. Nothing else is needed, and nothing asks for `sudo`.
+
+- **Mount.** `--mount` uses the NFS client of macOS over a private Unix socket, so macFUSE is not needed. Start the gateway as the user who works with the files. macOS may ask once if a program may access files on a network volume.
+- **NFSv3.** Mount it with these options. Run `mkdir` for the directory first:
+
+  ```bash
+  mount -t nfs -o vers=3,tcp,noac,locallocks,nonegnamecache,port=2049,mountport=2049 127.0.0.1:/ /tmp/team-nfs
+  ```
+
+- **Preload library.** macOS has `DYLD_INSERT_LIBRARIES` in place of `LD_PRELOAD`:
+
+  ```bash
+  S3AFS_ROOT=/team S3AFS_SOCKET=/tmp/s3afs.sock \
+    DYLD_INSERT_LIBRARIES=$PWD/target/release/libs3afs_preload.dylib /opt/homebrew/bin/python3 app.py
+  ```
+
+  macOS removes that variable when it starts one of its own programs, such as everything in `/bin` and `/usr/bin`, or a signed app with the hardened runtime. Those then see no volume, and neither do the programs they start. Use Homebrew's `bash`, `coreutils`, `gnu-tar` and the like, and give scripts that start with `#!/bin/sh` to such a shell by name.
+- **C.** Link `libs3afs.dylib`.
+
+What differs from Linux:
+
+- **Appends over a mount.** The NFS client chooses the offset of an append itself. Only one host at a time should append to a file over a mount. The preload library, HTTP and the C API append without collisions from any number of hosts.
+- **Relaxed freshness.** The mount caches attributes for whole seconds, so `--max-staleness-ms` below 1000 lets the gateway answer from memory but does not let macOS cache.
+- **Sleep.** A Mac that sleeps for longer than `--lease-seconds` can lose its locks, and files it had open can return `ESTALE`. Raise that limit on laptops.
+- **Extended attributes.** Volumes have none, so Finder and `cp` may store them in files named `._*`.
+- **HTTP errors.** The `errno` in an error reply is the Linux number on every system.
+- Gateways on macOS and Linux can share a volume.
 
 ## Limits
 

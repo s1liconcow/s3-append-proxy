@@ -2,7 +2,6 @@ set -x
 sw_vers; uname -a; csrutil status; sysctl hw.ncpu hw.memsize; ulimit -n; id
 which -a python3 bash tar; python3 -V; python3 -c 'import sys;print(sys.executable)'
 SDK=$(xcrun --show-sdk-path); grep -rn "RESOLVE_BENEATH\|ENOTCAPABLE" $SDK/usr/include/sys/{fcntl,errno}.h
-man mount_nfs | col -b | sed -n '1,420p' | grep -v '^$' > /tmp/man.txt; cat /tmp/man.txt
 cargo test --release --locked -p append-fs-client -p append-fs 2>&1 | tail -40
 cat > /tmp/probe.py <<'P'
 import sys, tempfile, time, os, traceback, subprocess, faulthandler
@@ -46,4 +45,4 @@ with tempfile.TemporaryDirectory() as d:
         for c in rig.children: c.kill()
 P
 python3 /tmp/probe.py 2>&1
-python3 crates/append-fs/tests/benchmark.py 2>&1 | tail -30
+perl -e 'alarm 200; exec @ARGV' python3 scripts/macos-lab.py 2>&1

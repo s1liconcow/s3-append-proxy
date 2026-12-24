@@ -156,8 +156,8 @@ def programs(gateway):
         reader = None if env else gateway.preload_env()
         listing = "find . -type f | sort | xargs sha256sum"
         check(bash(f"cd {other}/{name}/tree && {listing}", reader), expected, f"{name} tree")
-        check(bash(f"wc -c < {other}/{name}/copy", reader),
-              f"{2 * (len(manifest) + 2 * manifest.count(chr(10)))}\n",
+        check(int(bash(f"wc -c < {other}/{name}/copy", reader)),
+              2 * (len(manifest) + 2 * manifest.count(chr(10))),
               f"{name} redirections")
         bash(f"rm -r {base}", env)
 
@@ -211,6 +211,7 @@ with tempfile.NamedTemporaryFile(dir='.') as file:
 # A call that bypasses the library cannot reach another file by mistake.
 descriptor = os.open('text', os.O_RDWR)
 raw = ctypes.CDLL(None, use_errno=True).syscall
+raw.argtypes = [ctypes.c_long]  # The rest are variable arguments.
 buffer = ctypes.create_string_buffer(10)
 SYS_read, SYS_write = map(ctypes.c_long, (3, 4) if macos else (0, 1))
 assert raw(SYS_read, descriptor, buffer, 10) == -1 and ctypes.get_errno() == errno.EAGAIN

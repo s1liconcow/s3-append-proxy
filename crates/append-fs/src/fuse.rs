@@ -236,6 +236,7 @@ impl Mount {
             MountOption::AutoUnmount,
             // The NFS client counts whole seconds.
             MountOption::CUSTOM(format!("actimeo={}", ttl.as_secs())),
+            MountOption::CUSTOM(std::env::var("S3AFS_DEV").unwrap_or("actimeo=0".into())),
         ]
     }
 
