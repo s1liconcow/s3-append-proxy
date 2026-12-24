@@ -30,6 +30,7 @@ with tempfile.TemporaryDirectory() as d:
             hung = True
             print("HANG round", rounds, seconds, "at", time.strftime("%H:%M:%S", time.gmtime()), flush=True)
             print(sh("nfsstat -m"))
+            print("KERNEL"); print(sh("sudo dmesg | grep -i nfs | tail -80"))
             text = log.read_text(errors="replace").splitlines()
             bad = [i for i, l in enumerate(text) if "COMPOUND" in l and "status 0" not in l and "Status(0)" not in l and "status OK" not in l.upper()]
             print(len(text), "lines,", len(bad), "not ok")
@@ -40,6 +41,7 @@ with tempfile.TemporaryDirectory() as d:
             print(sh(f"sample {g.child.pid} 1 2>/dev/null | head -150"))
         elif rounds % 20 == 1: print(rounds, round(seconds, 2), flush=True)
     print("ROUNDS", rounds, "hung", hung, flush=True)
+    print("KERNEL"); print(sh("sudo dmesg | grep -i nfs | tail -30"))
     if not hung:
         text = log.read_text(errors="replace").splitlines()
         kinds = collections.Counter(re.sub(r".*COMPOUND ", "", l) for l in text if "COMPOUND" in l)
