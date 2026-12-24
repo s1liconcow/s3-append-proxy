@@ -2,6 +2,8 @@
 
 On the 32-stream, 64-byte workload, [shared WAL](shared-wal.md) delivered **5.46×** the median throughput of the direct writer and cut measured PUTs from 6,432 to 196 per 3,200 records (**97.0% fewer**). With a 5 ms flush interval the proxy led S2 Lite by 6.0% on that workload and 8.7% with a single writer. S2 Lite led all three rounds for 4 KiB records and for batches of 32 records.
 
+The main tables below predate [single-write commits for larger groups](#larger-groups-in-one-write), which raised 4 KiB throughput by 25% and batch throughput by 31% in a before-and-after run on another host.
+
 ## Matched object-storage acknowledgments
 
 These are **local RustFS** results from December 22, 2026. Each engine ran by itself against RustFS 1.0.7 on the same ext4 disk volume with an isolated bucket prefix. The client, a transparent request counter, the active server and RustFS ran on one shared Linux x86-64 host with nine logical CPUs. Actual AWS S3 latency, availability-zone failures, power loss and provider durability were outside the experiment.
@@ -51,6 +53,26 @@ The p50, p95 and p99 columns are medians of per-trial nearest-rank request laten
 The meter counts S3 requests and body bytes during timed writes, including retries and any coincident maintenance. Setup, recovery, probes and readback are excluded. These counts omit headers, long-term compaction, eventual collection and bucket versioning costs. The inline tail saves a storage round trip at the cost of rewriting a bounded suffix. In the single-writer case the proxy sent 8,051 bytes of request bodies per 64-byte record, versus 460 bytes for S2 Lite. Larger groups typically need a block PUT followed by the conditional root PUT.
 
 On 32 streams at 64 bytes, the proxy and S2 Lite issued almost the same number of PUTs. At 4 KiB, the proxy made 280 PUTs to S2 Lite's 159 and sent 56% more request bytes per record. The larger writes are the clearest target for further optimization. The experiment measured total storage traffic and did not isolate the contribution of compaction.
+
+## Larger groups in one write
+
+Before this change a group over 16 KiB waited for its block PUT and then for the root PUT. S2 Lite waits for one WAL PUT. Now a group up to 1 MiB commits inside the root PUT while its block is copied in parallel. [The WAL design](shared-wal.md#commit-and-recovery-protocol) describes the ordering.
+
+The same harness ran on December 24, 2026 against the old and new builds, one after the other, on a four-core Linux x86-64 host with ext4 storage, RustFS 1.0.7 and S2 Lite 0.60.0. This host is much faster than the one in the main tables, so compare only within this section. Values are median records per second over three trials.
+
+| Workload | WAL before | WAL after | Change | S2 Lite, before run | S2 Lite, after run |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 stream, 64 B | 195 | 189 | -2.8% | 163 | 164 |
+| 32 streams, 64 B | 3,598 | 2,993 | -16.8% | 4,485 | 4,634 |
+| 32 streams, 4 KiB | 2,447 | 3,061 | +25.1% | 3,308 | 3,342 |
+| 16 streams, 32 × 256 B | 37,736 | 49,329 | +30.7% | 50,036 | 49,352 |
+| 32 streams, 64 B, 50 ms | 640 | 640 | 0.0% | 626 | 626 |
+
+The 32-stream, 64-byte trials vary widely and their ranges overlap (3,123-3,932 before, 2,739-3,955 after). Nine further trials per build, alternating in blocks of three, gave medians of 3,288 before and 4,278 after, so the drop in the table did not reproduce.
+
+The cost is storage traffic. Each large group is now sent twice, once in the root and once as its block. Request bytes per record rose from 4,557 to 8,772 at 4 KiB and from 369 to 708 for batches. PUTs per trial did not rise on either workload (204 to 179, and 200 to 169). The 32-stream, 64-byte workload rose from 597 to 903 bytes. Set `--wal-commit-bytes 0` to make groups over the inline tail size wait for their block again.
+
+[Trials before](../verification/evidence/shared-wal/commit-before.json) · [Trials after](../verification/evidence/shared-wal/commit-after.json)
 
 ## Reproduce
 

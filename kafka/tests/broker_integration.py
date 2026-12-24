@@ -7,6 +7,7 @@ import json
 from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
+import random
 import shutil
 import socket
 import subprocess
@@ -28,10 +29,20 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
+# Linux assigns outgoing connections ports from 32768 up. Stay below them, or a
+# client socket can take a port between this check and the server's bind.
+PORTS = iter(random.sample(range(20000, 32768), 2000))
+
+
 def port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    for number in PORTS:
+        with socket.socket() as sock:
+            try:
+                sock.bind(("127.0.0.1", number))
+            except OSError:
+                continue
+            return number
+    raise RuntimeError("no free listener port")
 
 
 @contextmanager

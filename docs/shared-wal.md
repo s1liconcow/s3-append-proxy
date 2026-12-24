@@ -51,9 +51,9 @@ The key must already exist. Omit the offset to start at the current tail. Each s
 
 1. A deterministic hash maps a key to a shard, using the same function as the Raft tier. An immutable layout marker binds the prefix to the shard count and retention policy.
 2. One queue per shard collects concurrent batches for multiple keys. An in-memory index maps each key and exact request ID to a committed record. A temporary index resolves earlier intents within the flush. A failed batch contributes no writes.
-3. Small groups fit in a bounded binary tail inside the shard root. When the tail fills, the writer uploads its contents and the new records as one immutable block. Large groups go to immutable blocks directly. Each block includes a checksummed metadata header and each record has its own SHA-256.
+3. A group up to `--wal-commit-bytes` travels inside the shard root, so its commit waits for one PUT. Small consecutive groups merge into one inline tail. A block that can no longer grow is also copied to its own immutable object while its commit is in flight. Later commits drop the inline payload only after that copy succeeds. If copies fall behind, the root's inline budget fills and new commits wait for them. Larger groups upload their immutable block before the root PUT. Each block includes a checksummed metadata header and each record has its own SHA-256.
 4. One conditional root PUT publishes every accepted record and receipt. Only then can an acknowledgment or local notification escape. Conflicting or uncertain publications invalidate the tentative state. The next attempt reloads the root and resolves IDs before testing offsets. Replays and conflicts without a new write revalidate the root as well.
-5. A fresh process reads roots and block headers, reconstructing receipt and ordered byte indexes. Payloads outside the root stay in object storage until read. Range reads select records by binary search, combine adjacent segments and verify whole affected records before slicing them.
+5. A fresh process reads roots and block headers, reconstructing receipt and ordered byte indexes. Payloads outside the root stay in object storage until read. An unchanged root is revalidated by ETag without downloading it again. Range reads select records by binary search, combine adjacent segments and verify whole affected records before slicing them.
 
 There is no local durable state in bucket-only mode. The shared root serializes concurrent writers on a shard. More shards trade batching efficiency for parallelism. One active owner per shard minimizes retries. Co-locate followers with the writer when possible. The [head-to-head benchmark](s2-benchmark.md) measures the one-shard configuration.
 
@@ -90,10 +90,13 @@ Cloudflare R2 passed three runs on December 24, 2026 from a cloud container with
 | --- | ---: | --- |
 | `--wal-shards` | 1 | 1-32 shards for the bucket-only service |
 | `--wal-flush-ms` | 5 | Clock period for collecting queued appends, 0-1,000 ms |
-| `--wal-inline-bytes` | 16,384 | Inline tail budget including row metadata, 0-1 MiB. Zero forces external blocks |
+| `--wal-inline-bytes` | 16,384 | Size up to which small groups merge into one inline tail, including row metadata, 0-1 MiB. Zero forces external blocks and disables inline commits |
+| `--wal-commit-bytes` | 1,048,576 | Largest group committed inside the root PUT, and the budget for inline payloads awaiting copies, 0-4 MiB. At or below the tail size, only small tails commit inline |
 | `--wal-compact-after` | 64 | Trigger compaction after 2-4,096 unsealed blocks |
 | `--wal-maintenance-ms` | 5,000 | Time between background passes on each shard |
 | `--wal-retain-records` | 0 | Last N records and receipts per object. Zero keeps all |
+
+After a pass with no new commits, the next pass publishes a root without the payloads that have external copies.
 
 The worker verifies old blocks and sorts live records by key and generation. It uploads the combined block, rechecks the source run and publishes the replacement with a conditional root write. Local readers keep their old block handles until the response completes. Collection skips a pass if a local read is pinned. Blocks carry the candidate revision in their path. The sweep only removes unreferenced blocks at or below the committed revision. A still-publishable future revision is protected. The next pass can clean up losing uploads and interrupted compactions. A reader on a different process can race collection and must retry an incomplete response. The original offline collector only handles the direct layout.
 

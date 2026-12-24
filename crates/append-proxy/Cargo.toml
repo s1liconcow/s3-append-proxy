@@ -42,6 +42,7 @@ tempfile = "3"
 verify-protocol.workspace = true
 
 [dev-dependencies]
+async-trait = "0.1"
 s3-proxy-client = { path = "../s3-proxy-client", features = ["database"] }
 tower.workspace = true
 

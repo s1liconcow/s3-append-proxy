@@ -113,7 +113,7 @@ impl Shard {
         };
         let service = &self.storage.service;
         let dir = format!("{}/blocks", self.storage.prefix);
-        let (root, _) = self.storage.load().await?;
+        let (root, _) = self.storage.load(None).await?.ok_or(ProxyError::Corrupt)?;
         let live: HashSet<_> = root
             .blocks
             .iter()
@@ -148,7 +148,27 @@ impl Shard {
         Ok(count)
     }
 
+    /// Once appends pause, publish a root without the payloads that have
+    /// external copies. A busy shard does this as part of its next commit.
+    async fn trim(&self) -> Result<(), ProxyError> {
+        let mut slot = self.index.lock().await;
+        let rev = self.refresh(&mut slot).await?.root.rev;
+        if self.idle_rev.swap(rev, Ordering::Relaxed) != rev {
+            return Ok(());
+        }
+        let mut index = slot.take().ok_or(ProxyError::Corrupt)?;
+        self.spill(&mut index);
+        if !index.spills.is_empty() {
+            self.settle(&mut index, 0).await?;
+            index.root.rev = rev.checked_add(1).ok_or(ProxyError::Full)?;
+            index.version = self.storage.publish(&index.root, index.version).await?;
+        }
+        *slot = Some(index);
+        Ok(())
+    }
+
     pub(super) async fn maintain(&self) -> Result<usize, ProxyError> {
+        self.trim().await?;
         self.compact().await?;
         self.sweep().await
     }
