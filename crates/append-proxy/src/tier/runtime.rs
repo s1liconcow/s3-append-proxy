@@ -787,14 +787,19 @@ impl Shard {
                 snapshot,
                 delivered,
             } => replica.transport_result(to, snapshot, delivered),
-            Event::Write(command, reply) => match replica.propose(command)? {
-                Some(position) => {
-                    self.writes.insert(position, reply);
+            Event::Write(command, reply) => {
+                let mut position = replica.propose(&command)?;
+                if position.is_none() && replica.is_leader() {
+                    // Raft limits what one round may hold, so end this one.
+                    self.settle()?;
+                    position = self.replica.propose(&command)?;
                 }
-                None => {
+                if let Some(position) = position {
+                    self.writes.insert(position, reply);
+                } else {
                     let _ = reply.send(Err(ProxyError::Unavailable));
                 }
-            },
+            }
             Event::Read(key, reply) => {
                 self.ticket = self
                     .ticket

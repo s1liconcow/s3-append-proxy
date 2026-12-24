@@ -89,13 +89,13 @@ impl Replica {
         }
     }
 
-    pub fn propose(&mut self, command: Command) -> Result<Option<Position>> {
+    pub fn propose(&mut self, command: &Command) -> Result<Option<Position>> {
         if !self.is_leader() {
             return Ok(None);
         }
         let index = self.raw.raft.raft_log.last_index() + 1;
         let term = self.raw.raft.term;
-        match self.raw.propose(Vec::new(), bincode::serialize(&command)?) {
+        match self.raw.propose(Vec::new(), bincode::serialize(command)?) {
             Ok(()) => Ok(Some((index, term))),
             Err(raft::Error::ProposalDropped) => Ok(None),
             Err(error) => Err(error.into()),

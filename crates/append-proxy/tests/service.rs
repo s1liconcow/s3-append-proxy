@@ -510,3 +510,36 @@ async fn local_shards_order_concurrent_appends_of_any_size() {
         assert!(read == expected);
     }
 }
+/// Raft bounds the size of a round by the append limit. Appends that wait
+/// together for the disk may exceed it, and must all succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_small_append_limit_does_not_refuse_concurrent_appends() {
+    let disk = tempfile::tempdir().unwrap();
+    let settings = TierConfig {
+        directory: Some(disk.path().to_owned()),
+        node_id: 1,
+        peers: Default::default(),
+        peer_token: None,
+        shards: 1,
+        state_bytes: 64 * 1024 * 1024,
+        drain_batch_bytes: 0,
+        drain_batch_records: 64,
+        archive_id: None,
+    };
+    let config = Config {
+        max_append_bytes: 16 * 1024,
+        ..Config::default()
+    };
+    let tier = Tier::open(config, settings, None).await.unwrap();
+    let appends = (0..100).map(|id| {
+        let tier = tier.clone();
+        tokio::spawn(async move {
+            let payload = Bytes::from(vec![1; 16 * 1024]);
+            tier.append(&format!("log-{}", id % 8), &id.to_string(), payload, None)
+                .await
+        })
+    });
+    for reply in futures::future::join_all(appends).await {
+        assert!(!reply.unwrap().unwrap().replayed);
+    }
+}

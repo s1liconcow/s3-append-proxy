@@ -630,9 +630,12 @@ impl Store {
         let Some((key, archived)) = row else {
             return Ok(None);
         };
-        let db = lock(&self.db);
-        let record = record(&db, &mut lock(&self.cache), &mut lock(&self.meta), &key)?
+        // This may store manifests that leave the cache, so it needs its own
+        // transaction to bring the payloads that they list along.
+        let record = self
+            .record(&key)?
             .context("pending payload without a manifest")?;
+        let db = lock(&self.db);
         let manifest = &record.manifest;
         let mut query = db.prepare_cached(
             "SELECT generation, length(payload), payload FROM pending
@@ -1354,6 +1357,15 @@ mod tests {
         let store = open(Some(&path("live")), 60_000);
         let mut behind = 0;
         let mut random = 5u64;
+        let reopen = || {
+            for file in ["", "-wal"] {
+                let copy = path(&format!("copy{file}"));
+                std::fs::copy(path(&format!("live{file}")), copy).unwrap();
+            }
+            let _ = std::fs::remove_file(path("copy-shm"));
+            agree(&Connection::open(path("copy")).unwrap());
+            open(Some(&path("copy")), 60_000)
+        };
         for step in 0..200 {
             random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
             let key = format!("log-{}", (random >> 33) % 4);
@@ -1368,9 +1380,11 @@ mod tests {
                     apply(&store, retire)
                 }
                 1..4 => {
-                    let Some(batch) = store.next_drain_batch("", 1 << 20, 9).unwrap() else {
+                    let Some(batch) = store.next_drain_batch(&key, 1 << 20, 9).unwrap() else {
                         continue;
                     };
+                    // Reading can store manifests that leave the cache.
+                    assert_eq!(state(&reopen()), state(&store));
                     let last = batch.last().unwrap();
                     let archived = Command::ArchivedBatch {
                         key: last.key.clone(),
@@ -1381,19 +1395,45 @@ mod tests {
                 }
                 _ => apply(&store, append(&key, step)),
             };
-            for file in ["", "-wal"] {
-                let copy = path(&format!("copy{file}"));
-                std::fs::copy(path(&format!("live{file}")), copy).unwrap();
-            }
-            let _ = std::fs::remove_file(path("copy-shm"));
-            agree(&Connection::open(path("copy")).unwrap());
-            let copy = open(Some(&path("copy")), 60_000);
+            let copy = reopen();
             behind += u64::from(store.behind() > 0);
             assert_eq!(state(&copy), state(&store));
             check(&copy);
             assert_eq!(state(&copy), state(&store));
         }
         assert!(behind > 80, "the tables were rarely behind the log");
+    }
+
+    #[test]
+    fn a_crash_while_the_archiver_reads_loses_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = |name: &str| directory.path().join(name);
+        let store = open(Some(&path("live")), 200_000);
+        for id in 0..12 {
+            apply(&store, append("log-0", id)).unwrap();
+        }
+        store.atomically(|| store.flush()).unwrap();
+        lock(&store.cache).remove("log-0");
+        // Only the log and the cache have these.
+        for key in ["log-1", "log-2"] {
+            for id in 0..6 {
+                apply(&store, append(key, id)).unwrap();
+            }
+        }
+        assert_eq!(store.behind(), 12);
+        store.next_drain_batch("", 1 << 20, 9).unwrap().unwrap();
+        let cached = |key| lock(&store.cache).get(key).is_some();
+        assert!(
+            cached("log-0") && !cached("log-1"),
+            "nothing left the cache"
+        );
+        for file in ["", "-wal"] {
+            let copy = path(&format!("copy{file}"));
+            std::fs::copy(path(&format!("live{file}")), copy).unwrap();
+        }
+        let copy = open(Some(&path("copy")), 200_000);
+        assert_eq!(state(&copy), state(&store));
+        check(&copy);
     }
 
     #[test]

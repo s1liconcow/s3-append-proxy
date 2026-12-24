@@ -104,7 +104,9 @@ async def scenario(args, client, meter, root, restart):
             pending = []
             for i in survivors:
                 with sqlite3.connect(f"file:{disks[i]}/shard-0.sqlite?mode=ro", uri=True) as db:
-                    pending.append(db.execute("SELECT COUNT(*) FROM pending").fetchone()[0])
+                    # Recent appends can be in the log alone, so count what was archived.
+                    done = db.execute("SELECT COUNT(*) FROM objects WHERE archived = 2").fetchone()[0]
+                    pending.append(len(keys) - done)
             if pending == [0, 0]:
                 break
             await asyncio.sleep(.1)

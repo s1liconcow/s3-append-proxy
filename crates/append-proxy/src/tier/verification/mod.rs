@@ -254,7 +254,7 @@ impl Group {
         verdicts: &mut Verdicts,
     ) -> Result<()> {
         let replica = self.nodes[node].as_mut().unwrap();
-        let position = replica.propose(Command::Append {
+        let position = replica.propose(&Command::Append {
             key: self.key.clone(),
             request_id: intent.id.clone(),
             payload: Bytes::copy_from_slice(&intent.data),
@@ -606,7 +606,7 @@ impl World {
                 recovered.campaign()?;
                 recovered.poll()?;
                 let position = recovered
-                    .propose(Command::ImportArchive {
+                    .propose(&Command::ImportArchive {
                         key: group.key.clone(),
                         manifest: archived.manifest,
                     })?
@@ -658,7 +658,7 @@ impl World {
                 if verb == "lose_archive" && command.is_ok() {
                     group.lost_drain_reply = true;
                 } else if let (Ok(command), Some(node)) = (command, group.leader()) {
-                    group.nodes[node].as_mut().unwrap().propose(command)?;
+                    group.nodes[node].as_mut().unwrap().propose(&command)?;
                     group.poll(node, verdicts)?;
                     if group.lost_drain_reply {
                         group.lost_drain_reply = false;
