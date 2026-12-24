@@ -17,7 +17,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from rig import PREFIX, ROOT, CApi, Http, LibNfs, Posix, Rig, lock, storage
+from rig import MACOS, PREFIX, ROOT, CApi, Http, LibNfs, Posix, Rig, lock, storage, unmount
 
 LEASE = 4
 # How old, in milliseconds, relaxed gateways may show changes.
@@ -95,6 +95,9 @@ def appends(gateways, name="log"):
     kinds = [make for gateway in gateways for make in (
         lambda g=gateway: Posix(g.mount), lambda g=gateway: Posix(PREFIX, g.preload_env()),
         lambda g=gateway: Http(g.http), lambda g=gateway: CApi(g.socket))]
+    if MACOS:
+        # The system picks the offset of an append to a mount, as over NFS.
+        kinds = [make for index, make in enumerate(kinds) if index % 4]
     count = 40
 
     def run(index):
@@ -337,7 +340,7 @@ def run(proxy_args, env, kernel_nfs, embedded):
         for client in (*writers.values(), *readers.values()):
             client.close()
         for mounted in [path for path in rig.mounts if path.endswith("-nfs")]:
-            subprocess.run(["umount", "-l", mounted], check=True)
+            check(unmount(mounted), True, f"unmounting {mounted}")
         crash(rig, first, second)
         print("ok  gateway crash", flush=True)
         write_back(rig, second)
