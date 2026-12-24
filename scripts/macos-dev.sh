@@ -26,6 +26,8 @@ while time.time() < end:
     n += 1
 print(n, errors, flush=True)
 """
+def stacks(name):
+    print("STACKS", name); print(sh(f"sudo spindump {name} 1 10 -noBinary -stdout 2>/dev/null | grep -E '^ *[*]? *[0-9]+ ' | cut -c1-130 | head -60"), flush=True)
 def round_(rig, job, option):
     name = f"{job}-{option}"
     g = rig.gateway(name, "--apple-double", option)
@@ -43,13 +45,16 @@ def round_(rig, job, option):
     ended = collections.Counter(re.sub(r"[0-9]+ (of node [0-9]+ )?", "", l.split("NFSv4 ")[1]) for l in text if "had ended" in l)
     print("ENDED", dict(ended), flush=True)
     if hung:
+        stacks("Python")
         bad = [i for i, l in enumerate(text) if "status 10025" in l]
-        for i in bad[:2]: print("\n".join(text[max(0, i - 25):i + 12])); print("=====")
+        for i in bad[:2]: print("\n".join(text[max(0, i - 12):i + 4])); print("=====")
     print("KERNEL", name); print(sh("sudo dmesg | grep -io 'nfs[^<>]*' | cut -c1-120 | sed -E 's/^\\[[^]]*\\]: //; s/0x[0-9a-f]+//g; s/(inode|seqid) [0-9]+//' | sort | uniq -c | sort -rn | head -12"), flush=True)
     sh("sudo dmesg -c > /dev/null")
     before = time.time()
     try: print("UMOUNT", subprocess.run(["umount", str(g.mount)], capture_output=True, text=True, timeout=15), round(time.time() - before, 1), flush=True)
-    except subprocess.TimeoutExpired: print("UMOUNT HUNG", flush=True)
+    except subprocess.TimeoutExpired:
+        print("UMOUNT HUNG", flush=True); stacks("umount")
+        print("\n".join(log.read_text(errors="replace").splitlines()[-12:]))
     g.child.kill()
     for k in kids: k.kill()
 with tempfile.TemporaryDirectory() as d:
