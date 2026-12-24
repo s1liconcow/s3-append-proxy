@@ -302,10 +302,13 @@ def write_back(rig, second):
     check((second.mount / "lazy").read_bytes()[10:14], b"last", "closed write-back data")
 
 
-def run(proxy_args, env, kernel_nfs):
-    with tempfile.TemporaryDirectory() as directory, Rig(directory, proxy_args, env) as rig:
+def run(proxy_args, env, kernel_nfs, embedded):
+    with tempfile.TemporaryDirectory() as directory, \
+            Rig(directory, proxy_args, env, embedded) as rig:
         options = ("--lease-seconds", str(LEASE))
-        first, second = rig.gateway("first", *options), rig.gateway("second", *options)
+        # It starts first, since it may run the append service.
+        second = rig.gateway("second", *options)
+        first = rig.gateway("first", *options)
         writers, readers = first.clients(), second.clients()
         nfs = "libnfs" if isinstance(writers["nfs"], LibNfs) else "the kernel's NFS client"
         if kernel_nfs:
@@ -330,6 +333,10 @@ def run(proxy_args, env, kernel_nfs):
         print("ok  gateway crash", flush=True)
         write_back(rig, second)
         print("ok  write-back", flush=True)
+        if embedded:
+            second.crash()
+            second = rig.gateway("second", *options)
+            print("ok  restart of the gateway that runs the append service", flush=True)
         # Exits with an error if it finds a problem.
         print("ok  volume check:", " ".join(rig.s3afs("check", "--data").split()))
 
@@ -337,10 +344,14 @@ def run(proxy_args, env, kernel_nfs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rustfs", action="store_true")
+    parser.add_argument("--embedded", action="store_true",
+                        help="run the append service inside the second gateway")
     parser.add_argument("--kernel-nfs", action="store_true", help="fail if it cannot be used")
     args = parser.parse_args()
-    with storage(args.rustfs) as (proxy_args, env):
-        run(proxy_args, env, args.kernel_nfs)
+    with storage(args.rustfs) as (proxy_args, env), tempfile.TemporaryDirectory() as ssd:
+        if args.embedded and not args.rustfs:
+            proxy_args = ("--ssd-dir", ssd)
+        run(proxy_args, env, args.kernel_nfs, "second" if args.embedded else None)
 
 
 if __name__ == "__main__":

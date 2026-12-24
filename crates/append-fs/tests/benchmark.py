@@ -85,10 +85,12 @@ JOBS = [
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rustfs", action="store_true")
+    parser.add_argument("--embedded", action="store_true",
+                        help="run the append service inside the first gateway")
     parser.add_argument("options", nargs="*")
     args = parser.parse_args()
     with storage(args.rustfs) as (proxy_args, env), tempfile.TemporaryDirectory() as directory, \
-            Rig(directory, proxy_args, env) as rig:
+            Rig(directory, proxy_args, env, "first" if args.embedded else None) as rig:
         gateways = [rig.gateway(name, *args.options) for name in ("first", "second")]
         methods = {
             "FUSE": [(str(gateway.mount), None) for gateway in gateways],

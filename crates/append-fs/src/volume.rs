@@ -336,13 +336,23 @@ pub fn valid_volume(name: &str) -> Result<()> {
 
 /// Create a volume. Fails if the name is taken.
 pub async fn format(client: AppendClient, name: &str, format: &Format) -> Result<()> {
+    ensure!(
+        create(client, name, format).await?,
+        "volume {name} already exists"
+    );
+    Ok(())
+}
+
+/// Create a volume unless it exists. Returns whether this call created it.
+pub async fn create(client: AppendClient, name: &str, format: &Format) -> Result<bool> {
     valid_volume(name)?;
     let store = Store::new(client, name, 4, Options::default().deadline);
     let body = frame::encode(FORMAT, &minicbor::to_vec(format)?);
     if let Err(Conflict) = store.append("super", 0, body.into()).await? {
-        bail!("volume {name} already exists");
+        return Ok(false);
     }
-    begin(&store, format, 0).await
+    begin(&store, format, 0).await?;
+    Ok(true)
 }
 
 /// Publish the first epoch. Safe to repeat, since the descriptor fixes its bytes.

@@ -543,3 +543,32 @@ async fn a_small_append_limit_does_not_refuse_concurrent_appends() {
         assert!(!reply.unwrap().unwrap().replayed);
     }
 }
+
+#[tokio::test]
+async fn a_client_can_decline_the_validator() {
+    let app = router(service(Arc::new(InMemory::new())), None, 4);
+    let send = |method: &str, headers: &[(&str, &str)]| {
+        let mut request = Request::builder().method(method).uri("/v1/objects/log");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let app = app.clone();
+        async move { app.oneshot(request.body(Body::from("body")).unwrap()).await }
+    };
+    let created = send("POST", &[("idempotency-key", "1")]).await.unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    for method in ["HEAD", "GET"] {
+        let full = send(method, &[]).await.unwrap();
+        let tag = full.headers()["etag"].to_str().unwrap();
+        let minimal = ("prefer", "return=minimal");
+        let short = send(method, &[minimal]).await.unwrap();
+        assert_eq!(short.status(), StatusCode::OK);
+        assert!(!short.headers().contains_key("etag"));
+        assert_eq!(short.headers()["content-length"], "4");
+        // A condition needs it.
+        let same = send(method, &[minimal, ("if-none-match", tag)]).await;
+        assert_eq!(same.unwrap().status(), StatusCode::NOT_MODIFIED);
+        let other = send(method, &[minimal, ("if-none-match", "\"x\"")]).await;
+        assert_eq!(other.unwrap().headers()["etag"], tag);
+    }
+}

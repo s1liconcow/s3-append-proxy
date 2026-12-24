@@ -136,9 +136,11 @@ def buffered(gateway):
     nfs.call("close", handle)
 
 
-def run(proxy_args, env, seconds):
-    with tempfile.TemporaryDirectory() as directory, Rig(directory, proxy_args, env) as rig:
-        gateways = [rig.gateway(name, *EAGER) for name in ("first", "second")]
+def run(proxy_args, env, seconds, embedded):
+    with tempfile.TemporaryDirectory() as directory, \
+            Rig(directory, proxy_args, env, embedded) as rig:
+        # The second one starts first, since it may run the append service.
+        gateways = [rig.gateway(name, *EAGER) for name in ("second", "first")][::-1]
         turns = stress(gateways, seconds)
         buffered(gateways[0])
         saved = [stats(gateway)["granted_reads"] for gateway in gateways]
@@ -152,9 +154,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seconds", type=float, default=20)
     parser.add_argument("--rustfs", action="store_true")
+    parser.add_argument("--embedded", action="store_true",
+                        help="run the append service inside the second gateway")
     args = parser.parse_args()
     with storage(args.rustfs) as (proxy_args, env):
-        print("ok ", run(proxy_args, env, args.seconds))
+        print("ok ", run(proxy_args, env, args.seconds, "second" if args.embedded else None))
 
 
 if __name__ == "__main__":

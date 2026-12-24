@@ -7,6 +7,7 @@ mod gc;
 mod snapshots;
 use snapshots::{DirectoryCache, Head, Root};
 pub mod s3;
+pub mod server;
 mod sessions;
 pub mod tier;
 pub mod wal;
@@ -135,9 +136,10 @@ impl std::fmt::Display for ProxyError {
     }
 }
 impl std::error::Error for ProxyError {}
-impl IntoResponse for ProxyError {
-    fn into_response(self) -> Response {
-        let (status, code) = match &self {
+impl ProxyError {
+    /// The HTTP status and the name of this error.
+    fn code(&self) -> (StatusCode, &'static str) {
+        match self {
             Self::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
             Self::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
             Self::NotFound => (StatusCode::NOT_FOUND, "not_found"),
@@ -150,7 +152,12 @@ impl IntoResponse for ProxyError {
             Self::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "retry_same_request"),
             Self::RequestTimeout => (StatusCode::REQUEST_TIMEOUT, "request_timeout"),
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
-        };
+        }
+    }
+}
+impl IntoResponse for ProxyError {
+    fn into_response(self) -> Response {
+        let (status, code) = self.code();
         let mut response = (
             status,
             Json(serde_json::json!({"error":code,"message":self.to_string()})),
@@ -748,20 +755,34 @@ enum Pinned<'a> {
 }
 
 impl Pinned<'_> {
-    fn metadata(&self) -> (u64, &str) {
+    fn length(&self) -> u64 {
         match self {
-            Self::Wal(view) => (view.length, &view.etag),
-            Self::Direct(_, head) => (head.root.length, &head.etag),
-            Self::Tiered(_, record) => (record.manifest.length, record.etag()),
+            Self::Wal(view) => view.length,
+            Self::Direct(_, head) => head.root.length,
+            Self::Tiered(_, record) => record.manifest.length,
         }
     }
 
-    async fn read(self, key: &str, range: Option<&str>) -> Result<ReadResult, ProxyError> {
+    /// A tier hashes the whole manifest for it, once per version.
+    fn etag(&self) -> &str {
+        match self {
+            Self::Wal(view) => &view.etag,
+            Self::Direct(_, head) => &head.etag,
+            Self::Tiered(_, record) => record.etag(),
+        }
+    }
+
+    async fn read(
+        self,
+        key: &str,
+        range: Option<&str>,
+        etag: String,
+    ) -> Result<ReadResult, ProxyError> {
         match self {
             Self::Wal(view) => Ok(view.read()),
             Self::Direct(service, head) => service.read_head(head, range).await,
             Self::Tiered(service, record) => {
-                service.read_committed(key, &record.manifest, record.etag().to_owned(), range)
+                service.read_committed(key, &record.manifest, etag, range)
             }
         }
     }
@@ -987,17 +1008,24 @@ async fn object_request(
         Pinned::Wal(view) => Some(view.start),
         _ => None,
     };
-    let (length, etag) = pinned.metadata();
-    if parts
+    let length = pinned.length();
+    let condition = parts
         .headers
         .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.split(',')
-                .map(str::trim)
-                .any(|tag| tag == "*" || tag == etag)
-        })
-    {
+        .and_then(|v| v.to_str().ok());
+    // A client that follows a growing object asks for each version once, and
+    // needs no validator.
+    let minimal = condition.is_none()
+        && parts
+            .headers
+            .get("prefer")
+            .is_some_and(|v| v == "return=minimal");
+    let etag = if minimal { "" } else { pinned.etag() };
+    if condition.is_some_and(|v| {
+        v.split(',')
+            .map(str::trim)
+            .any(|tag| tag == "*" || tag == etag)
+    }) {
         let mut response = StatusCode::NOT_MODIFIED.into_response();
         response.headers_mut().insert(
             header::ETAG,
@@ -1015,7 +1043,8 @@ async fn object_request(
             stream: stream::empty().boxed(),
         }
     } else {
-        pinned.read(&key, range).await?
+        let etag = etag.to_owned();
+        pinned.read(&key, range, etag).await?
     };
     let status = if read.partial {
         StatusCode::PARTIAL_CONTENT
@@ -1045,10 +1074,12 @@ async fn object_request(
         HeaderValue::from_str(&(read.range.end - read.range.start).to_string())
             .expect("numeric header"),
     );
-    headers.insert(
-        header::ETAG,
-        HeaderValue::from_str(&read.etag).expect("digest etag"),
-    );
+    if !minimal {
+        headers.insert(
+            header::ETAG,
+            HeaderValue::from_str(&read.etag).expect("digest etag"),
+        );
+    }
     if read.partial {
         headers.insert(
             header::CONTENT_RANGE,

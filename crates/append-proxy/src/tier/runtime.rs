@@ -684,6 +684,7 @@ impl Tier {
             "range",
             "if-none-match",
             "if-match",
+            "prefer",
         ] {
             if let Some(value) = parts.headers.get(name) {
                 call = call.header(name, value);

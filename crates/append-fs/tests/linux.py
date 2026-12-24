@@ -50,6 +50,8 @@ def main():
     parser.add_argument("--native", action="store_true")
     parser.add_argument("--rustfs", action="store_true", help="store appends in an S3 server")
     parser.add_argument("--ssd", action="store_true", help="also stage appends on this disk")
+    parser.add_argument("--embedded", action="store_true",
+                        help="run the append service inside the gateway")
     parser.add_argument("--options", default="", help="options for the gateway")
     args = parser.parse_args()
     args.archive = args.archive.resolve()
@@ -60,7 +62,7 @@ def main():
         with storage(args.rustfs or args.ssd) as (proxy_args, env):
             if args.ssd:
                 proxy_args += ("--ssd-dir", f"{directory}/tier", *SHARDS)
-            with Rig(directory, proxy_args, env) as rig:
+            with Rig(directory, proxy_args, env, "first" if args.embedded else None) as rig:
                 gateway = rig.gateway("first", *args.options.split())
                 result = measure(gateway.mount, args)
                 url = f"http://127.0.0.1:{gateway.http}/fs/v1/volume"

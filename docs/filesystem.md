@@ -19,6 +19,19 @@ target/release/s3afs serve --mount /tmp/team --socket /tmp/s3afs.sock \
 
 Run `s3afs serve` on every host that uses the volume, each with an append service whose storage is shared. The gateways need no configuration to find each other. Set `S3AFS_PROXY_TOKEN` if the append service requires a token.
 
+### One process for the gateway and the append service
+
+A gateway can run the append service itself. Its requests then need no connection, which made small writes about twice as fast with `--memory` and 1.3 to 1.4 times as fast with `--ssd-dir`. With a bucket alone, the storage takes most of the time. Give the options of `append-proxy` after `--`:
+
+```bash
+target/release/s3afs serve --volume team --create --mount /tmp/team \
+  -- --ssd-dir /var/lib/s3afs --bucket my-bucket
+```
+
+- `--create` creates the volume with the default limits if it does not exist. Its root directory belongs to the user running the gateway.
+- The service still listens at its `--listen` address, 127.0.0.1:8787 by default. `s3afs info`, `s3afs check` and other gateways can use it there.
+- **Both stop together.** When the gateway exits, crashes or is unmounted, everything else that uses its service loses it too. With `--memory`, everything that is not yet in the bucket is lost. Run `append-proxy` separately if the service must outlive the gateway.
+
 | Access | Use |
 | --- | --- |
 | FUSE | Use the directory given to `--mount`. Add `--allow-other` for other users. |
@@ -137,10 +150,11 @@ A FUSE mount also lends attributes to the kernel under a grant. The kernel can t
 cargo test --locked -p append-fs -p append-fs-client
 sudo python3 crates/append-fs/tests/frontends.py            # Add --rustfs for an S3 server in Docker.
 sudo python3 crates/append-fs/tests/attributes.py           # Kernels that keep attributes.
+sudo python3 crates/append-fs/tests/frontends.py --embedded # One process, on this disk.
 python3 crates/append-fs/tests/benchmark.py
 python3 scripts/install-verifier.py
 .tools/bin/verify-local run verify.filesystem.json --out .verify/filesystem \
   --runs 12 --steps 10 --seconds 240 --timeout 30 --seed 17
 ```
 
-The Rust tests compare several gateways with a reference model while requests fail or lose their replies. `frontends.py` makes every change through each access method and checks it through all the others on a second gateway. It also runs concurrent appends, unmodified programs, locks and a gateway crash, and ends with a full volume check. `attributes.py` grows files through two gateways while processes on both mounts check that no size ever goes back. It also changes files over NFS and HTTP behind a mount's back. The verify-local campaign replays seeded sequences of changes with a failed commit, a lost reply, a killed gateway and a gateway paused past its lease. `verify.filesystem-mutant.json` runs it against a store that ignores append offsets, and must fail.
+The Rust tests compare several gateways with a reference model while requests fail or lose their replies. `frontends.py` makes every change through each access method and checks it through all the others on a second gateway. It also runs concurrent appends, unmodified programs, locks and a gateway crash, and ends with a full volume check. With `--embedded`, the second gateway runs the append service, and is killed and restarted before that check. `attributes.py` grows files through two gateways while processes on both mounts check that no size ever goes back. It also changes files over NFS and HTTP behind a mount's back. The verify-local campaign replays seeded sequences of changes with a failed commit, a lost reply, a killed gateway and a gateway paused past its lease. `verify.filesystem-mutant.json` runs it against a store that ignores append offsets, and must fail.

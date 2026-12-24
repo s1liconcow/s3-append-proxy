@@ -8,6 +8,7 @@ use append_fs::{
     vfs::Fs,
     volume::{self, Format, Options, Volume},
 };
+use append_proxy::server::{self, Embedded};
 use axum::serve::ListenerExt;
 use clap::{Args, Parser, Subcommand};
 use s3_proxy_client::append::AppendClient;
@@ -15,6 +16,9 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 use tokio::{signal::unix, task::JoinSet};
 
 const MIB: usize = 1024 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(20);
+const CAPACITY_GIB: u64 = 1024 * 1024;
+const MAX_INODES: u64 = 10_000_000;
 
 /// Shared filesystem stored through the append service.
 #[derive(Parser)]
@@ -46,9 +50,9 @@ enum Command {
         #[command(flatten)]
         target: Target,
         /// Limit on the sum of file sizes, in GiB.
-        #[arg(long, default_value_t = 1024 * 1024)]
+        #[arg(long, default_value_t = CAPACITY_GIB)]
         capacity_gib: u64,
-        #[arg(long, default_value_t = 10_000_000)]
+        #[arg(long, default_value_t = MAX_INODES)]
         max_inodes: u64,
         /// Owner of the root directory.
         #[arg(long, default_value_t = 0)]
@@ -144,6 +148,14 @@ struct Serve {
     /// Time without changes by others before asking for a grant.
     #[arg(long, default_value_t = 5000, hide = true)]
     grant_quiet_ms: u64,
+    /// Create the volume if it does not exist. Its root directory then belongs
+    /// to the user running the gateway.
+    #[arg(long)]
+    create: bool,
+    /// Run the append service in this process instead of using the one at
+    /// --proxy. Takes the options of append-proxy.
+    #[arg(last = true, value_name = "APPEND_PROXY_OPTIONS")]
+    append_service: Vec<String>,
 }
 
 fn octal(text: &str) -> Result<u32> {
@@ -158,7 +170,7 @@ impl Target {
         let local = matches!(host, "127.0.0.1" | "localhost" | "[::1]");
         let mut client = AppendClient::builder(self.proxy.clone())
             .allow_http(self.allow_http || local)
-            .timeout(Duration::from_secs(20));
+            .timeout(TIMEOUT);
         if let Some(token) = &self.proxy_token {
             client = client.bearer_token(token);
         }
@@ -166,7 +178,11 @@ impl Target {
     }
 
     async fn open(&self, options: Options) -> Result<Fs> {
-        let volume = Volume::open(self.client()?, &self.volume, options).await?;
+        self.open_with(self.client()?, options).await
+    }
+
+    async fn open_with(&self, client: AppendClient, options: Options) -> Result<Fs> {
+        let volume = Volume::open(client, &self.volume, options).await?;
         Ok(Fs::new(volume))
     }
 }
@@ -176,7 +192,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "append_fs=info,s3afs=info".into()),
+                .unwrap_or_else(|_| "append_fs=info,s3afs=info,append_proxy=info".into()),
         )
         .with_writer(std::io::stderr)
         .init();
@@ -234,6 +250,14 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Open the append service that `options` describe, and a client that calls it directly.
+async fn embed(options: &[String]) -> Result<(Embedded, AppendClient)> {
+    let command = std::iter::once("append-proxy").chain(options.iter().map(String::as_str));
+    let service = Embedded::open(server::Args::parse_from(command), TIMEOUT).await?;
+    let client = service.client();
+    Ok((service, client))
+}
+
 async fn run(serve: Serve) -> Result<()> {
     ensure!(
         serve.mount.is_some()
@@ -289,9 +313,25 @@ async fn run(serve: Serve) -> Result<()> {
         Some(address) => Some(nfs::listen(address).await?),
         None => None,
     };
-    let fs = serve.target.open(options).await?;
-    let agent = Agent::new(fs.clone());
     let mut tasks = JoinSet::new();
+    let client = if serve.append_service.is_empty() {
+        serve.target.client()?
+    } else {
+        let (service, client) = embed(&serve.append_service).await?;
+        // Raft peers must reach this voter before the volume can open.
+        tasks.spawn(async { service.serve().await.map_err(std::io::Error::other) });
+        client
+    };
+    if serve.create {
+        // SAFETY: these calls have no preconditions and always succeed.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let format = Format::new(uid, gid, 0o755, CAPACITY_GIB << 30, MAX_INODES)?;
+        if volume::create(client.clone(), &serve.target.volume, &format).await? {
+            tracing::info!("created volume {}", serve.target.volume);
+        }
+    }
+    let fs = serve.target.open_with(client, options).await?;
+    let agent = Agent::new(fs.clone());
     if let Some(path) = &serve.socket {
         let listener = agent::listen(path, socket_mode)?;
         tracing::info!("serving clients at {}", path.display());
