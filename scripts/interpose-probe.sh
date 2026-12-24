@@ -57,7 +57,7 @@ T(f=fopen("/tmp/ip/out","w")); T(fputs("x",f)); T(fflush(f)); T(fclose(f));
 T(DIR*d=opendir("/tmp")); T(readdir(d)); T(closedir(d));
 T(realpath("/tmp/ip/../ip",b)); T(getcwd(b,4096));
 T(char t[]="/tmp/ip/aXXXXXX"); T(mkstemp(t)); T(char t2[]="/tmp/ip/aXXXXXX"); T(mkdtemp(t2));
-T(char*p[]={"/tmp/ip/",0}); T(FTS*s=fts_open(p,FTS_PHYSICAL,0)); T(fts_read(s);fts_read(s)); T(fts_close(s));
+char*p[]={"/tmp/ip/",0}; T(FTS*s=fts_open(p,FTS_PHYSICAL,0)); T(fts_read(s);fts_read(s)); T(fts_close(s));
 T(copyfile("/etc/hosts","/tmp/ip/cp",0,COPYFILE_DATA));
 T(void*o=dlsym(RTLD_DEFAULT,"open")); T(((int(*)(const char*,int,...))o)("/etc/hosts",0));
 T(system("true"));
