@@ -80,7 +80,8 @@ def leftovers(upstream, name, touched):
         indexes.append(json.loads(reply[1]))
     latest = indexes[-1]
     stale = []
-    for path in touched:
+    # The server may still be writing.
+    for path in list(touched):
         _, kind, *rest = path.split("/")
         if kind == "checkpoints":
             continue
