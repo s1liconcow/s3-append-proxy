@@ -12,6 +12,8 @@ S3 Append Proxy accelerates Amazon S3 and compatible object stores and adds **AP
 
 - **NBD disk.** Open a sparse block volume from Rust or export it to a VM or filesystem with nbdkit. [Standalone disk and Rust API](crates/append-nbd/README.md)
 
+- **Shared filesystem.** Mount one volume on many hosts with FUSE or NFS, open it from unmodified programs with `LD_PRELOAD`, or use the HTTP, C and Rust APIs. Changes through any of them are visible to all others at once. [Setup, guarantees, limits and performance](docs/filesystem.md)
+
 - **Redis server.** The Redis OSS 7.2.17 engine serves RESP2/RESP3 and commits its append-only log through the append service. Live differential tests exercise 224 of 241 top-level commands (92.95%). [Build, compatibility, recovery and benchmarks](redis/README.md)
 
 - **Kafka gateway.** Kafka 4.4.0 brokers and controllers commit native record batches, transaction state and recovery metadata to the Raft-backed append service. A fresh gateway restores its local read cache from the latest checkpoint and journal tail. Operators can collect superseded history. [Run the gateway, compatibility checks and benchmarks](kafka/README.md)

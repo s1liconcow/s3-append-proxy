@@ -2,7 +2,7 @@
 
 A volume exposes one filesystem to concurrent clients through a native Rust or C API, a Linux FUSE mount, and a mountless `LD_PRELOAD` library for unmodified applications. File data can upload in parallel. A conditional append to the volume's metadata journal publishes the file layout and namespace changes together.
 
-**Status.** Proposed implementation and acceptance contract. The reference platform is 64-bit Linux, libfuse 3 for the mount, and dynamically linked glibc for the preload library. The storage contract uses the virtual append service in `s1liconcow/s3-append-proxy` at revision `1ba669d`. [Storage baseline](https://github.com/s1liconcow/s3-append-proxy/tree/1ba669d3d29acbfc42ca1d2321749156dde35a68)
+**Status.** Acceptance contract. `s3afs` implements most of it and [lists where it differs](docs/filesystem.md#how-it-works). The reference platform is 64-bit Linux, libfuse 3 for the mount, and dynamically linked glibc for the preload library. The storage contract uses the virtual append service in `s1liconcow/s3-append-proxy` at revision `1ba669d`. [Storage baseline](https://github.com/s1liconcow/s3-append-proxy/tree/1ba669d3d29acbfc42ca1d2321749156dde35a68)
 
 “Must” is a conformance requirement. “May” permits an implementation choice. Performance numbers are proposed release targets. A volume advertises its format version, durability class, limits and supported optional features before opening a session.
 

@@ -17,7 +17,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from rig import PREFIX, ROOT, CApi, Http, LibNfs, Posix, Rig
+from rig import PREFIX, ROOT, CApi, Http, LibNfs, Posix, Rig, storage
 
 LEASE = 4
 
@@ -303,12 +303,14 @@ def write_back(rig, second):
     check((second.mount / "lazy").read_bytes()[10:14], b"last", "closed write-back data")
 
 
-def run(proxy_args, env):
+def run(proxy_args, env, kernel_nfs):
     with tempfile.TemporaryDirectory() as directory, Rig(directory, proxy_args, env) as rig:
         options = ("--lease-seconds", str(LEASE))
         first, second = rig.gateway("first", *options), rig.gateway("second", *options)
         writers, readers = first.clients(), second.clients()
         nfs = "libnfs" if isinstance(writers["nfs"], LibNfs) else "the kernel's NFS client"
+        if kernel_nfs:
+            check(nfs, "the kernel's NFS client", "NFS client")
         steps = [
             (f"changes through one method seen by the others, with {nfs}",
              lambda: matrix(writers, readers)),
@@ -336,14 +338,10 @@ def run(proxy_args, env):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rustfs", action="store_true")
-    if not parser.parse_args().rustfs:
-        return run(("--memory",), None)
-    sys.path.insert(0, str(ROOT / "scripts"))
-    from rustfs_service import ACCESS_KEY, BUCKET, REGION, SECRET_KEY, rustfs
-    with rustfs() as endpoint:
-        run(("--endpoint", endpoint, "--bucket", BUCKET, "--prefix", "filesystem", "--region",
-             REGION, "--allow-http"),
-            {"AWS_ACCESS_KEY_ID": ACCESS_KEY, "AWS_SECRET_ACCESS_KEY": SECRET_KEY})
+    parser.add_argument("--kernel-nfs", action="store_true", help="fail if it cannot be used")
+    args = parser.parse_args()
+    with storage(args.rustfs) as (proxy_args, env):
+        run(proxy_args, env, args.kernel_nfs)
 
 
 if __name__ == "__main__":

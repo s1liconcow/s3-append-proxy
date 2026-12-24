@@ -10,12 +10,27 @@ import struct
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[3]
 BIN = ROOT / "target/release"
 PREFIX = "/s3afs-test"  # Never exists locally, so a bypass cannot go unnoticed.
+
+
+@contextmanager
+def storage(rustfs):
+    """Proxy arguments and environment for its memory or for an S3 server."""
+    if not rustfs:
+        yield ("--memory",), {}
+        return
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from rustfs_service import ACCESS_KEY, BUCKET, REGION, SECRET_KEY, rustfs as server
+    with server() as endpoint:
+        yield (("--endpoint", endpoint, "--bucket", BUCKET, "--prefix", "filesystem",
+                "--region", REGION, "--allow-http"),
+               {"AWS_ACCESS_KEY_ID": ACCESS_KEY, "AWS_SECRET_ACCESS_KEY": SECRET_KEY})
 
 
 def free_port():
