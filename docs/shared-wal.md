@@ -57,6 +57,33 @@ The key must already exist. Omit the offset to start at the current tail. Each s
 
 There is no local durable state in bucket-only mode. The shared root serializes concurrent writers on a shard. More shards trade batching efficiency for parallelism. One active owner per shard minimizes retries. Co-locate followers with the writer when possible. The [head-to-head benchmark](s2-benchmark.md) measures the one-shard configuration.
 
+## Fault verification
+
+The `wal-verification` adapter runs two proxy processes and a cold replacement against one scheduled bucket. Each process has the production router, group commit worker and background maintenance on its own Tokio runtime with virtual time. The scheduler orders every GET, PUT, LIST and DELETE. It can fail a request, lose a reply after the write took effect, stall storage past the append deadline, or kill a process at any of those points. Abandoned writes can still take effect later.
+
+- `append.wal.linearizable` searches for a sequential history that explains every receipt, conflict, range and validator, including atomic batches and bounded retention.
+- `append.wal.durable` decodes the stored root and blocks independently after each write. Each root must extend all earlier ones. A receipt must already be stored when a client sees it.
+- `append.wal.collection_safe` requires every block the current root names to exist.
+
+```sh
+cargo build --release --locked -p append-verification
+python3 scripts/install-verifier.py
+python3 scripts/wal-demo.py
+```
+
+The demo checks 384 schedules, replays each in a fresh process and requires the [listed scenarios](../verify.wal.json) to occur. It then removes the root precondition and expects a reproducible violation. The campaign works at the `object_store` interface. The AWS HTTP client, real providers, sessions, live tails, multiple shards and the replicated archive are outside its scope. CI also runs the [three-voter failover exercise](s2-benchmark.md#separate-raft-recovery-test) against RustFS.
+
+### Real bucket qualification
+
+[`qualify_wal.py`](../scripts/qualify_wal.py) races conditional writes, checks LIST after PUT and DELETE, and writes 192 records through two proxies while killing one. It then compares a cold recovery with every acknowledged receipt. It uses a fresh prefix and removes it afterwards.
+
+```sh
+python3 -m pip install aiohttp==3.14.5
+python3 scripts/qualify_wal.py --endpoint https://ACCOUNT.r2.cloudflarestorage.com --bucket BUCKET
+```
+
+Cloudflare R2 passed three runs on December 24, 2026 from a cloud container with a bucket in eastern North America. Median first-try append latency was 395-506 ms with 16 concurrent writers. These short runs check behavior and are no benchmark. AWS S3 has not been tested. CI does not run this script because it needs credentials.
+
 ## Compaction, retention and online collection
 
 | Option | Default | Effect |

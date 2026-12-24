@@ -1,0 +1,87 @@
+{
+  "version": 1,
+  "name": "shared-s3-wal-unconditional-root",
+  "adapter": [
+    "target/release/wal-verification",
+    "--mutant",
+    "unconditional-root"
+  ],
+  "identity_files": [
+    "Cargo.lock",
+    "Cargo.toml",
+    "rust-toolchain.toml",
+    "verification/toolchain.json",
+    "crates/append-core/Cargo.toml",
+    "crates/append-core/src/lib.rs",
+    "crates/append-proxy/Cargo.toml",
+    "crates/append-proxy/src/lib.rs",
+    "crates/append-proxy/src/sessions.rs",
+    "crates/append-proxy/src/wal/mod.rs",
+    "crates/append-proxy/src/wal/maintenance.rs",
+    "crates/append-proxy/src/wal/read.rs",
+    "crates/append-proxy/src/wal/storage.rs",
+    "crates/append-verification/Cargo.toml",
+    "crates/append-verification/src/bin/wal-verification/main.rs",
+    "crates/append-verification/src/bin/wal-verification/store.rs",
+    "crates/append-verification/src/bin/wal-verification/workload.rs",
+    "crates/append-verification/src/bin/wal-verification/oracle.rs",
+    "verification/wal-contract.json"
+  ],
+  "contract_files": [
+    "crates/append-verification/src/bin/wal-verification/oracle.rs",
+    "crates/append-verification/src/bin/wal-verification/workload.rs",
+    "verification/wal-contract.json",
+    "verification/toolchain.json"
+  ],
+  "required_properties": [
+    "append.wal.linearizable",
+    "append.wal.durable",
+    "append.wal.collection_safe"
+  ],
+  "require_terminal": true,
+  "required_witnesses": [
+    "ambiguous_retry_after_no_commit",
+    "ambiguous_retry_recovered_commit",
+    "append_outcome_unknown",
+    "atomic_batch_committed",
+    "atomic_batch_rejected",
+    "collected_compacted_block",
+    "collected_orphaned_upload",
+    "compaction_overlapped_local_reader",
+    "compaction_published",
+    "conditional_root_conflict",
+    "conflicting_idempotency_key",
+    "crashed_after_root_publish",
+    "crashed_before_root_publish",
+    "crashed_during_collection",
+    "crashed_during_compaction",
+    "failed_before_root_publish",
+    "failed_block_upload",
+    "group_commit_spanned_keys",
+    "immutable_block_published",
+    "inline_tail_published",
+    "late_root_publish_was_fenced",
+    "lost_root_publish_reply",
+    "offset_conflict",
+    "publish_overlapped_pinned_reader",
+    "read_raced_collection",
+    "receipt_replayed_from_cold_process",
+    "retention_dropped_records",
+    "root_published_after_abandonment",
+    "unsatisfiable_range"
+  ],
+  "boundary": {
+    "controlled": [
+      "two proxy processes and a cold replacement running the production WAL router, group commit workers and background maintenance",
+      "process death at any storage request, with abandoned PUT and DELETE requests that can still take effect",
+      "virtual Tokio time for flush, backoff, maintenance and request deadlines",
+      "strongly consistent GET and LIST, atomic conditional PUT, DELETE, and lost replies at the object_store interface",
+      "independent decoding of the stored root and blocks after every mutation"
+    ],
+    "uncontrolled": [
+      "the AmazonS3 HTTP client, its retries, signing, sockets and TLS",
+      "live provider semantics, cloud durability and native thread scheduling",
+      "ordered sessions, live tails, multiple shards and the replicated SSD archive"
+    ]
+  }
+}

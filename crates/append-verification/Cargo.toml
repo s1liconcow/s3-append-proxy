@@ -10,6 +10,7 @@ append-proxy = { path = "../append-proxy" }
 anyhow.workspace = true
 async-trait = "0.1"
 axum.workspace = true
+bincode = "1.3"
 bytes.workspace = true
 clap.workspace = true
 futures.workspace = true
