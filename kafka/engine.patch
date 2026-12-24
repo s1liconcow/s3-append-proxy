@@ -363,3 +363,36 @@
                  lastOffset = newLastOffset;
                  return;
              }
+--- a/core/src/main/scala/kafka/server/ReplicaManager.scala
++++ b/core/src/main/scala/kafka/server/ReplicaManager.scala
+@@ -17,6 +17,7 @@
+ package kafka.server
+ 
+ import com.yammer.metrics.core.Meter
++import io.s3append.kafka.Storage
+ import kafka.cluster.Partition
+ import org.apache.kafka.server.quota.QuotaFactory.QuotaManagers
+ import kafka.server.ReplicaManager.{AtMinIsrPartitionCountMetricName, FailedIsrUpdatesPerSecMetricName, IsrExpandsPerSecMetricName, IsrShrinksPerSecMetricName, LeaderCountMetricName, OfflineReplicaCountMetricName, PartitionCountMetricName, PartitionsWithLateTransactionsCountMetricName, ProducerIdCountMetricName, ReassigningPartitionsMetricName, UnderMinIsrPartitionCountMetricName, UnderReplicatedPartitionsMetricName, createLogReadResult, isListOffsetsTimestampUnsupported}
+@@ -1399,7 +1400,7 @@
+     if (traceEnabled)
+       trace(s"Append [$entriesPerPartition] to local log")
+ 
+-    entriesPerPartition.map { case (topicIdPartition, records) =>
++    def append(topicIdPartition: TopicIdPartition, records: MemoryRecords, requestLocal: RequestLocal) = {
+       brokerTopicStats.topicStats(topicIdPartition.topic).totalProduceRequestRate.mark()
+       brokerTopicStats.allTopicsStats.totalProduceRequestRate.mark()
+ 
+@@ -1454,6 +1455,13 @@
+         }
+       }
+     }
++
++    if (entriesPerPartition.size > 1)
++      Storage.together(entriesPerPartition.toList.map { case (topicIdPartition, records) =>
++        ((local: RequestLocal) => append(topicIdPartition, records, local)): java.util.function.Function[RequestLocal, (TopicIdPartition, LogAppendResult)]
++      }.asJava, requestLocal).asScala.toMap
++    else
++      entriesPerPartition.map { case (topicIdPartition, records) => append(topicIdPartition, records, requestLocal) }
+   }
+ 
+   def fetchOffset(topics: Seq[ListOffsetsTopic],
