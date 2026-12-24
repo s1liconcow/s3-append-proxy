@@ -34,7 +34,12 @@ pub fn fill_stat(attr: &Attr, stat: &mut libc::stat) {
     stat.st_size = attr.size as _;
     stat.st_blksize = BLOCK_SIZE as _;
     stat.st_blocks = attr.size.div_ceil(512) as _;
-    let split = |time: i64| (time.div_euclid(1_000_000_000), time.rem_euclid(1_000_000_000));
+    let split = |time: i64| {
+        (
+            time.div_euclid(1_000_000_000),
+            time.rem_euclid(1_000_000_000),
+        )
+    };
     (stat.st_atime, stat.st_atime_nsec) = split(attr.atime);
     (stat.st_mtime, stat.st_mtime_nsec) = split(attr.mtime);
     (stat.st_ctime, stat.st_ctime_nsec) = split(attr.ctime);

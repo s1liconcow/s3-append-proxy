@@ -10,7 +10,7 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicI32, Ordering},
-        Mutex, PoisonError,
+        Mutex, MutexGuard, PoisonError,
     },
 };
 
@@ -20,7 +20,7 @@ pub type Errno = i32;
 const IDLE: usize = 16;
 /// Socket descriptors start here to stay clear of the numbers shells and
 /// daemons reuse.
-const FLOOR: i32 = 700;
+pub const FLOOR: i32 = 700;
 
 fn errno() -> Errno {
     std::io::Error::last_os_error()
@@ -86,9 +86,8 @@ impl Conn {
             let mut message: libc::msghdr = unsafe { mem::zeroed() };
             message.msg_iov = parts.as_ptr() as *mut _;
             message.msg_iovlen = 2;
-            let sent = unsafe {
-                libc::syscall(libc::SYS_sendmsg, self.0, &message, libc::MSG_NOSIGNAL)
-            };
+            let sent =
+                unsafe { libc::syscall(libc::SYS_sendmsg, self.0, &message, libc::MSG_NOSIGNAL) };
             match syscall(sent) {
                 Ok(count) => {
                     let first = count.min(head.len());
@@ -104,9 +103,8 @@ impl Conn {
 
     fn read(&self, mut into: &mut [u8]) -> Result<(), Errno> {
         while !into.is_empty() {
-            let count = unsafe {
-                libc::syscall(libc::SYS_read, self.0, into.as_mut_ptr(), into.len())
-            };
+            let count =
+                unsafe { libc::syscall(libc::SYS_read, self.0, into.as_mut_ptr(), into.len()) };
             match syscall(count) {
                 Ok(0) => return Err(libc::EPIPE),
                 Ok(count) => into = &mut into[count..],
@@ -172,6 +170,11 @@ pub struct Reply {
     pub fd: Option<RawFd>,
 }
 
+/// Keeps the connection pool locked.
+pub struct Forking<'a> {
+    _idle: MutexGuard<'a, Vec<Conn>>,
+}
+
 pub struct Client {
     path: Vec<u8>,
     linux_paths: bool,
@@ -191,18 +194,23 @@ impl Client {
 
     /// Whether this descriptor is one of the client's idle connections.
     pub fn owns(&self, fd: RawFd) -> bool {
-        fd >= FLOOR
-            && self
-                .idle
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .iter()
-                .any(|conn| conn.0 == fd)
+        fd >= FLOOR && self.lock().iter().any(|conn| conn.0 == fd)
     }
 
-    /// The highest descriptor number below every client connection.
-    pub fn floor(&self) -> RawFd {
-        FLOOR
+    /// Close idle connections, before the caller reuses or closes a range of
+    /// descriptor numbers that may include them.
+    pub fn disconnect(&self) {
+        self.lock().clear();
+    }
+
+    /// Block other threads from using the pool while the process forks. Both
+    /// processes then drop the guard.
+    pub fn lock_for_fork(&self) -> Forking<'_> {
+        Forking { _idle: self.lock() }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<Conn>> {
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn connect(&self) -> Result<Conn, Errno> {
@@ -219,7 +227,7 @@ impl Client {
 
     fn checkout(&self) -> Result<(Conn, bool), Errno> {
         let pid = unsafe { libc::getpid() };
-        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut idle = self.lock();
         if self.pid.swap(pid, Ordering::Relaxed) != pid {
             // A forked child must not share its parent's request streams.
             idle.clear();
@@ -246,7 +254,7 @@ impl Client {
             }
             match exchange(&conn, request, data, into) {
                 Ok(reply) => {
-                    let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut idle = self.lock();
                     if idle.len() < IDLE {
                         idle.push(conn);
                     }
@@ -270,7 +278,19 @@ fn stale(conn: &Conn) -> bool {
         revents: 0,
     };
     // An idle connection has nothing to read, so any event means it closed.
-    unsafe { libc::syscall(libc::SYS_ppoll, &mut poll, 1, &libc::timespec { tv_sec: 0, tv_nsec: 0 }, 0, 0) != 0 }
+    unsafe {
+        libc::syscall(
+            libc::SYS_ppoll,
+            &mut poll,
+            1,
+            &libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            0,
+            0,
+        ) != 0
+    }
 }
 
 fn repeatable(request: &Request) -> bool {
@@ -291,12 +311,7 @@ fn repeatable(request: &Request) -> bool {
     }
 }
 
-fn exchange(
-    conn: &Conn,
-    request: &Request,
-    data: &[u8],
-    into: &mut [u8],
-) -> Result<Reply, Errno> {
+fn exchange(conn: &Conn, request: &Request, data: &[u8], into: &mut [u8]) -> Result<Reply, Errno> {
     conn.write(&head(request, data.len()), data)?;
     let (prefix, fd) = conn.prefix()?;
     let result = (|| {

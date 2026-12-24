@@ -135,7 +135,9 @@ impl Volume {
                 let sums = checksums(&part);
                 self.store.put_pack(id, part.clone()).await?;
                 self.cache.fill(Object::Pack(id), 0, &part);
-                self.stats.uploaded.fetch_add(part.len() as u64, Ordering::Relaxed);
+                self.stats
+                    .uploaded
+                    .fetch_add(part.len() as u64, Ordering::Relaxed);
                 Ok(Extent::whole(Object::Pack(id), 0, part.len() as u32, sums))
             }
         }))
@@ -164,7 +166,10 @@ impl Volume {
         if len == 0 {
             return Ok((options.at.unwrap_or(0), 0));
         }
-        if let Some(at) = options.at.filter(|_| options.behind && options.key.is_none()) {
+        if let Some(at) = options
+            .at
+            .filter(|_| options.behind && options.key.is_none())
+        {
             self.write_behind(ino, at, data, &options).await?;
             return Ok((at, len));
         }
@@ -206,7 +211,10 @@ impl Volume {
         data: Bytes,
         options: &WriteOptions,
     ) -> Res<()> {
-        if at.checked_add(data.len() as u64).is_none_or(|end| end > i64::MAX as u64) {
+        if at
+            .checked_add(data.len() as u64)
+            .is_none_or(|end| end > i64::MAX as u64)
+        {
             return fail(libc::EFBIG);
         }
         let permit = self
@@ -386,7 +394,10 @@ impl Volume {
     /// The file size and the stored extents covering a range, from one revision.
     fn plan(&self, ino: u64, offset: u64, len: u64) -> Res<(u64, Vec<(u64, Extent)>)> {
         let state = self.state();
-        let value = state.catalog.get(&inode_key(ino)).ok_or(Errno(libc::ESTALE))?;
+        let value = state
+            .catalog
+            .get(&inode_key(ino))
+            .ok_or(Errno(libc::ESTALE))?;
         let size = decode::<Inode>(value)?.size;
         let end = size.min(offset.saturating_add(len));
         let mut plan = Vec::new();
@@ -405,7 +416,10 @@ impl Volume {
             let stop = start + u64::from(extent.len);
             let (from, to) = (offset.max(start), end.min(stop));
             if from < to {
-                plan.push((from, extent.slice((from - start) as u32, (to - start) as u32)));
+                plan.push((
+                    from,
+                    extent.slice((from - start) as u32, (to - start) as u32),
+                ));
             }
         }
         Ok((size, plan))
@@ -426,7 +440,9 @@ impl Volume {
             return Ok(Bytes::new());
         }
         if plan.len() > 64 {
-            let small = plan.iter().filter(|(_, extent)| extent.len as usize <= INLINE);
+            let small = plan
+                .iter()
+                .filter(|(_, extent)| extent.len as usize <= INLINE);
             if small.count() > plan.len() / 2 {
                 self.count_small(ino, REPACK_AFTER);
             }
@@ -510,9 +526,13 @@ impl Volume {
                 }
             }
             let stats = &self.stats;
-            stats.cache_misses.fetch_add(claims.len() as u64, Ordering::Relaxed);
+            stats
+                .cache_misses
+                .fetch_add(claims.len() as u64, Ordering::Relaxed);
             if claims.is_empty() && waits.is_empty() {
-                stats.cache_hits.fetch_add(wanted.len() as u64, Ordering::Relaxed);
+                stats
+                    .cache_hits
+                    .fetch_add(wanted.len() as u64, Ordering::Relaxed);
                 break;
             }
             claims.sort_by_key(|(slot, _)| (wanted[*slot].1.object, wanted[*slot].1.at));
@@ -561,7 +581,11 @@ impl Volume {
         Ok(result)
     }
 
-    async fn fetch_run(&self, wanted: &[(usize, Unit)], slots: &[usize]) -> Result<Vec<(usize, Bytes)>> {
+    async fn fetch_run(
+        &self,
+        wanted: &[(usize, Unit)],
+        slots: &[usize],
+    ) -> Result<Vec<(usize, Bytes)>> {
         let first = &wanted[slots[0]].1;
         let end = slots
             .iter()
@@ -572,7 +596,9 @@ impl Volume {
         let mut attempt = 0;
         loop {
             let bytes = self.store.transfer(&name, first.at..end).await?;
-            self.stats.fetched.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            self.stats
+                .fetched
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
             let mut loaded = Vec::with_capacity(slots.len());
             for slot in slots {
                 let unit = &wanted[*slot].1;

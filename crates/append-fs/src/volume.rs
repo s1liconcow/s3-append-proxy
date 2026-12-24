@@ -217,7 +217,9 @@ impl Batch {
         let (base, count) = (input.u64()?, input.u32()?);
         let mut edits = Edits::default();
         for _ in 0..input.array()?.context("invalid batch")? / 2 {
-            edits.ranges.push((input.bytes()?.into(), input.bytes()?.into()));
+            edits
+                .ranges
+                .push((input.bytes()?.into(), input.bytes()?.into()));
         }
         for _ in 0..input.array()?.context("invalid batch")? / 2 {
             let key = input.bytes()?.into();
@@ -487,7 +489,10 @@ impl Volume {
         );
         if low > 0 {
             let name = epoch_name(low - 1);
-            let end = store.length(&name).await?.context("missing journal epoch")?;
+            let end = store
+                .length(&name)
+                .await?
+                .context("missing journal epoch")?;
             let size = store.read(&name, end - 4..end).await?;
             let size = u64::from(u32::from_be_bytes(size[..].try_into().unwrap()));
             ensure!(size <= end.min(4096), "journal epoch is not sealed");
@@ -522,6 +527,12 @@ impl Volume {
             return fail(libc::EIO);
         }
         Ok(())
+    }
+
+    /// The current journal epoch and the bytes replayed from it.
+    pub fn position(&self) -> (u64, u64) {
+        let state = self.state.read();
+        (state.epoch, state.tail)
     }
 
     pub fn revision(&self) -> u64 {
@@ -574,7 +585,10 @@ impl Volume {
                 .context("journal epoch disappeared")?;
             // A concurrent commit can move the replica past this probe.
             if end <= tail {
-                ensure!(end == tail || self.state.read().tail > tail, "journal shrank");
+                ensure!(
+                    end == tail || self.state.read().tail > tail,
+                    "journal shrank"
+                );
                 return Ok(());
             }
             let mut offset = tail;
@@ -708,7 +722,12 @@ impl Volume {
         let length = body.len() as u64;
         // The bytes are fixed by the seal, so a conflict means another gateway
         // appended this frame under the same ID and the journal moved on.
-        if self.store.append(&epoch_name(next), 0, body.clone()).await?.is_err() {
+        if self
+            .store
+            .append(&epoch_name(next), 0, body.clone())
+            .await?
+            .is_err()
+        {
             let found = self.store.read(&epoch_name(next), 0..length).await?;
             ensure!(found == body, "journal epoch {next} has another origin");
         }
@@ -724,7 +743,9 @@ impl Volume {
 
     /// Queue a mutation and wait until it commits or fails.
     pub async fn submit(&self, op: Op) -> Res<Out> {
-        self.enqueue(op, self.lease())?.await.map_err(|_| Errno(libc::EIO))?
+        self.enqueue(op, self.lease())?
+            .await
+            .map_err(|_| Errno(libc::EIO))?
     }
 
     /// Queue a mutation now. Operations commit in the order they are queued.
@@ -742,7 +763,10 @@ impl Volume {
         self.lease.load(Ordering::SeqCst)
     }
 
-    async fn commit_loop(volume: std::sync::Weak<Self>, mut requests: mpsc::UnboundedReceiver<Pending>) {
+    async fn commit_loop(
+        volume: std::sync::Weak<Self>,
+        mut requests: mpsc::UnboundedReceiver<Pending>,
+    ) {
         let mut waiting = VecDeque::new();
         loop {
             if waiting.is_empty() {
@@ -786,7 +810,9 @@ impl Volume {
         let results = loop {
             let evaluated = {
                 let state = self.state.read();
-                if state.sealed.is_some() || state.batches >= self.options.epoch_batches + EPOCH_SLACK {
+                if state.sealed.is_some()
+                    || state.batches >= self.options.epoch_batches + EPOCH_SLACK
+                {
                     None
                 } else {
                     Some(self.evaluate(&state, &batch))
@@ -895,8 +921,8 @@ impl Volume {
         };
         let mut txn = Txn::new(&state.catalog);
         let mut lease = self.lease();
-        let revoked = self.joined.load(Ordering::SeqCst)
-            && txn.get(&session_key(self.session)).is_none();
+        let revoked =
+            self.joined.load(Ordering::SeqCst) && txn.get(&session_key(self.session)).is_none();
         if revoked {
             // Another gateway fenced this session. Handles from the old lease
             // must fail before the session can hold anything again.
@@ -958,7 +984,11 @@ impl Volume {
                 root: root.to_vec(),
             };
             let body = frame::encode(SEAL, &minicbor::to_vec(&seal)?);
-            match self.store.append(&epoch_name(epoch), tail, body.clone().into()).await? {
+            match self
+                .store
+                .append(&epoch_name(epoch), tail, body.clone().into())
+                .await?
+            {
                 Ok(()) => self.apply_seal(epoch, tail, &body, seal)?,
                 Err(Conflict) => self.catch_up().await?,
             }
@@ -1019,7 +1049,13 @@ impl Volume {
                 }
                 volume.fence_expired().await;
                 let (low, high) = orphans();
-                let waiting = volume.state.read().catalog.range(&low, &high).next().is_some();
+                let waiting = volume
+                    .state
+                    .read()
+                    .catalog
+                    .range(&low, &high)
+                    .next()
+                    .is_some();
                 if waiting {
                     volume.reap.notify_one();
                 }
@@ -1084,4 +1120,3 @@ struct Side {
 fn is_extent(key: &[u8]) -> bool {
     key.len() == 17 && key[0] == extent_key(0, 0)[0]
 }
-

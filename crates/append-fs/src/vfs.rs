@@ -52,7 +52,9 @@ impl Place {
     /// The directory and name to change. `missing` is the error for a path
     /// that names no entry, such as the root.
     pub fn entry(self, missing: i32) -> Res<(u64, Vec<u8>)> {
-        self.name.map(|name| (self.parent, name)).ok_or(Errno(missing))
+        self.name
+            .map(|name| (self.parent, name))
+            .ok_or(Errno(missing))
     }
 }
 
@@ -124,9 +126,15 @@ fn walk(
         if name == b".." {
             if current == ROOT && linux {
                 let rest = pending.make_contiguous().join(&b'/');
-                return Ok(Walk::Outside(if rest.is_empty() { b".".to_vec() } else { rest }));
+                return Ok(Walk::Outside(if rest.is_empty() {
+                    b".".to_vec()
+                } else {
+                    rest
+                }));
             }
-            let value = catalog.get(&inode_key(current)).ok_or(Errno(libc::ESTALE))?;
+            let value = catalog
+                .get(&inode_key(current))
+                .ok_or(Errno(libc::ESTALE))?;
             place = here(decode::<Inode>(value)?.parent)?;
             continue;
         }
@@ -190,7 +198,14 @@ impl Fs {
         linux: bool,
     ) -> Res<Walk> {
         self.volume.refresh().await?;
-        walk(&self.volume.state().catalog, cred, base, path, follow, linux)
+        walk(
+            &self.volume.state().catalog,
+            cred,
+            base,
+            path,
+            follow,
+            linux,
+        )
     }
 
     pub async fn lookup(&self, cred: &Cred, parent: u64, name: &[u8]) -> Res<Attr> {
@@ -209,7 +224,10 @@ impl Fs {
                 return Ok(dir);
             }
             if name == b".." {
-                let value = state.catalog.get(&inode_key(parent)).ok_or(Errno(libc::ESTALE))?;
+                let value = state
+                    .catalog
+                    .get(&inode_key(parent))
+                    .ok_or(Errno(libc::ESTALE))?;
                 return attr(&state.catalog, decode::<Inode>(value)?.parent);
             }
             let (ino, _) = find(&state.catalog, parent, name)?.ok_or(Errno(libc::ENOENT))?;
@@ -234,7 +252,10 @@ impl Fs {
     pub async fn readlink(&self, ino: u64) -> Res<Vec<u8>> {
         self.volume.refresh().await?;
         let state = self.volume.state();
-        let value = state.catalog.get(&inode_key(ino)).ok_or(Errno(libc::ESTALE))?;
+        let value = state
+            .catalog
+            .get(&inode_key(ino))
+            .ok_or(Errno(libc::ESTALE))?;
         let inode: Inode = decode(value)?;
         if inode.kind != Kind::Symlink {
             return fail(libc::EINVAL);
@@ -246,7 +267,10 @@ impl Fs {
     pub async fn list(&self, ino: u64) -> Res<Vec<Entry>> {
         self.volume.refresh().await?;
         let state = self.volume.state();
-        let value = state.catalog.get(&inode_key(ino)).ok_or(Errno(libc::ESTALE))?;
+        let value = state
+            .catalog
+            .get(&inode_key(ino))
+            .ok_or(Errno(libc::ESTALE))?;
         let dir: Inode = decode(value)?;
         if dir.kind != Kind::Dir {
             return fail(libc::ENOTDIR);
@@ -275,7 +299,10 @@ impl Fs {
         let state = self.volume.state();
         let mut names = Vec::new();
         while ino != ROOT {
-            let value = state.catalog.get(&inode_key(ino)).ok_or(Errno(libc::ENOENT))?;
+            let value = state
+                .catalog
+                .get(&inode_key(ino))
+                .ok_or(Errno(libc::ENOENT))?;
             let parent = decode::<Inode>(value)?.parent;
             let (low, high) = dentries(parent);
             let name = state
@@ -526,7 +553,13 @@ impl Fs {
     }
 
     /// Drop every lock of an owner on a file.
-    pub async fn unlock(&self, ino: u64, class: s3afs::protocol::LockClass, owner: u64, lease: u64) {
+    pub async fn unlock(
+        &self,
+        ino: u64,
+        class: s3afs::protocol::LockClass,
+        owner: u64,
+        lease: u64,
+    ) {
         let lock = Lock {
             class,
             kind: LockKind::Unlock,
@@ -554,7 +587,13 @@ impl Drop for Undo<'_> {
                 kind: LockKind::Unlock,
                 ..self.lock
             };
-            let _ = self.fs.volume.enqueue(Op::Lock { ino: self.ino, lock }, self.lease);
+            let _ = self.fs.volume.enqueue(
+                Op::Lock {
+                    ino: self.ino,
+                    lock,
+                },
+                self.lease,
+            );
         }
     }
 }
@@ -653,7 +692,9 @@ impl Handle {
             return fail(libc::EISDIR);
         }
         let volume = &self.fs.volume;
-        let bytes = volume.read(self.ino, offset, len, Some(&self.stream)).await?;
+        let bytes = volume
+            .read(self.ino, offset, len, Some(&self.stream))
+            .await?;
         // The read refreshed the replica, so this sees a fence it passed.
         self.valid()?;
         Ok(bytes)

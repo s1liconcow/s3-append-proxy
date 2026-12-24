@@ -291,7 +291,9 @@ fn charge(txn: &mut Txn, context: &Context, old: u64, new: u64) -> Res<()> {
         return Ok(());
     }
     let mut total = control(txn)?;
-    let bytes = (total.bytes - old).checked_add(new).ok_or(Errno(libc::EFBIG))?;
+    let bytes = (total.bytes - old)
+        .checked_add(new)
+        .ok_or(Errno(libc::EFBIG))?;
     if new > old && bytes > context.max_bytes {
         return fail(libc::EDQUOT);
     }
@@ -350,10 +352,7 @@ fn resize(txn: &mut Txn, context: &Context, ino: u64, inode: &mut Inode, size: u
 /// Unlinking in a sticky directory needs ownership of the entry or directory.
 fn removable(cred: &Cred, dir: &Inode, dir_ino: u64, victim: &Inode) -> Res<()> {
     cred.check(&dir.attr(dir_ino), WRITE | EXEC)?;
-    if dir.mode & 0o1000 != 0
-        && !cred.privileged()
-        && cred.uid != dir.uid
-        && cred.uid != victim.uid
+    if dir.mode & 0o1000 != 0 && !cred.privileged() && cred.uid != dir.uid && cred.uid != victim.uid
     {
         return fail(libc::EPERM);
     }
@@ -1017,7 +1016,10 @@ mod tests {
         assert_eq!(spans(&held), [(0, 40), (60, 100)]);
         assert!(conflict(&held, 1, &lock(2, Shared, 39, 41)).is_some());
         assert!(conflict(&held, 1, &lock(2, Exclusive, 40, 60)).is_none());
-        assert!(conflict(&held, 2, &lock(1, Shared, 0, 1)).is_some(), "sessions differ");
+        assert!(
+            conflict(&held, 2, &lock(1, Shared, 0, 1)).is_some(),
+            "sessions differ"
+        );
         assert!(conflict(&held, 1, &lock(1, Shared, 0, 1)).is_none());
         held = relock(held, 1, &lock(1, Exclusive, 40, 60));
         assert_eq!(spans(&held), [(0, 100)]);

@@ -63,7 +63,10 @@ async fn inject(State(faults): State<Arc<Faults>>, request: Request, next: Next)
     let response = next.run(request).await;
     if read && faults.hit(&faults.corrupt) {
         let (parts, body) = response.into_parts();
-        let mut bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap().to_vec();
+        let mut bytes = axum::body::to_bytes(body, usize::MAX)
+            .await
+            .unwrap()
+            .to_vec();
         if let Some(byte) = bytes.last_mut() {
             *byte ^= 1;
         }
@@ -99,7 +102,9 @@ impl Service {
             task,
         };
         let format = Format::new(0, 0, 0o755, 1 << 40, 1_000_000).unwrap();
-        volume::format(service.client(), "test", &format).await.unwrap();
+        volume::format(service.client(), "test", &format)
+            .await
+            .unwrap();
         service
     }
 
@@ -121,7 +126,10 @@ pub struct Random(pub u64);
 
 impl Random {
     pub fn below(&mut self, limit: u64) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (self.0 >> 33) % limit
     }
 

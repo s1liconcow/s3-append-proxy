@@ -9,6 +9,7 @@ pub const ROOT: u64 = 1;
 /// Checksums cover units of this size, counted from the start of a stored piece.
 pub const UNIT: u32 = 64 * 1024;
 pub const MAX_NAME: usize = 255;
+pub const BLOCK: u32 = s3afs::BLOCK_SIZE;
 pub const MAX_PATH: usize = 4095;
 
 const INODE: u8 = 1;
@@ -123,7 +124,9 @@ pub fn dentry_name(key: &[u8]) -> &[u8] {
 }
 
 pub fn encode<T: Encode<()>>(value: &T) -> Blob {
-    minicbor::to_vec(value).expect("encoding into memory").into()
+    minicbor::to_vec(value)
+        .expect("encoding into memory")
+        .into()
 }
 
 pub fn decode<'a, T: Decode<'a, ()>>(value: &'a [u8]) -> Result<T> {
@@ -289,7 +292,12 @@ impl Extent {
 
     pub fn encode(&self) -> Blob {
         let mut out = Encoder::new(Vec::with_capacity(40 + self.piece.sums.len() * 4));
-        let sums: Vec<u8> = self.piece.sums.iter().flat_map(|s| s.to_be_bytes()).collect();
+        let sums: Vec<u8> = self
+            .piece
+            .sums
+            .iter()
+            .flat_map(|s| s.to_be_bytes())
+            .collect();
         let encoded = (|| {
             out.array(6)?.u32(self.len)?;
             match self.piece.object {
@@ -389,11 +397,18 @@ mod tests {
     fn extent_slices_and_joins_keep_valid_checksums() {
         let data: Vec<u8> = (0..300_000u32).map(|n| (n * 7 >> 3) as u8).collect();
         let whole = Extent::whole(Object::Pack(9), 0, data.len() as u32, checksums(&data));
-        for (from, to) in [(0, 1), (65_535, 65_537), (70_000, 299_999), (299_999, 300_000)] {
+        for (from, to) in [
+            (0, 1),
+            (65_535, 65_537),
+            (70_000, 299_999),
+            (299_999, 300_000),
+        ] {
             // Slicing twice must agree with slicing once.
             for part in [
                 whole.slice(from, to),
-                whole.slice(from / 2, to).slice(from - from / 2, to - from / 2),
+                whole
+                    .slice(from / 2, to)
+                    .slice(from - from / 2, to - from / 2),
             ] {
                 let piece = &part.piece;
                 let stored = &data[piece.base as usize..][..piece.size as usize];

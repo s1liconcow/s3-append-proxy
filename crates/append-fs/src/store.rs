@@ -20,8 +20,9 @@ pub struct Conflict;
 
 fn transient(error: &Error) -> bool {
     match error {
-        Error::Status(code) => code.is_server_error() && code.as_u16() != 507
-            || matches!(code.as_u16(), 408 | 429),
+        Error::Status(code) => {
+            code.is_server_error() && code.as_u16() != 507 || matches!(code.as_u16(), 408 | 429)
+        }
         Error::Transport(_) | Error::Timeout | Error::Response => true,
         _ => false,
     }
@@ -124,7 +125,10 @@ impl Store {
 
     pub async fn page(&self, digest: &frame::Digest) -> Result<Bytes> {
         let name = format!("page/{}", hex::encode(digest));
-        let length = self.length(&name).await?.context("missing checkpoint page")?;
+        let length = self
+            .length(&name)
+            .await?
+            .context("missing checkpoint page")?;
         ensure!(length <= MAX_PAGE, "oversized checkpoint page");
         self.transfer(&name, 0..length).await
     }

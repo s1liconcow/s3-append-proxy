@@ -4,5 +4,5 @@ pub mod client;
 mod ffi;
 pub mod protocol;
 
+pub use client::{Client, Errno, Reply, FLOOR};
 pub use ffi::{fill_stat, BLOCK_SIZE, DEVICE};
-pub use client::{Client, Errno, Reply};

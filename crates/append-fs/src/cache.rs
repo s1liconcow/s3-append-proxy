@@ -7,10 +7,7 @@ use crate::model::{Object, UNIT};
 use bytes::Bytes;
 use hashlink::LruCache;
 use parking_lot::Mutex;
-use std::{
-    collections::HashMap,
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 use tokio::sync::watch;
 
 /// An object and the offset where a checksum unit starts.

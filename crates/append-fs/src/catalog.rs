@@ -191,7 +191,10 @@ impl Catalog {
                     .next_back()
                     .expect("previous leaf")
                     .1;
-                Arc::get_mut(previous).expect("just copied").rows.extend(tail_rows);
+                Arc::get_mut(previous)
+                    .expect("just copied")
+                    .rows
+                    .extend(tail_rows);
             } else {
                 self.leaves.remove(&bound);
             }
@@ -552,7 +555,9 @@ mod tests {
 
     /// Small deterministic generator, so failures reproduce.
     fn random(state: &mut u64) -> u32 {
-        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (*state >> 33) as u32
     }
 
@@ -570,7 +575,8 @@ mod tests {
                     let a = random(&mut seed) % 5000;
                     match random(&mut seed) % 8 {
                         0..5 => {
-                            let value: Blob = vec![round as u8; random(&mut seed) as usize % 90].into();
+                            let value: Blob =
+                                vec![round as u8; random(&mut seed) as usize % 90].into();
                             txn.put(key(a), value.clone());
                             model.insert(key(a), value);
                         }
@@ -591,7 +597,10 @@ mod tests {
                 }
             }
             let (low, high) = (key(random(&mut seed) % 5000), key(random(&mut seed) % 5000));
-            let expected: Vec<_> = model.iter().filter(|(k, _)| **k >= low && **k < high).collect();
+            let expected: Vec<_> = model
+                .iter()
+                .filter(|(k, _)| **k >= low && **k < high)
+                .collect();
             assert_eq!(txn.range(&low, &high).collect::<Vec<_>>(), expected);
             assert_eq!(
                 txn.last(&low, &high),
