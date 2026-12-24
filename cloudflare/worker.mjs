@@ -30,7 +30,7 @@ export default {
         }
         return await putBaseline(request, env.ARCHIVE, "bench/put/" + key);
       }
-      const log = env.LOGS.getByName(key, { locationHint: "wnam" });
+      const log = env.LOGS.getByName(key, { locationHint: env.LOCATION ?? "wnam" });
       if (route === BATCH && request.method === "POST") return await postBatch(request, key, log);
       if (route === PROGRESS && request.method === "GET") {
         return Response.json(await log.progress());

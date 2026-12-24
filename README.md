@@ -39,7 +39,7 @@ curl --fail-with-body http://127.0.0.1:8787/v1/objects/logs/example \
 curl --fail-with-body http://127.0.0.1:8787/v1/objects/logs/example
 ```
 
-For an S3-backed append service, set `APPEND_S3_BUCKET` and `AWS_REGION`, configure AWS credentials, and run `target/release/append-proxy`. Use `APPEND_PREFIX` to reserve a namespace for the proxy's roots, snapshots and segments. Set `APPEND_S3_ENDPOINT` for a compatible store. [Backend requirements](docs/s3-semantics.md#backend-requirements-and-primary-sources)
+For an S3-backed append service, set `APPEND_S3_BUCKET` and `AWS_REGION`, configure AWS credentials, and run `target/release/append-proxy`. Use `APPEND_PREFIX` to reserve a namespace for the proxy's roots, snapshots and segments. Set `APPEND_S3_ENDPOINT` for a compatible store, or name a Google Cloud Storage bucket as `gs://NAME`. [Backend requirements](docs/s3-semantics.md#backend-requirements-and-primary-sources)
 
 ## Shared log for concurrent writers
 
@@ -75,6 +75,7 @@ The demo commits a Python `dict` to the Rust B+ tree, writes prices with a SQLAl
 
 ## Deployment and verification
 
+- **[Deploy one node or an HA cluster](deploy/README.md)** to AWS, Google Cloud, Hetzner, Fly.io or Cloudflare
 - [Cloudflare R2 append deployment and measurements](docs/cloudflare-r2.md) · [Native S3 gateway and TTFB benchmark](docs/cloudflare-native.md)
 - [Append planner](docs/verification.md) · [S3 service](docs/service-verification.md) · [SSD replication](docs/tier-verification.md) · [Multi-client B+ tree and SQL](crates/s3-proxy-client/README.md#multi-client-verification)
 

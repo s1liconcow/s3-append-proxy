@@ -4,6 +4,7 @@
 //! preconditions, and an exclusively owned prefix. Direct bucket GET returns
 //! the storage representation; the proxy presents concatenated virtual objects.
 mod gc;
+mod prepare;
 mod snapshots;
 use snapshots::{DirectoryCache, Head, Root};
 pub mod s3;

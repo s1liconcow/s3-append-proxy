@@ -1,0 +1,16 @@
+{
+	admin off
+	auto_https off
+	persist_config off
+	# Clients that connect by address send no server name.
+	default_sni append-proxy
+	fallback_sni append-proxy
+}
+
+(proxy) {
+	reverse_proxy 127.0.0.1:8787 {
+		flush_interval -1
+	}
+}
+
+import /run/append/listeners
