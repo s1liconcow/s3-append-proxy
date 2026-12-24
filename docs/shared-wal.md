@@ -73,6 +73,17 @@ python3 scripts/wal-demo.py
 
 The demo checks 384 schedules, replays each in a fresh process and requires the [listed scenarios](../verify.wal.json) to occur. It then removes the root precondition and expects a reproducible violation. The campaign works at the `object_store` interface. The AWS HTTP client, real providers, sessions, live tails, multiple shards and the replicated archive are outside its scope. CI also runs the [three-voter failover exercise](s2-benchmark.md#separate-raft-recovery-test) against RustFS.
 
+### Real bucket qualification
+
+[`qualify_wal.py`](../scripts/qualify_wal.py) races conditional writes, checks LIST after PUT and DELETE, and writes 192 records through two proxies while killing one. It then compares a cold recovery with every acknowledged receipt. It uses a fresh prefix and removes it afterwards.
+
+```sh
+python3 -m pip install aiohttp==3.14.5
+python3 scripts/qualify_wal.py --endpoint https://ACCOUNT.r2.cloudflarestorage.com --bucket BUCKET
+```
+
+Cloudflare R2 passed three runs on December 24, 2026 from a cloud container with a bucket in eastern North America. Median first-try append latency was 395-506 ms with 16 concurrent writers. These short runs check behavior and are no benchmark. AWS S3 has not been tested. CI does not run this script because it needs credentials.
+
 ## Compaction, retention and online collection
 
 | Option | Default | Effect |
