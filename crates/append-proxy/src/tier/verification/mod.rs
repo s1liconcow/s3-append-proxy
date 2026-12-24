@@ -205,10 +205,10 @@ impl Group {
         let reachable = !self.partitioned(from, to);
         if reachable {
             let follower = self.nodes[to].as_mut().unwrap();
-            let old = follower.store.applied()?;
+            let old = follower.store.applied();
             follower.step(message)?;
             self.poll(to, verdicts)?;
-            if snapshot && self.nodes[to].as_ref().unwrap().store.applied()? > old {
+            if snapshot && self.nodes[to].as_ref().unwrap().store.applied() > old {
                 verdicts.witness("snapshot_catchup");
             }
         }
@@ -669,7 +669,7 @@ impl World {
     fn check(&mut self) -> Result<()> {
         for group in &self.groups {
             for replica in group.nodes.iter().flatten() {
-                let expected = group.history.applied_count(replica.store.applied()?);
+                let expected = group.history.applied_count(replica.store.applied());
                 let (manifest, archived) =
                     replica.store.local_state(&group.key)?.unwrap_or_default();
                 self.verdicts.check(
@@ -709,7 +709,7 @@ impl World {
                             Ok::<_, anyhow::Error>((
                                 replica.leader(),
                                 replica.is_leader(),
-                                replica.store.applied()?,
+                                replica.store.applied(),
                             ))
                         })
                         .transpose()

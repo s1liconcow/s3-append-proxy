@@ -1,6 +1,6 @@
 //! Committed manifests kept decoded, so that a request on a long log need not
 //! parse, copy and serialize every earlier entry again.
-use append_core::{digest_hex, AppendError, Entry, Manifest, Receipt};
+use append_core::{digest_hex, AppendError, Entry, Manifest};
 use hashlink::LruCache;
 use std::sync::{Arc, OnceLock};
 
@@ -16,11 +16,13 @@ pub(crate) struct Record {
     encoded: Vec<u8>,
     etag: OnceLock<String>,
     validated: bool,
+    unsaved: bool,
 }
 
 impl Record {
     pub fn new(manifest: Manifest) -> serde_json::Result<Self> {
         Ok(Self {
+            unsaved: false,
             encoded: serde_json::to_vec(&manifest)?,
             manifest,
             etag: OnceLock::new(),
@@ -29,8 +31,10 @@ impl Record {
     }
 
     pub fn decode(encoded: Vec<u8>) -> serde_json::Result<Self> {
+        let manifest: Manifest = serde_json::from_slice(&encoded)?;
         Ok(Self {
-            manifest: serde_json::from_slice(&encoded)?,
+            unsaved: false,
+            manifest,
             encoded,
             etag: OnceLock::new(),
             validated: false,
@@ -39,6 +43,15 @@ impl Record {
 
     pub fn encoded(&self) -> &[u8] {
         &self.encoded
+    }
+
+    /// Whether it changed since the database last held it.
+    pub fn unsaved(&self) -> bool {
+        self.unsaved
+    }
+
+    pub fn saved(&mut self) {
+        self.unsaved = false;
     }
 
     pub fn etag(&self) -> &str {
@@ -56,14 +69,15 @@ impl Record {
     }
 
     /// Add the entry planned against this manifest, which was validated.
-    pub fn push(&mut self, entry: Entry, receipt: &Receipt) -> serde_json::Result<()> {
+    pub fn push(&mut self, entry: Entry) -> serde_json::Result<()> {
         let old = header(&self.manifest);
         let first = self.manifest.entries.is_empty();
-        self.manifest.length = receipt.total_length;
-        self.manifest.generation = receipt.generation;
+        self.manifest.length = entry.offset + entry.length;
+        self.manifest.generation += 1;
         self.manifest.entries.push(entry);
         self.etag = OnceLock::new();
         self.validated = true;
+        self.unsaved = true;
         if self.encoded.starts_with(old.as_bytes()) && self.encoded.ends_with(b"]}") {
             // Only the header and the end of the list change.
             self.encoded.truncate(self.encoded.len() - 2);
@@ -77,6 +91,17 @@ impl Record {
         } else {
             self.encoded = serde_json::to_vec(&self.manifest)?;
         }
+        Ok(())
+    }
+
+    /// Take back the entry added last.
+    pub fn pop(&mut self) -> serde_json::Result<()> {
+        if let Some(entry) = self.manifest.entries.pop() {
+            self.manifest.length = entry.offset;
+            self.manifest.generation -= 1;
+        }
+        self.etag = OnceLock::new();
+        self.encoded = serde_json::to_vec(&self.manifest)?;
         Ok(())
     }
 
@@ -96,7 +121,8 @@ fn header(manifest: &Manifest) -> String {
 }
 
 /// The most recently used records of one shard. It holds only what the store
-/// has committed, and an absent record is read from there.
+/// has committed. An absent record is read from there, so one that leaves must
+/// have been saved.
 pub(super) struct Cache {
     records: LruCache<String, Arc<Record>>,
     bytes: usize,
@@ -116,20 +142,28 @@ impl Cache {
         self.records.get(key)
     }
 
-    pub fn insert(&mut self, key: &str, record: Arc<Record>) {
+    /// Add a record, and return those that had to leave or did not fit.
+    pub fn insert(&mut self, key: &str, record: Arc<Record>) -> Vec<(String, Arc<Record>)> {
         self.remove(key);
         let added = cost(key, &record);
         if added > self.limit {
-            return;
+            return vec![(key.to_owned(), record)];
         }
         self.bytes += added;
         self.records.insert(key.to_owned(), record);
+        let mut evicted = Vec::new();
         while self.bytes > self.limit {
             let Some((key, record)) = self.records.remove_lru() else {
-                return;
+                break;
             };
             self.bytes -= cost(&key, &record);
+            evicted.push((key, record));
         }
+        evicted
+    }
+
+    pub fn records(&self) -> impl Iterator<Item = (&String, &Arc<Record>)> {
+        self.records.iter()
     }
 
     pub fn remove(&mut self, key: &str) -> Option<Arc<Record>> {
@@ -162,9 +196,7 @@ mod tests {
             else {
                 panic!("append was not new");
             };
-            record
-                .push(Entry::from_commit(&input, &receipt), &receipt)
-                .unwrap();
+            record.push(Entry::from_commit(&input, &receipt)).unwrap();
             assert_eq!(record.manifest, manifest);
         }
         record
@@ -189,10 +221,12 @@ mod tests {
         old.etag();
         let mut next = old.clone();
         let last = grown(4);
-        next.push(last.manifest.entries[3].clone(), &last.manifest.receipt(3))
-            .unwrap();
+        next.push(last.manifest.entries[3].clone()).unwrap();
         assert_eq!(next.etag(), last.etag());
         assert_ne!(next.etag(), old.etag());
+        next.pop().unwrap();
+        assert_eq!(next.manifest, old.manifest);
+        assert_eq!((next.encoded(), next.etag()), (old.encoded(), old.etag()));
     }
 
     #[test]
@@ -215,14 +249,15 @@ mod tests {
             cache.insert(key, record.clone());
         }
         cache.get("0");
-        cache.insert("2", record.clone());
-        cache.insert("3", record.clone());
+        assert!(cache.insert("2", record.clone()).is_empty());
+        let evicted = cache.insert("3", record.clone());
+        assert!(evicted.len() == 1 && evicted[0].0 == "1");
         assert_eq!(cache.bytes, one * 3);
         assert!(cache.get("1").is_none());
         assert!(["0", "2", "3"].iter().all(|key| cache.get(key).is_some()));
 
         // A record over the limit replaces nothing and leaves no older version.
-        cache.insert("0", Arc::new(grown(400)));
+        assert_eq!(cache.insert("0", Arc::new(grown(400))).len(), 1);
         assert!(cache.get("0").is_none());
         assert_eq!(cache.bytes, one * 2);
         cache.clear();
