@@ -470,24 +470,21 @@ impl Shard {
 
     /// Copy every inline block that can no longer grow to its own object.
     fn spill(&self, index: &mut Index) {
-        let blocks = &index.root.blocks;
-        let frozen: HashMap<_, _> = blocks
-            .iter()
-            .enumerate()
-            .filter(|(i, b)| {
-                !b.inline.is_empty()
-                    && (i + 1 < blocks.len() || b.size > self.options.inline_bytes as u64)
-            })
-            .map(|(_, b)| (&b.digest, b))
-            .collect();
-        index.spills.retain(|digest, _| frozen.contains_key(digest));
-        for (digest, block) in frozen {
-            if !index.spills.contains_key(digest) {
-                let (storage, block) = (self.storage.clone(), block.clone());
-                let task = tokio::spawn(async move { storage.externalize(&block).await });
-                index.spills.insert(digest.clone(), task);
+        let last = index.root.blocks.len().saturating_sub(1);
+        let mut spills = HashMap::new();
+        // Start copies in log order so a replayed schedule is deterministic.
+        for (i, block) in index.root.blocks.iter().enumerate() {
+            let growing = i == last && block.size <= self.options.inline_bytes as u64;
+            if block.inline.is_empty() || growing {
+                continue;
             }
+            let task = index.spills.remove(&block.digest).unwrap_or_else(|| {
+                let (storage, block) = (self.storage.clone(), block.clone());
+                tokio::spawn(async move { storage.externalize(&block).await })
+            });
+            spills.insert(block.digest.clone(), task);
         }
+        index.spills = spills;
     }
 
     /// Drop inline payloads whose copies are durable. Wait for more copies,
