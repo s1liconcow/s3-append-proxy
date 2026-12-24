@@ -4,6 +4,7 @@ mod common;
 
 use append_fs::{
     data::WriteOptions,
+    grant::GrantOptions,
     model::ROOT,
     ops::{Cred, Errno, New},
     vfs::Fs,
@@ -14,15 +15,24 @@ use common::{Random, Service};
 use s3afs::protocol::{Kind, Lock, LockClass, LockKind, SetAttr};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::atomic::Ordering,
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
 };
 
-/// Short epochs, so that every test crosses many checkpoints.
+/// Short epochs, so that every test crosses many checkpoints. Gateways ask for
+/// read grants at the first chance.
 fn options() -> Options {
     Options {
         epoch_batches: 7,
         cache_bytes: 1 << 20,
+        grant: GrantOptions {
+            probes: 1,
+            quiet: Duration::from_millis(50),
+            ..GrantOptions::default()
+        },
         ..Options::default()
     }
 }
@@ -103,7 +113,15 @@ async fn gateways_agree_with_a_reference_model_under_faults() {
     model.dirs.insert(ROOT, BTreeMap::new());
     let cred = Cred::root();
     for step in 0..700 {
-        let fs = &gateways[random.below(3) as usize];
+        // Stay on one gateway for a while, so that it gets a grant.
+        if step % 20 == 0 {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        let fs = &gateways[if step % 20 < 10 {
+            step / 20 % 3
+        } else {
+            random.below(3) as usize
+        }];
         let dirs: Vec<u64> = model.dirs.keys().copied().collect();
         let dir = dirs[random.below(dirs.len() as u64) as usize];
         let other = dirs[random.below(dirs.len() as u64) as usize];
@@ -691,4 +709,131 @@ async fn permissions_follow_the_callers_identity() {
         [b".".to_vec(), b"..".to_vec(), b"mine".to_vec()].into()
     );
     assert_eq!(fs.getattr(tmp).await.unwrap().kind, Kind::Dir);
+}
+
+/// Several clients pass a growing file around. Each checks that no gateway
+/// ever shows less than any client has seen or written before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reads_under_a_grant_never_miss_a_change() {
+    let service = Service::start().await;
+    let gateways = [
+        service.mount(options()).await,
+        service.mount(options()).await,
+        service.mount(options()).await,
+    ];
+    let cred = Cred::root();
+    let ino = gateways[0]
+        .create(&cred, ROOT, b"log", New::File, 0o644)
+        .await
+        .unwrap()
+        .ino;
+    let seen = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for fs in gateways.iter().cycle().take(6) {
+        let (fs, seen, stop) = (fs.clone(), seen.clone(), stop.clone());
+        readers.push(tokio::spawn(async move {
+            while !stop.load(Ordering::SeqCst) {
+                let least = seen.load(Ordering::SeqCst);
+                let size = fs.getattr(ino).await.unwrap().size;
+                assert!(size >= least, "read {size} after {least}");
+                seen.fetch_max(size, Ordering::SeqCst);
+            }
+        }));
+    }
+    let mut size = 0;
+    for round in 0..18 {
+        // Long enough for grants, then a burst from one gateway.
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        for _ in 0..12 {
+            write(&gateways[round % 3], ino, None, vec![7; 10])
+                .await
+                .unwrap();
+            size += 10;
+            seen.fetch_max(size, Ordering::SeqCst);
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    for reader in readers {
+        reader.await.unwrap();
+    }
+    for fs in &gateways {
+        let granted = fs.volume.stats.granted.load(Ordering::Relaxed);
+        assert!(granted > 0, "the grant was never used");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_gateway_with_a_grant_delays_others_only_briefly() {
+    let service = Service::start().await;
+    let (dead, live) = (
+        service.mount(options()).await,
+        service.mount(options()).await,
+    );
+    let cred = Cred::root();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    while dead.volume.stats.granted.load(Ordering::Relaxed) == 0 {
+        dead.getattr(ROOT).await.unwrap();
+    }
+    // The dead gateway never leaves, renews or probes again.
+    drop(dead);
+    let started = Instant::now();
+    let commits = || live.volume.stats.batches.load(Ordering::Relaxed);
+    let before = commits();
+    live.create(&cred, ROOT, b"a", New::File, 0o644)
+        .await
+        .unwrap();
+    let first = started.elapsed();
+    assert!(first >= Duration::from_millis(25), "{first:?}");
+    assert!(first < Duration::from_secs(2), "{first:?}");
+    assert_eq!(commits() - before, 2, "a revocation and the change");
+    let before = commits();
+    live.create(&cred, ROOT, b"b", New::File, 0o644)
+        .await
+        .unwrap();
+    assert_eq!(commits() - before, 1, "the grant is gone");
+}
+
+/// An append whose reply never comes can land long after it was given up.
+/// Until the journal has moved past it, a grant must not vouch for a replica.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_with_an_unknown_outcome_suspends_the_grant() {
+    let service = Service::start().await;
+    let fs = service
+        .mount(Options {
+            deadline: Duration::from_millis(600),
+            ..options()
+        })
+        .await;
+    let other = service
+        .mount(Options {
+            grant: GrantOptions {
+                term: Duration::ZERO,
+                ..GrantOptions::default()
+            },
+            ..options()
+        })
+        .await;
+    let cred = Cred::root();
+    let file = fs.create(&cred, ROOT, b"file", New::File, 0o644).await;
+    let file = file.unwrap().ino;
+    let granted = || fs.volume.stats.granted.load(Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    while granted() == 0 {
+        fs.getattr(ROOT).await.unwrap();
+    }
+    service.faults.delay_appends.store(true, Ordering::SeqCst);
+    let made = fs.create(&cred, ROOT, b"a", New::Dir, 0o755).await;
+    assert_eq!(made.err(), Some(Errno(libc::EIO)));
+    // Reads of other files still work, and keep the replica confirmed.
+    assert_eq!(fs.getattr(ROOT).await.unwrap().nlink, 2);
+    service.faults.delay_appends.store(false, Ordering::SeqCst);
+    while other.getattr(ROOT).await.unwrap().nlink == 2 {
+        fs.getattr(file).await.unwrap();
+    }
+    assert_eq!(fs.getattr(ROOT).await.unwrap().nlink, 3);
+    let before = granted();
+    while granted() == before {
+        fs.getattr(ROOT).await.unwrap();
+    }
 }

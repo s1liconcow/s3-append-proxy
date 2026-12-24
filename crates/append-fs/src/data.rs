@@ -234,6 +234,8 @@ impl Volume {
         if let Some(error) = file.error.take() {
             return Err(error);
         }
+        // The file is marked as dirty, so nothing is lent from here on.
+        self.recall([ino]).await;
         let end = file.start + file.run.len() as u64;
         let extends = at == end && file.lease == options.lease;
         if !file.run.is_empty() && !extends {
@@ -359,7 +361,7 @@ impl Volume {
         if self.is_dirty(ino) {
             self.settle(ino).await;
         }
-        self.refresh().await
+        self.refresh_for(&[ino]).await
     }
 
     /// Start publishing runs that stopped growing, so other gateways see them.

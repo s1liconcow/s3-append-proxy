@@ -230,39 +230,90 @@ impl Fs {
     }
 
     pub async fn lookup(&self, cred: &Cred, parent: u64, name: &[u8]) -> Res<Attr> {
+        Ok(self.find(cred, parent, name, false).await?.0)
+    }
+
+    /// Look up a name for the kernel, and say how long it may keep the
+    /// attributes.
+    pub(crate) async fn lookup_lent(&self, parent: u64, name: &[u8]) -> Res<(Attr, Duration)> {
+        self.find(&Cred::root(), parent, name, true).await
+    }
+
+    async fn find(
+        &self,
+        cred: &Cred,
+        parent: u64,
+        name: &[u8],
+        lend: bool,
+    ) -> Res<(Attr, Duration)> {
         if name.len() > MAX_NAME {
             return fail(libc::ENAMETOOLONG);
         }
-        self.volume.refresh().await?;
-        let ino = {
-            let state = self.volume.state();
-            let dir = attr(&state.catalog, parent)?;
-            if dir.kind != Kind::Dir {
-                return fail(libc::ENOTDIR);
+        let mut inodes = vec![parent];
+        loop {
+            self.volume.refresh_for(&inodes).await?;
+            match self.entry(cred, parent, name, &inodes, lend)? {
+                Found::Attr(attr, lent) => return Ok((attr, lent)),
+                Found::Dirty(ino) => return Ok((self.getattr(ino).await?, Duration::ZERO)),
+                Found::Changing(ino) => inodes.push(ino),
             }
-            cred.check(&dir, EXEC)?;
-            if name == b"." {
-                return Ok(dir);
-            }
-            if name == b".." {
+        }
+    }
+
+    /// Look up a name in the replica, which is fresh for `inodes`.
+    fn entry(
+        &self,
+        cred: &Cred,
+        parent: u64,
+        name: &[u8],
+        inodes: &[u64],
+        lend: bool,
+    ) -> Res<Found> {
+        let state = self.volume.state();
+        let dir = attr(&state.catalog, parent)?;
+        if dir.kind != Kind::Dir {
+            return fail(libc::ENOTDIR);
+        }
+        cred.check(&dir, EXEC)?;
+        let ino = match name {
+            b"." => parent,
+            b".." => {
                 let value = state
                     .catalog
                     .get(&inode_key(parent))
                     .ok_or(Errno(libc::ESTALE))?;
-                return attr(&state.catalog, decode::<Inode>(value)?.parent);
+                decode::<Inode>(value)?.parent
             }
-            let (ino, _) = find(&state.catalog, parent, name)?.ok_or(Errno(libc::ENOENT))?;
-            if !self.volume.is_dirty(ino) {
-                return attr(&state.catalog, ino);
-            }
-            ino
+            _ => match find(&state.catalog, parent, name)? {
+                Some((ino, _)) => ino,
+                None => return fail(libc::ENOENT),
+            },
         };
-        self.getattr(ino).await
+        if self.volume.is_dirty(ino) {
+            return Ok(Found::Dirty(ino));
+        }
+        if !inodes.contains(&ino) && self.volume.changing(&[ino]) {
+            return Ok(Found::Changing(ino));
+        }
+        let time = if lend {
+            self.volume.lend(&state, ino)
+        } else {
+            Duration::ZERO
+        };
+        Ok(Found::Attr(attr(&state.catalog, ino)?, time))
     }
 
     pub async fn getattr(&self, ino: u64) -> Res<Attr> {
         self.volume.observe(ino).await?;
         attr(&self.volume.state().catalog, ino)
+    }
+
+    /// Like `getattr`, with how long the kernel may keep the result.
+    pub(crate) async fn getattr_lent(&self, ino: u64) -> Res<(Attr, Duration)> {
+        self.volume.observe(ino).await?;
+        let state = self.volume.state();
+        let time = self.volume.lend(&state, ino);
+        Ok((attr(&state.catalog, ino)?, time))
     }
 
     /// Attributes at the current replica position, without a freshness check.
@@ -591,6 +642,16 @@ impl Fs {
         };
         let _ = self.lock(ino, lock, false, lease).await;
     }
+}
+
+/// What a name in the replica leads to.
+enum Found {
+    /// The attributes, and how long the kernel may keep them.
+    Attr(Attr, Duration),
+    /// This inode has buffered writes.
+    Dirty(u64),
+    /// This inode is about to change, and others may already see that.
+    Changing(u64),
 }
 
 struct Undo<'a> {

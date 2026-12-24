@@ -173,6 +173,12 @@ pub enum Op {
         lock: Lock,
     },
     Renew,
+    /// Record a read grant, if the gateway still wants one.
+    Grant,
+    /// Delete this gateway's grant if it was revoked, or in any case.
+    Yield {
+        always: bool,
+    },
     Fence {
         session: u64,
         seen: Session,
@@ -219,11 +225,19 @@ pub enum Out {
     Conflict(Lock),
 }
 
+#[derive(Clone, Copy)]
+pub struct Terms {
+    pub term: u32,
+    pub lent: u32,
+}
+
 pub struct Context<'a> {
     pub now: i64,
     pub revision: u64,
     pub session: u64,
     pub open: &'a dyn Fn(u64) -> bool,
+    /// The terms of the read grant that this gateway wants.
+    pub grant: Option<Terms>,
     pub max_bytes: u64,
     pub max_inodes: u64,
     pub epoch: u64,
@@ -752,7 +766,40 @@ impl Op {
                 }
                 end_session(txn, *session)
             }
-            Op::Leave => end_session(txn, context.session),
+            Op::Grant => {
+                let key = grant_key(context.session);
+                let held = match txn.get(&key) {
+                    Some(value) => !decode::<Grant>(value)?.revoked,
+                    None => false,
+                };
+                // The session may have ended while this was queued.
+                let joined = txn.get(&session_key(context.session)).is_some();
+                let terms = context.grant.filter(|_| joined && !held);
+                if let Some(Terms { term, lent }) = terms {
+                    let grant = Grant {
+                        id: context.revision,
+                        term,
+                        lent,
+                        revoked: false,
+                    };
+                    txn.put(key, encode(&grant));
+                }
+                Ok(Out::Done)
+            }
+            Op::Yield { always } => {
+                let key = grant_key(context.session);
+                if let Some(value) = txn.get(&key) {
+                    if *always || decode::<Grant>(value)?.revoked {
+                        txn.remove(&key);
+                    }
+                }
+                Ok(Out::Done)
+            }
+            Op::Leave => {
+                // The gateway stopped using its grant before it asked for this.
+                txn.remove(&grant_key(context.session));
+                end_session(txn, context.session)
+            }
             Op::Reap => reap(txn, context),
             Op::ExpireReceipts { before } => {
                 let (low, high) = receipts();

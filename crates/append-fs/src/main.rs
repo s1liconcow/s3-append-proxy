@@ -1,7 +1,9 @@
 use anyhow::{bail, ensure, Context, Result};
 use append_fs::{
     agent::{self, Agent},
-    check, fuse, http, nfs,
+    check, fuse,
+    grant::GrantOptions,
+    http, nfs,
     ops::Cred,
     vfs::Fs,
     volume::{self, Format, Options, Volume},
@@ -130,6 +132,18 @@ struct Serve {
     /// Seconds until other gateways may release what a crashed one held.
     #[arg(long, default_value_t = 60)]
     lease_seconds: u64,
+    /// While no other gateway changes the volume, check the journal only this
+    /// often. Reads still see every change, but the first change through
+    /// another gateway waits slightly longer than this. Zero checks before
+    /// every read.
+    #[arg(long, default_value_t = 25)]
+    grant_ms: u64,
+    /// Freshness checks within a second before asking for a grant.
+    #[arg(long, default_value_t = 32, hide = true)]
+    grant_probes: u32,
+    /// Time without changes by others before asking for a grant.
+    #[arg(long, default_value_t = 5000, hide = true)]
+    grant_quiet_ms: u64,
 }
 
 fn octal(text: &str) -> Result<u32> {
@@ -254,6 +268,11 @@ async fn run(serve: Serve) -> Result<()> {
         dirty_bytes: serve.dirty_mib * MIB,
         transfers: serve.transfers,
         lease: Duration::from_secs(serve.lease_seconds),
+        grant: GrantOptions {
+            term: Duration::from_millis(serve.grant_ms.min(10_000)),
+            probes: serve.grant_probes,
+            quiet: Duration::from_millis(serve.grant_quiet_ms),
+        },
         ..Options::default()
     };
     // Bind everything before reporting that the gateway is ready.

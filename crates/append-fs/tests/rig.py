@@ -15,7 +15,10 @@ from pathlib import Path
 from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[3]
-BIN = ROOT / "target/release"
+BIN = Path(os.environ.get("S3AFS_TEST_BIN", ROOT / "target/release"))
+# Take read grants at the first chance.
+EAGER = ("--grant-probes", "1", "--grant-quiet-ms", "40")
+SHARDS = ("--local-state-bytes", "530000000", "--raft-shards", "8")
 PREFIX = "/s3afs-test"  # Never exists locally, so a bypass cannot go unnoticed.
 
 
@@ -50,10 +53,9 @@ class Rig:
         port = free_port()
         self.origin = f"http://127.0.0.1:{port}"
         self.env.update(S3AFS_PROXY=self.origin, S3AFS_VOLUME="test")
-        shards = ["--local-state-bytes", "500000000", "--raft-shards", "4"]
         self.spawn("proxy", [BIN / "append-proxy", "--listen", f"127.0.0.1:{port}",
                              "--max-inflight", "256",
-                             *(shards if "--memory" in proxy_args else []), *proxy_args])
+                             *(SHARDS if "--memory" in proxy_args else []), *proxy_args])
         self.wait(lambda: self.healthy(port), "the proxy to start")
         # Every method then acts as the user running the test.
         self.s3afs("format", "--uid", str(os.getuid()), "--gid", str(os.getgid()))

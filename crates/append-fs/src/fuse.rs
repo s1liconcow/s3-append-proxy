@@ -1,6 +1,7 @@
 //! FUSE frontend. The kernel checks permissions against fresh attributes.
 
 use crate::{
+    lend::Recall,
     model::BLOCK,
     ops::{self, Cred, New, Res},
     vfs::{Fs, Handle},
@@ -11,21 +12,26 @@ use fuser::{
     INodeNo, InitFlags, KernelConfig, LockOwner, LockType, Mode, MountOption, OpenFlags, Owner,
     RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty,
     ReplyEntry, ReplyLock, ReplyOpen, ReplyStatfs, ReplyWrite, Request, RequestId, SecurityContext,
-    SessionACL, SetAttr, TimeOrNow, WriteFlags,
+    Session, SessionACL, SetAttr, TimeOrNow, WriteFlags,
 };
 use parking_lot::Mutex;
 use s3afs::protocol::{self, Attr, Kind, Lock, LockClass, LockKind, SetTime};
 use std::{
     collections::HashMap,
     ffi::OsStr,
+    fs::File,
     future::Future,
-    io,
-    os::unix::ffi::OsStrExt,
+    io::{self, Write},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    },
     path::Path,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
+    task::{Context, Waker},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -127,6 +133,37 @@ fn lock(
     }
 }
 
+impl Drop for Mount {
+    fn drop(&mut self) {
+        self.fs.volume.connect_kernel(None);
+    }
+}
+
+/// Whether recalling attributes also stops a reply that is on its way. That
+/// came between Linux 5.4 and 5.10.
+fn recalls_replies() -> bool {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let mut parts = release.split(|c: char| !c.is_ascii_digit());
+    let mut part = || parts.next()?.parse::<u32>().ok();
+    (part(), part()) >= (Some(5), Some(10))
+}
+
+/// Make the kernel forget the attributes of an inode, but keep its pages.
+/// `fuser::Notifier` would not tell that the kernel does not know the inode.
+fn recall(device: OwnedFd) -> Recall {
+    const INVAL_INODE: u32 = 2;
+    let device = File::from(device);
+    Box::new(move |ino| {
+        let mut message = [0; 40];
+        message[..4].copy_from_slice(&40u32.to_ne_bytes());
+        message[4..8].copy_from_slice(&INVAL_INODE.to_ne_bytes());
+        message[16..24].copy_from_slice(&ino.to_ne_bytes());
+        // A negative offset leaves the page cache alone.
+        message[24..32].copy_from_slice(&(-1i64).to_ne_bytes());
+        (&device).write_all(&message)
+    })
+}
+
 impl Mount {
     /// Mount in the background. Dropping the session unmounts. The channel
     /// closes if someone else unmounts.
@@ -159,7 +196,12 @@ impl Mount {
             waiting: Arc::default(),
             _ended: ended,
         };
-        fuser::spawn_mount(mount, path, &config)
+        let volume = mount.fs.volume.clone();
+        let session = Session::new(mount, path, &config)?;
+        if recalls_replies() {
+            volume.connect_kernel(Some(recall(session.as_fd().try_clone_to_owned()?)));
+        }
+        session.spawn()
     }
 
     fn cred(uid: u32, gid: u32) -> Cred {
@@ -182,8 +224,17 @@ impl Mount {
         handles.get(&fh.0).cloned().ok_or(ops::Errno(libc::EBADF))
     }
 
+    /// Finish a request on this thread if it never has to wait. Most lookups
+    /// and cached reads do not, and handing them over would cost more than
+    /// the work itself.
     fn run(&self, task: impl Future<Output = ()> + Send + 'static) {
-        self.runtime.spawn(task);
+        let mut task = Box::pin(task);
+        let _entered = self.runtime.enter();
+        // Nothing needs to wake this poll. The new task polls again at once.
+        let mut context = Context::from_waker(Waker::noop());
+        if task.as_mut().poll(&mut context).is_pending() {
+            self.runtime.spawn(task);
+        }
     }
 
     fn open_flags(ttl: Duration) -> FopenFlags {
@@ -251,7 +302,10 @@ impl Filesystem for Mount {
             | InitFlags::FUSE_FLOCK_LOCKS
             | InitFlags::FUSE_ATOMIC_O_TRUNC
             | InitFlags::FUSE_PARALLEL_DIROPS;
-        if !self.ttl.is_zero() {
+        if self.ttl.is_zero() {
+            // Shared mappings, which linkers and databases write through.
+            wanted |= InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP;
+        } else {
             wanted |= InitFlags::FUSE_AUTO_INVAL_DATA
                 | InitFlags::FUSE_DO_READDIRPLUS
                 | InitFlags::FUSE_READDIRPLUS_AUTO;
@@ -278,16 +332,22 @@ impl Filesystem for Mount {
 
     fn lookup(&self, _request: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let (fs, name) = (self.fs.clone(), name.as_bytes().to_vec());
-        self.entry(reply, async move {
-            fs.lookup(&Self::cred(0, 0), parent.0, &name).await
+        let ttl = self.ttl;
+        self.run(async move {
+            match fs.lookup_lent(parent.0, &name).await {
+                Ok((attr, lent)) => {
+                    reply.entry_with_ttls(&ttl.max(lent), &ttl, &file_attr(&attr), Generation(0))
+                }
+                Err(code) => reply.error(error(code)),
+            }
         });
     }
 
     fn getattr(&self, _request: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
         let (fs, ttl) = (self.fs.clone(), self.ttl);
         self.run(async move {
-            match fs.getattr(ino.0).await {
-                Ok(attr) => reply.attr(&ttl, &file_attr(&attr)),
+            match fs.getattr_lent(ino.0).await {
+                Ok((attr, lent)) => reply.attr(&ttl.max(lent), &file_attr(&attr)),
                 Err(code) => reply.error(error(code)),
             }
         });

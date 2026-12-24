@@ -47,11 +47,12 @@ curl -X DELETE "$F/report.csv"
 ## What callers can rely on
 
 - **Order.** All changes to a volume have one order. Creates, renames, writes of up to 8 MiB and appends each take effect once and completely. FUSE and NFS clients split larger calls, and the kernel can split calls at 1 MiB.
-- **Freshness.** By default every read and lookup first confirms that the gateway has the latest change. `--max-staleness-ms N` skips that for up to N milliseconds after the last confirmation, and lets the kernel cache pages and attributes.
+- **Freshness.** By default every read and lookup shows each change that was complete when it began, whichever gateway made it. `--max-staleness-ms N` relaxes that to changes up to N milliseconds old, and lets the kernel cache pages and attributes for as long.
 - **Durability.** By default a write returns once it is stored, with the durability of the append service behind it. With `--writeback`, writes return from memory and are stored on `fsync`, on close, or within about a second. Writes an NFS client marks as unstable work that way until its commit.
+- **Mappings.** FUSE supports `mmap`, from Linux 6.6 on also shared and writable. A page keeps the contents it had when the mapping first used it, so a mapping does not follow later changes from elsewhere. Changes made through a mapping are stored on `msync`, on close, or when the kernel writes them back.
 - **Appends.** `O_APPEND` writes from different hosts never overlap. NFSv3 has no append operation, so over NFS only one host at a time should append to a file.
 - **Locks.** `flock` and `fcntl` locks work between hosts over FUSE and `LD_PRELOAD`. NFS clients must mount with `nolock`, which keeps locks local to the client.
-- **Failures.** A gateway that crashes loses its locks after `--lease-seconds`, 60 by default. If a gateway loses contact for longer than that, its open files return `ESTALE`. Damaged or missing data returns an error and never zeros.
+- **Failures.** A gateway that crashes or hangs while it holds a [read grant](#read-grants) delays the next change by up to 0.4 seconds. It loses its locks after `--lease-seconds`, 60 by default. If a gateway loses contact for longer than that, its open files return `ESTALE`. Damaged or missing data returns an error and never zeros.
 
 ## Access control
 
@@ -65,7 +66,7 @@ The library handles paths below `S3AFS_ROOT` in dynamically linked glibc program
 
 - Static programs, Go programs that make their own system calls, and setuid programs bypass it. They see no such path, or get an error on an inherited file.
 - The kernel cannot execute a file from the volume.
-- A private `mmap` reads a copy of the file into memory. A shared one fails with `ENODEV`. Use FUSE for shared read mappings.
+- A private `mmap` reads a copy of the file into memory. A shared one fails with `ENODEV`. Use FUSE for shared mappings.
 - `freopen` onto the volume, `fallocate`, special files and extended attributes are not supported.
 - An unreachable gateway is an error. The library never falls back to a local path.
 
@@ -82,23 +83,43 @@ The table comes from [`benchmark.py`](../crates/append-fs/tests/benchmark.py) on
 
 | Work | FUSE strict | FUSE relaxed | Preload strict | Preload relaxed |
 | --- | ---: | ---: | ---: | ---: |
-| Sequential write, 1 stream | 110 MiB/s | 380 MiB/s | 137 MiB/s | 451 MiB/s |
-| Sequential read, cold cache | 451 MiB/s | 617 MiB/s | 355 MiB/s | 808 MiB/s |
-| Sequential read, warm cache | 702 MiB/s | 4,006 MiB/s | 453 MiB/s | 1,558 MiB/s |
-| Random 4 KiB read, 8 processes | 12,705/s | 250,720/s | 2,821/s | 56,089/s |
-| Create and write a 4 KiB file, 8 processes | 146/s | 351/s | 911/s | 1,031/s |
-| `stat`, 8 processes | 487/s | 37,426/s | 2,482/s | 37,500/s |
-| Append 100 bytes to one file, 8 processes | 615/s | 685/s | 1,925/s | 3,018/s |
+| Sequential write, 1 stream | 169 MiB/s | 543 MiB/s | 202 MiB/s | 550 MiB/s |
+| Sequential read, cold cache | 544 MiB/s | 701 MiB/s | 650 MiB/s | 811 MiB/s |
+| Sequential read, warm cache | 966 MiB/s | 3,994 MiB/s | 1,194 MiB/s | 1,557 MiB/s |
+| Random 4 KiB read, 8 processes | 24,294/s | 193,484/s | 20,710/s | 50,062/s |
+| Create and write a 4 KiB file, 8 processes | 1,526/s | 1,524/s | 2,918/s | 4,196/s |
+| `stat`, 8 processes | 4,448/s | 74,835/s | 14,251/s | 35,604/s |
+| Append 100 bytes to one file, 8 processes | 3,580/s | 2,937/s | 7,002/s | 6,991/s |
 
-That run used the append service's memory. With every write going to a RustFS S3 server on the same machine, strict FUSE wrote 26 MiB/s and read 219 MiB/s cold, and created 51 files/s. Strict preload wrote 33 MiB/s, read 186 MiB/s and created 207 files/s.
+That run used the append service's memory. With every write going to a RustFS S3 server on the same machine, strict FUSE wrote 28 MiB/s and created 53 files/s, and strict preload wrote 40 MiB/s and created 250 files/s. The server's write time dominates there.
 
-In strict mode the time of a small operation is mostly round trips to the append service. FUSE makes one for each path component, and Linux creates the files of one directory one at a time. Relaxed mode, or the preload library, avoids most of that. NFS and HTTP are not in the table, and nothing has been measured over a network or on AWS S3.
+[`linux.py`](../crates/append-fs/tests/linux.py) unpacks the Linux 6.8 source, 89,125 entries, on a strict FUSE mount and compiles a `tinyconfig` kernel with 4 jobs:
+
+| Work | Append service in memory | Local disk |
+| --- | ---: | ---: |
+| Unpack all of the source | 201 s | 2.5 s |
+| Compile | 101 s | 45 s |
+
+Unpacking makes about 7 commits per file, since every change is stored before its system call returns. Unpacking only `mm` and `kernel`, about 800 files, takes 2.3 s in memory and 5.2 s with `--ssd`, where each commit is synced to a local disk. Compiling makes about 10 million FUSE requests, mostly to check directories on the paths of included files.
+
+NFS and HTTP are not in the tables, and nothing has been measured over a network or on AWS S3.
 
 ## How it works
 
 Each gateway replays one append-only journal per volume into memory. To commit, it evaluates the waiting operations against its replica and appends the resulting changes at the exact offset it has replayed up to. If another gateway appended first, the append is refused, and the gateway replays the new entries and evaluates again. Operations that wait together share a commit.
 
 File data of more than 16 KiB goes to immutable objects of up to 4 MiB, uploaded in parallel before the commit that refers to them. Smaller writes travel inside the journal entry. The journal moves to a new object after 512 commits or 64 MiB. A checkpoint of the catalog starts the new one, and shares unchanged pages with its predecessor.
+
+### Read grants
+
+To prove that its replica is current, a gateway probes the end of the journal. That costs a round trip for each read. A gateway that reads often while no other gateway writes takes a read grant instead, which is a row in the catalog. Others must revoke the grant before they change anything, so its holder can read without probes. The holder still confirms its replica at least every 25 milliseconds (`--grant-ms`), and stops using the grant if it cannot.
+
+A FUSE mount also lends attributes to the kernel under a grant. The kernel can then walk a path without asking for the permissions of each directory again. The gateway recalls the attributes before it commits a change to them, and before it gives up the grant. The kernel never keeps names or file contents. This needs Linux 5.10.
+
+- The first change by another gateway after a busy period waits for the holder to give up its grant. That took about 3 milliseconds with the append service in memory, and takes up to about 40 with a slow journal. No gateway then takes a grant until the others have changed nothing for 5 seconds.
+- A holder that does not answer is waited for until everything it could still use has expired, about 0.33 seconds.
+- Those times are measured on each host. Clocks need not agree, but must advance at about the same rate, and the kernel must run a thread within 150 milliseconds of its reply. A virtual machine that is paused with its clock stopped can show old data for a moment after it resumes.
+- **Upgrade all gateways of a volume together.** Versions without read grants ignore them, so a newer gateway beside them could show old data. `--grant-ms 0` turns grants off.
 
 [`FS.md`](../FS.md) is the specification this follows. The implementation differs from it in these ways:
 
@@ -115,10 +136,11 @@ File data of more than 16 KiB goes to immutable objects of up to 4 MiB, uploaded
 ```bash
 cargo test --locked -p append-fs -p append-fs-client
 sudo python3 crates/append-fs/tests/frontends.py            # Add --rustfs for an S3 server in Docker.
+sudo python3 crates/append-fs/tests/attributes.py           # Kernels that keep attributes.
 python3 crates/append-fs/tests/benchmark.py
 python3 scripts/install-verifier.py
 .tools/bin/verify-local run verify.filesystem.json --out .verify/filesystem \
   --runs 12 --steps 10 --seconds 240 --timeout 30 --seed 17
 ```
 
-The Rust tests compare several gateways with a reference model while requests fail or lose their replies. `frontends.py` makes every change through each access method and checks it through all the others on a second gateway. It also runs concurrent appends, unmodified programs, locks and a gateway crash, and ends with a full volume check. The verify-local campaign replays seeded sequences of changes with a failed commit, a lost reply, a killed gateway and a gateway paused past its lease. `verify.filesystem-mutant.json` runs it against a store that ignores append offsets, and must fail.
+The Rust tests compare several gateways with a reference model while requests fail or lose their replies. `frontends.py` makes every change through each access method and checks it through all the others on a second gateway. It also runs concurrent appends, unmodified programs, locks and a gateway crash, and ends with a full volume check. `attributes.py` grows files through two gateways while processes on both mounts check that no size ever goes back. It also changes files over NFS and HTTP behind a mount's back. The verify-local campaign replays seeded sequences of changes with a failed commit, a lost reply, a killed gateway and a gateway paused past its lease. `verify.filesystem-mutant.json` runs it against a store that ignores append offsets, and must fail.

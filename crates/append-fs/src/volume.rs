@@ -9,6 +9,8 @@ use crate::{
     cache::Cache,
     catalog::{decode_page, Blob, Catalog, Edits, Page, Txn},
     frame::{self, Digest, BATCH, BEGIN, FORMAT, HEADER, SEAL},
+    grant::{self, Demand, GrantOptions, Grants, Time},
+    lend::{self, Lent, Recall},
     model::*,
     ops::{fail, Context as OpContext, Errno, Op, Out, Res},
     store::{Conflict, Store},
@@ -21,7 +23,7 @@ use parking_lot::{Mutex, RwLock};
 use s3_proxy_client::append::AppendClient;
 use s3afs::protocol::Kind;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
@@ -34,6 +36,10 @@ use tokio::{
 };
 
 const MAX_BATCH_OPS: usize = 1024;
+/// How often to look whether another gateway revoked a grant that is in use.
+/// Changes by others wait for that. With a slow journal, look less often than
+/// this, so that it takes little of the time.
+const WATCH: Duration = Duration::from_millis(2);
 /// Inline bytes and catalog edits per journal frame.
 const MAX_BATCH_BYTES: usize = 3 * 1024 * 1024;
 /// Batches allowed past the rotation point while a checkpoint uploads.
@@ -54,6 +60,7 @@ pub struct Options {
     pub epoch_batches: u32,
     pub epoch_bytes: u64,
     pub lease: Duration,
+    pub grant: GrantOptions,
     /// Give up on an unavailable append service after this long.
     pub deadline: Duration,
 }
@@ -69,6 +76,7 @@ impl Default for Options {
             epoch_batches: 512,
             epoch_bytes: 64 * 1024 * 1024,
             lease: Duration::from_secs(60),
+            grant: GrantOptions::default(),
             deadline: Duration::from_secs(30),
         }
     }
@@ -265,7 +273,12 @@ pub struct Volume {
     probe: tokio::sync::Mutex<()>,
     probes: AtomicU64,
     confirmed: AtomicU64,
-    fresh_at: Mutex<Option<Instant>>,
+    /// When the last probe or commit began that proved the replica current.
+    fresh_at: Mutex<Option<Time>>,
+    grants: Grants,
+    /// Signals that this gateway's grant was recorded or revoked.
+    grant: Arc<Notify>,
+    lent: Lent,
     queue: mpsc::UnboundedSender<Pending>,
     pub(crate) revisions: watch::Sender<u64>,
     opens: Mutex<HashMap<u64, u32>>,
@@ -273,6 +286,8 @@ pub struct Volume {
     lease: AtomicU64,
     /// Whether this gateway should find its session record in the catalog.
     joined: AtomicBool,
+    /// Set while this gateway gives up a grant that nobody revoked.
+    yielding: AtomicBool,
     damaged: AtomicBool,
     reap: Notify,
     pub(crate) dirty: crate::data::Dirty,
@@ -287,6 +302,8 @@ pub struct Stats {
     pub operations: AtomicU64,
     pub conflicts: AtomicU64,
     pub probes: AtomicU64,
+    /// Reads that a grant spared a probe.
+    pub granted: AtomicU64,
     pub fetched: AtomicU64,
     pub uploaded: AtomicU64,
     pub cache_hits: AtomicU64,
@@ -436,10 +453,14 @@ impl Volume {
             probes: AtomicU64::new(0),
             confirmed: AtomicU64::new(0),
             fresh_at: Mutex::new(None),
+            grants: Grants::new(options.grant),
+            grant: Arc::default(),
+            lent: Lent::default(),
             queue,
             opens: Mutex::default(),
             lease: AtomicU64::new(0),
             joined: AtomicBool::new(false),
+            yielding: AtomicBool::new(false),
             damaged: AtomicBool::new(false),
             reap: Notify::new(),
             dirty: crate::data::Dirty::new(options.dirty_bytes),
@@ -453,6 +474,7 @@ impl Volume {
         volume.submit(Op::Renew).await?;
         volume.joined.store(true, Ordering::SeqCst);
         tokio::spawn(Self::lease_loop(Arc::downgrade(&volume)));
+        tokio::spawn(Self::grant_loop(Arc::downgrade(&volume)));
         Ok(volume)
     }
 
@@ -542,15 +564,95 @@ impl Volume {
     /// Bring the replica up to a journal position sampled after this call
     /// began. Concurrent callers share one probe.
     pub async fn refresh(&self) -> Res<()> {
+        self.refresh_for(&[]).await
+    }
+
+    /// Like `refresh`, for a caller that reads only these inodes and the
+    /// entries of these directories.
+    pub(crate) async fn refresh_for(&self, inodes: &[u64]) -> Res<()> {
         self.healthy()?;
         let limit = self.options.max_staleness;
         if !limit.is_zero() && self.fresh_at.lock().is_some_and(|at| at.elapsed() < limit) {
             return Ok(());
         }
-        self.synchronize().await
+        self.confirm(inodes).await
     }
 
-    /// Like `refresh`, ignoring the staleness allowance.
+    /// Like `refresh_for`, ignoring the staleness allowance.
+    async fn confirm(&self, inodes: &[u64]) -> Res<()> {
+        if self.granted() {
+            self.grants.settle(inodes).await;
+            // The commit may have failed, or taken longer than the term.
+            if self.granted() {
+                self.grants.used();
+                self.stats.granted.fetch_add(1, Ordering::Relaxed);
+                return self.healthy();
+            }
+        }
+        let started = Time::now();
+        self.synchronize().await?;
+        let ask = self.grants.probed(started.elapsed()) && self.joined.load(Ordering::SeqCst);
+        if ask && grant::held(&self.state.read().catalog, self.session).is_none() {
+            // Nobody waits for the outcome. Later probes ask again.
+            let _ = self.enqueue(Op::Grant, self.lease());
+        }
+        Ok(())
+    }
+
+    /// Whether a read grant vouches for the replica right now.
+    fn granted(&self) -> bool {
+        self.usable(&self.state.read()).is_some()
+    }
+
+    fn usable(&self, state: &State) -> Option<Grant> {
+        let grant = grant::held(&state.catalog, self.session)?;
+        let term = Duration::from_millis(grant.term.into());
+        let usable = self.joined.load(Ordering::SeqCst)
+            && !self.yielding.load(Ordering::SeqCst)
+            && self.grants.complete((state.epoch, state.tail))
+            && self.fresh_at.lock().is_some_and(|at| at.elapsed() < term);
+        usable.then_some(grant)
+    }
+
+    /// Whether attributes read from `state` may differ from what others see.
+    pub(crate) fn changing(&self, inodes: &[u64]) -> bool {
+        self.grants.changing(inodes)
+    }
+
+    /// How long the kernel may keep the attributes that `state` holds for this
+    /// inode. The caller must have refreshed the replica for its request.
+    pub(crate) fn lend(&self, state: &State, ino: u64) -> Duration {
+        if !self.lends() {
+            return Duration::ZERO;
+        }
+        self.lent.record(ino);
+        let lendable = self.usable(state).is_some_and(|grant| grant.lent > 0)
+            && !self.changing(&[ino])
+            && !self.is_dirty(ino);
+        if !lendable {
+            return Duration::ZERO;
+        }
+        self.grants.used();
+        lend::TERM
+    }
+
+    /// Take back the attributes that the kernel has of these inodes.
+    pub(crate) async fn recall(&self, inodes: impl IntoIterator<Item = u64>) {
+        self.lent.recall(inodes).await;
+    }
+
+    /// Whether to lend attributes to the kernel. Writes that are only buffered
+    /// change a file without a commit that would recall its attributes.
+    fn lends(&self) -> bool {
+        self.options.max_staleness.is_zero() && !self.options.writeback && self.lent.connected()
+    }
+
+    /// Lend attributes to the kernel that can be recalled like this.
+    pub(crate) fn connect_kernel(&self, recall: Option<Recall>) {
+        self.lent.connect(recall);
+    }
+
+    /// Probe the journal and replay what is new.
     pub async fn synchronize(&self) -> Res<()> {
         let wanted = self.probes.load(Ordering::SeqCst) + 1;
         let _turn = self.probe.lock().await;
@@ -558,7 +660,7 @@ impl Volume {
             return Ok(());
         }
         let probe = self.probes.fetch_add(1, Ordering::SeqCst) + 1;
-        let started = Instant::now();
+        let started = Time::now();
         self.stats.probes.fetch_add(1, Ordering::Relaxed);
         self.catch_up().await?;
         self.confirmed.store(probe, Ordering::SeqCst);
@@ -622,6 +724,10 @@ impl Volume {
             BATCH => {
                 let batch = Batch::decode(payload)?;
                 if self.apply(epoch, offset, bytes.len(), &batch)? {
+                    self.grants.observe(&batch.edits);
+                    if grant::revoked(&self.state.read().catalog, self.session) {
+                        self.grant.notify_one();
+                    }
                     self.cache_inline(epoch, offset, payload, &batch.edits);
                 }
             }
@@ -807,6 +913,7 @@ impl Volume {
         // A batch that publishes nothing has no append to prove its results
         // current. This is the last position that a separate probe confirmed.
         let mut settled = None;
+        let mut pause = Duration::from_micros(250);
         let results = loop {
             let evaluated = {
                 let state = self.state.read();
@@ -818,7 +925,7 @@ impl Volume {
                     Some(self.evaluate(&state, &batch))
                 }
             };
-            let Some((epoch, offset, changes, results, side)) = evaluated else {
+            let Some(((epoch, offset), step)) = evaluated else {
                 let sealed = self.state.read().sealed.is_some();
                 let result = if sealed {
                     self.catch_up().await
@@ -831,53 +938,40 @@ impl Volume {
                 }
                 continue;
             };
-            let Some((changes, inline)) = changes else {
-                if settled == Some((epoch, offset)) {
-                    self.finish(side);
-                    break results;
-                }
-                if let Err(error) = self.synchronize().await {
-                    break vec![Err(error); batch.len()];
-                }
-                settled = Some((epoch, offset));
-                continue;
-            };
-            let mut nonce = [0; 16];
-            if getrandom::fill(&mut nonce).is_err() {
-                break vec![fail(libc::EIO); batch.len()];
-            }
-            let body = Bytes::from(changes.encode(&nonce, &inline));
-            let length = body.len();
-            let started = Instant::now();
-            match self.store.append(&epoch_name(epoch), offset, body).await {
-                Ok(Ok(())) => {
-                    if let Err(error) = self.apply(epoch, offset, length, &changes) {
-                        self.damaged.store(true, Ordering::Relaxed);
-                        tracing::error!("{error:#}");
-                        break vec![fail(libc::EIO); batch.len()];
+            match step {
+                Step::Unchanged(results, side) => {
+                    if settled == Some((epoch, offset)) {
+                        self.finish(side);
+                        break results;
                     }
-                    let mut base = offset + HEADER as u64 + 4;
-                    for bytes in &inline {
-                        self.cache.fill(Object::Epoch(epoch), base, bytes);
-                        base += bytes.len() as u64;
+                    if let Err(error) = self.confirm(&[]).await {
+                        break vec![Err(error); batch.len()];
                     }
-                    *self.fresh_at.lock() = Some(started);
-                    self.stats.batches.fetch_add(1, Ordering::Relaxed);
-                    self.finish(side);
-                    break results;
+                    settled = Some((epoch, offset));
                 }
-                Ok(Err(Conflict)) => {
-                    self.stats.conflicts.fetch_add(1, Ordering::Relaxed);
+                Step::Wait(time) => {
+                    // Holders usually give up their grants at once.
+                    tokio::time::sleep(time.min(pause)).await;
+                    pause = (pause * 2).min(Duration::from_millis(3));
                     if let Err(error) = self.catch_up().await {
-                        tracing::error!("could not read the journal: {error:#}");
+                        tracing::error!("journal unavailable: {error:#}");
                         break vec![fail(libc::EIO); batch.len()];
                     }
                 }
-                Err(error) => {
-                    // The batch may or may not have committed. The next reader
-                    // will find out, but these callers cannot be told.
-                    tracing::error!("commit outcome unknown: {error:#}");
-                    break vec![fail(libc::EIO); batch.len()];
+                Step::Revoke(changes) => {
+                    if let Err(error) = self.publish(epoch, offset, &changes, &[]).await {
+                        break vec![Err(error); batch.len()];
+                    }
+                }
+                Step::Publish(changes, inline, results, side) => {
+                    match self.publish(epoch, offset, &changes, &inline).await {
+                        Ok(true) => {
+                            self.finish(side);
+                            break results;
+                        }
+                        Ok(false) => {}
+                        Err(error) => break vec![Err(error); batch.len()],
+                    }
                 }
             }
         };
@@ -886,6 +980,60 @@ impl Volume {
             .fetch_add(batch.len() as u64, Ordering::Relaxed);
         for (pending, result) in batch.into_iter().zip(results) {
             let _ = pending.done.send(result);
+        }
+    }
+
+    /// Append a batch at the position it was evaluated at, and apply it. False
+    /// means that the journal had moved on, and the replica now has too.
+    async fn publish(
+        &self,
+        epoch: u64,
+        offset: u64,
+        changes: &Batch,
+        inline: &[Bytes],
+    ) -> Res<bool> {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|_| Errno(libc::EIO))?;
+        let body = Bytes::from(changes.encode(&nonce, inline));
+        let length = body.len();
+        let _mark = self.grants.commit(&changes.edits);
+        // From here on, reads of what this changes wait for the mark to go.
+        self.recall(changed_inodes(&changes.edits)).await;
+        let started = Time::now();
+        match self.store.append(&epoch_name(epoch), offset, body).await {
+            Ok(Ok(())) => {
+                if let Err(error) = self.apply(epoch, offset, length, changes) {
+                    self.damaged.store(true, Ordering::Relaxed);
+                    tracing::error!("{error:#}");
+                    return fail(libc::EIO);
+                }
+                let mut base = offset + HEADER as u64 + 4;
+                for bytes in inline {
+                    self.cache.fill(Object::Epoch(epoch), base, bytes);
+                    base += bytes.len() as u64;
+                }
+                *self.fresh_at.lock() = Some(started);
+                self.stats.batches.fetch_add(1, Ordering::Relaxed);
+                if grant::granted_by(&changes.edits, self.session) {
+                    self.grant.notify_one();
+                }
+                Ok(true)
+            }
+            Ok(Err(Conflict)) => {
+                self.stats.conflicts.fetch_add(1, Ordering::Relaxed);
+                self.catch_up().await.map_err(|error| {
+                    tracing::error!("could not read the journal: {error:#}");
+                    Errno(libc::EIO)
+                })?;
+                Ok(false)
+            }
+            Err(error) => {
+                // The batch may or may not have committed. The next reader
+                // will find out, but these callers cannot be told.
+                self.grants.lose((epoch, offset));
+                tracing::error!("commit outcome unknown: {error:#}");
+                fail(libc::EIO)
+            }
         }
     }
 
@@ -899,18 +1047,16 @@ impl Volume {
         }
     }
 
-    #[allow(clippy::type_complexity)]
-    fn evaluate(
-        &self,
-        state: &State,
-        batch: &[Pending],
-    ) -> (u64, u64, Option<(Batch, Vec<Bytes>)>, Vec<Res<Out>>, Side) {
+    /// Work out what to do at the replica's position to complete `batch`.
+    fn evaluate(&self, state: &State, batch: &[Pending]) -> ((u64, u64), Step) {
+        let position = (state.epoch, state.tail);
         let open = |ino: u64| self.opens.lock().contains_key(&ino);
         let mut context = OpContext {
             now: now(),
             revision: state.revision,
             session: self.session,
             open: &open,
+            grant: self.grants.wanted(self.lends()),
             max_bytes: self.format.max_bytes,
             max_inodes: self.format.max_inodes,
             epoch: state.epoch,
@@ -951,17 +1097,34 @@ impl Volume {
             revoked,
             orphaned: context.orphaned,
         };
-        let edits = txn.finish();
+        let mut edits = txn.finish();
+        if edits.is_empty() {
+            return (position, Step::Unchanged(results, side));
+        }
         let count = (context.revision - state.revision) as u32;
-        let changes = (!edits.is_empty()).then(|| {
-            let batch = Batch {
-                base: state.revision,
-                count: count.max(1),
-                edits,
-            };
-            (batch, context.inline)
-        });
-        (state.epoch, state.tail, changes, results, side)
+        if grant::visible(&edits) {
+            match self.grants.demand(&state.catalog, self.session) {
+                Demand::Delete(keys) => edits.rows.extend(keys.into_iter().map(|key| (key, None))),
+                Demand::Wait(time) => return (position, Step::Wait(time)),
+                Demand::Revoke(revocation) => {
+                    let batch = Batch {
+                        base: state.revision,
+                        count: 1,
+                        edits: revocation,
+                    };
+                    return (position, Step::Revoke(batch));
+                }
+            }
+        }
+        let batch = Batch {
+            base: state.revision,
+            count: count.max(1),
+            edits,
+        };
+        (
+            position,
+            Step::Publish(batch, context.inline, results, side),
+        )
     }
 
     /// Seal the current epoch with a checkpoint and begin the next.
@@ -1072,6 +1235,43 @@ impl Volume {
         }
     }
 
+    /// Look after this gateway's grant: keep the replica confirmed while the
+    /// kernel relies on it, and give the grant up when it is idle or revoked.
+    async fn grant_loop(volume: std::sync::Weak<Self>) {
+        loop {
+            let Some(this) = volume.upgrade() else {
+                return;
+            };
+            let grant = {
+                let state = this.state.read();
+                let row = state.catalog.get(&grant_key(this.session));
+                row.and_then(|row| decode::<Grant>(row).ok())
+            };
+            let pause = match grant {
+                None => Duration::from_secs(1),
+                Some(grant) if grant.revoked || this.grants.idle() => {
+                    this.yielding.store(true, Ordering::SeqCst);
+                    this.lent.recall_all().await;
+                    let _ = this.submit(Op::Yield { always: true }).await;
+                    this.yielding.store(false, Ordering::SeqCst);
+                    Duration::from_millis(1)
+                }
+                Some(grant) => {
+                    let started = Instant::now();
+                    if this.fresh_at.lock().is_none_or(|at| at.elapsed() >= WATCH) {
+                        let _ = this.synchronize().await;
+                    }
+                    let term = Duration::from_millis(grant.term.into());
+                    (started.elapsed() * 8).max(WATCH).min(term / 2)
+                }
+            };
+            // Wait without keeping the volume alive.
+            let changed = this.grant.clone();
+            drop(this);
+            let _ = tokio::time::timeout(pause, changed.notified()).await;
+        }
+    }
+
     /// Fence sessions whose record this gateway has seen unchanged for a full
     /// lease. The fence takes effect only if the record is still the same.
     async fn fence_expired(&self) {
@@ -1108,13 +1308,39 @@ impl Volume {
     /// Give up the lease, so other gateways need not wait for it to expire.
     pub async fn leave(&self) {
         self.joined.store(false, Ordering::SeqCst);
+        self.lent.recall_all().await;
         let _ = self.submit(Op::Leave).await;
     }
+}
+
+enum Step {
+    /// Commit the edits and these inline bytes.
+    Publish(Batch, Vec<Bytes>, Vec<Res<Out>>, Side),
+    /// There is nothing to commit. The results need a current replica.
+    Unchanged(Vec<Res<Out>>, Side),
+    /// Revoke the read grants of other gateways, then evaluate again.
+    Revoke(Batch),
+    /// Revoked grants end after this time. Then evaluate again.
+    Wait(Duration),
 }
 
 struct Side {
     revoked: bool,
     orphaned: bool,
+}
+
+/// Inodes that have new attributes or are deleted. One that had no name left
+/// is omitted: nobody can tell when that happens, and the kernel has usually
+/// forgotten it.
+fn changed_inodes(edits: &Edits) -> impl Iterator<Item = u64> + '_ {
+    let reaped = edits.rows.iter().filter(|(key, _)| is_orphan(key));
+    let reaped: HashSet<_> = reaped
+        .filter(|(_, row)| row.is_none())
+        .map(|(key, _)| key_id(key))
+        .collect();
+    let rows = edits.rows.iter().filter(|(key, _)| is_inode(key));
+    rows.filter(move |(key, row)| row.is_some() || !reaped.contains(&key_id(key)))
+        .map(|(key, _)| key_id(key))
 }
 
 fn is_extent(key: &[u8]) -> bool {

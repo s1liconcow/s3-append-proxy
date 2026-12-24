@@ -21,6 +21,7 @@ const RECEIPT: u8 = 6;
 const LOCKS: u8 = 7;
 const CONTROL: u8 = 8;
 const ORPHAN: u8 = 9;
+const GRANT: u8 = 10;
 
 fn compose(table: u8, id: u64, rest: &[u8]) -> Vec<u8> {
     let mut key = Vec::with_capacity(9 + rest.len());
@@ -105,6 +106,39 @@ pub fn orphan_key(ino: u64) -> Vec<u8> {
 
 pub fn orphans() -> (Vec<u8>, Vec<u8>) {
     (vec![ORPHAN], vec![ORPHAN + 1])
+}
+
+pub fn grant_key(session: u64) -> Vec<u8> {
+    compose(GRANT, session, &[])
+}
+
+pub fn grants() -> (Vec<u8>, Vec<u8>) {
+    (vec![GRANT], vec![GRANT + 1])
+}
+
+/// Whether setting this row changes nothing that a client can observe. The end
+/// of a session is observable, since it invalidates open files.
+pub fn invisible(key: &[u8], row: &Option<Blob>) -> bool {
+    match key.first() {
+        Some(&(GRANT | PIN)) => true,
+        Some(&SESSION) => row.is_some(),
+        _ => false,
+    }
+}
+
+pub fn is_inode(key: &[u8]) -> bool {
+    key.first() == Some(&INODE)
+}
+
+/// Whether this row marks a file without names.
+pub fn is_orphan(key: &[u8]) -> bool {
+    key.first() == Some(&ORPHAN)
+}
+
+/// Whether this row revokes a read grant.
+pub fn revokes(key: &[u8], row: &Option<Blob>) -> bool {
+    let revoked = |row: &Blob| decode::<Grant>(row).is_ok_and(|grant| grant.revoked);
+    key.first() == Some(&GRANT) && row.as_ref().is_some_and(revoked)
 }
 
 /// The numeric component following the table byte.
@@ -367,6 +401,23 @@ pub struct Session {
     /// The session has pinned its open files among orphans up to here.
     #[n(1)]
     pub seen: u64,
+}
+
+/// A gateway's permission to read its replica without a probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+pub struct Grant {
+    /// The revision at which it was recorded.
+    #[n(0)]
+    pub id: u64,
+    /// Milliseconds for which one confirmation of the replica lasts.
+    #[n(1)]
+    pub term: u32,
+    /// Milliseconds after which the kernel has nothing left that was lent to
+    /// it under this grant. Zero if nothing is.
+    #[n(2)]
+    pub lent: u32,
+    #[n(3)]
+    pub revoked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
