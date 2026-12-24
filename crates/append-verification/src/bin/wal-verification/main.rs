@@ -99,12 +99,12 @@ impl Process {
             ..Default::default()
         };
         let options = Options {
-            shards: 1,
             flush: Duration::from_millis(5),
             compact_after: 2,
             inline_bytes: workload.inline_bytes,
             maintenance_interval: Duration::from_millis(150),
             retain_records: workload.retain,
+            ..Default::default() // one shard
         };
         let service = Arc::new(AppendService::new(Arc::new(bucket.gate(number)), config)?);
         let router = Arc::new(Mutex::new(None));

@@ -105,7 +105,8 @@ enum Answer {
 }
 
 enum Call {
-    Get(Option<GetRange>),
+    /// A range and the validator the caller already holds.
+    Get(Option<GetRange>, Option<String>),
     Put(PutMode, Bytes),
     List,
     Delete,
@@ -180,6 +181,7 @@ impl Bucket {
                 result = match &answer {
                     Ok(_) => "ok",
                     Err(Error::NotFound { .. }) => "missing",
+                    Err(Error::NotModified { .. }) => "unchanged",
                     Err(_) => "conflict",
                 };
                 exchange.info.applied = true;
@@ -245,13 +247,19 @@ impl State {
         let path = exchange.info.path.clone();
         let current = self.objects.get(&path);
         match &exchange.call {
-            Call::Get(range) => {
+            Call::Get(range, known) => {
                 let Some(bytes) = current else {
                     return Err(Error::NotFound {
                         path,
                         source: refused("missing"),
                     });
                 };
+                if known.as_ref().is_some_and(|tag| *tag == etag(bytes)) {
+                    return Err(Error::NotModified {
+                        path,
+                        source: refused("unchanged"),
+                    });
+                }
                 let all = 0..bytes.len() as u64;
                 let range = match range {
                     None => all,
@@ -332,7 +340,7 @@ impl Gate {
         let (reply, receive) = oneshot::channel();
         {
             let mut state = self.bucket.state();
-            let payload = matches!(&call, Call::Get(Some(GetRange::Bounded(r))) if r.start > 0);
+            let payload = matches!(&call, Call::Get(Some(GetRange::Bounded(r)), _) if r.start > 0);
             let ticket = state.sequence;
             state.sequence += 1;
             state.pending.insert(
@@ -383,8 +391,16 @@ impl ObjectStore for Gate {
         Err(Error::NotImplemented)
     }
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
-        assert!(!options.head, "the WAL is not expected to issue HEAD");
-        let call = Call::Get(options.range);
+        // Refuse options this bucket would otherwise ignore silently.
+        assert!(
+            !options.head
+                && options.if_match.is_none()
+                && options.if_modified_since.is_none()
+                && options.if_unmodified_since.is_none()
+                && options.version.is_none(),
+            "unsupported GET options {options:?}"
+        );
+        let call = Call::Get(options.range, options.if_none_match);
         match self.call(Kind::Get, location.to_string(), call).await? {
             Answer::Object(meta, range, bytes) => Ok(GetResult {
                 payload: GetResultPayload::Stream(stream::iter([Ok(bytes)]).boxed()),
