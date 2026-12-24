@@ -267,7 +267,7 @@ def attributes(places):
         (place / "file").write_text("text")
         tag = subprocess.run(["/usr/bin/xattr", "-w", "user.tag", "value", place / "file"],
                              capture_output=True, text=True)
-        check((tag.returncode != 0, "not supported" in tag.stderr), (True, True),
+        check((tag.returncode != 0, "not permitted" in tag.stderr), (True, True),
               f"extended attribute over {name}: {tag.stderr}")
         subprocess.run(["/bin/cp", "-p", ROOT / "Cargo.toml", place / "copy"], check=True)
         subprocess.run(["/usr/bin/git", "init", "-q", place / "git"], check=True)

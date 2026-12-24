@@ -87,7 +87,7 @@ The library handles paths below `S3AFS_ROOT` in dynamically linked glibc program
 
 ## macOS
 
-Everything works on macOS 26 and later except where this section says otherwise. Build it with the same command, with Rust and Xcode's command line tools installed. Nothing else is needed, and nothing asks for `sudo`.
+Every access method works on macOS 26 and later. Build with the same command. That takes Xcode's command line tools and Rust from [rustup](https://rustup.rs), since Homebrew's may be older than the version this repository pins. Nothing else is needed, and nothing asks for `sudo`.
 
 - **Mount.** `--mount` uses the NFS client of macOS over a private Unix socket, so macFUSE is not needed. Start the gateway as the user who works with the files.
 - **Permission.** macOS asks once for each app, such as Terminal, if it may access files on a network volume. The first access to a mount waits, without an error, until someone answers. For a Mac that nobody sits at, allow the app beforehand under System Settings > Privacy & Security > Files & Folders, or use an access method without a mount.
@@ -104,7 +104,7 @@ Everything works on macOS 26 and later except where this section says otherwise.
     DYLD_INSERT_LIBRARIES=$PWD/target/release/libs3afs_preload.dylib /opt/homebrew/bin/python3 app.py
   ```
 
-  macOS removes that variable when it starts one of its own programs, such as everything in `/bin` and `/usr/bin`, or a signed app with the hardened runtime. Those then see no volume, and neither do the programs they start. Use Homebrew's `bash`, `coreutils`, `gnu-tar` and the like, and give scripts that start with `#!/bin/sh` to such a shell by name.
+  macOS removes that variable when it starts one of its own programs, such as everything in `/bin` and `/usr/bin`, or a signed app with the hardened runtime. Those then see no volume, and neither do the programs they start. Use Homebrew's `bash`, `coreutils`, `gnu-tar` and the like. Start scripts with their interpreter's name, as in `/opt/homebrew/bin/bash build.sh`, because `#!/bin/sh` and `#!/usr/bin/env` lines go through system programs.
 - **C.** Link `libs3afs.dylib`.
 
 What differs from Linux:
@@ -112,9 +112,9 @@ What differs from Linux:
 - **Appends over a mount.** The NFS client chooses the offset of an append itself. Only one host at a time should append to a file over a mount. The preload library, HTTP and the C API append without collisions from any number of hosts.
 - **Relaxed freshness.** The mount caches attributes for whole seconds, so `--max-staleness-ms` below 1000 lets the gateway answer from memory but does not let macOS cache.
 - **Sleep.** A Mac that sleeps for longer than `--lease-seconds` can lose its locks, and files it had open can return `ESTALE`. Raise that limit on laptops.
-- **Extended attributes.** Volumes have none. macOS would put each one in a hidden file of its own, named `._*`, and does so for nearly every file that some apps create. Such files break git repositories and show up on other hosts, so gateways on macOS refuse to create them. Programs that set an attribute get “Operation not supported”. Start the gateway with `--apple-double allow` to keep attributes in those files instead, and give a gateway on Linux `--apple-double refuse` if Macs mount it over NFS.
+- **Extended attributes.** Volumes have none. macOS would put each one in a hidden file of its own, named `._*`, and does so for nearly every file that some apps create. Such files break git repositories and show up on other hosts, so gateways on macOS refuse to create them. Programs that set an attribute get “Operation not permitted”. Start the gateway with `--apple-double allow` to keep attributes in those files instead, and give a gateway on Linux `--apple-double refuse` if Macs mount it over NFS.
 - **HTTP errors.** The `errno` in an error reply is the Linux number on every system.
-- Gateways on macOS and Linux can share a volume.
+- **Mixed hosts.** Volumes are stored in the same way on macOS and Linux, but no test has shared one between the two yet.
 
 ## Limits
 
@@ -187,6 +187,9 @@ sudo python3 crates/append-fs/tests/frontends.py            # Add --rustfs for a
 sudo python3 crates/append-fs/tests/attributes.py           # Kernels that keep attributes.
 sudo python3 crates/append-fs/tests/frontends.py --embedded # One process, on this disk.
 python3 crates/append-fs/tests/benchmark.py
+# On macOS, without sudo:
+brew install bash coreutils diffutils findutils gnu-sed gnu-tar
+python3 crates/append-fs/tests/frontends.py
 python3 scripts/install-verifier.py
 .tools/bin/verify-local run verify.filesystem.json --out .verify/filesystem \
   --runs 12 --steps 10 --seconds 240 --timeout 30 --seed 17
