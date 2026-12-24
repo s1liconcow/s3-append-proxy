@@ -2,6 +2,7 @@
 use crate::{
     router_with_retirement, s3,
     tier::{Tier, TierConfig},
+    turns::{self, Turns},
     wal::{Options as WalOptions, Wal},
     AppendService, Backend, Config, ProxyError,
 };
@@ -9,6 +10,7 @@ use anyhow::Context;
 use axum::{
     body::Body,
     http::{Request, Response, StatusCode},
+    middleware::from_fn_with_state,
     serve::ListenerExt,
     Router,
 };
@@ -260,6 +262,7 @@ pub struct Embedded {
 struct Local {
     backend: Backend,
     router: Router,
+    turns: Arc<Turns>,
 }
 
 impl LocalService for Local {
@@ -293,11 +296,13 @@ impl LocalService for Local {
         expected_offset: Option<u64>,
     ) -> LocalFuture<'a, Result<append::AppendReply, StatusCode>> {
         Box::pin(async move {
+            self.turns.give(key).await;
             let reply = self
                 .backend
                 .append(key, request_id, payload, expected_offset)
                 .await
                 .map_err(status)?;
+            self.turns.taken(key);
             Ok(append::AppendReply {
                 receipt: reply.receipt,
                 replayed: reply.replayed,
@@ -350,12 +355,14 @@ impl Embedded {
             client = client.bearer_token(token);
         }
         let (backend, router) = append_router(args).await?;
+        let turns = Arc::<Turns>::default();
         let local = Local {
             backend,
             router: router.clone(),
+            turns: turns.clone(),
         };
         Ok(Self {
-            router,
+            router: router.layer(from_fn_with_state(turns, turns::observe)),
             listener,
             client: client.timeout(timeout).build_local(Arc::new(local))?,
         })

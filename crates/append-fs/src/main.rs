@@ -314,7 +314,9 @@ async fn run(serve: Serve) -> Result<()> {
         None => None,
     };
     let mut tasks = JoinSet::new();
-    let client = if serve.append_service.is_empty() {
+    // The service can also take all of its options from the environment.
+    let embedded = std::env::args_os().any(|argument| argument == "--");
+    let client = if !embedded {
         serve.target.client()?
     } else {
         let (service, client) = embed(&serve.append_service).await?;

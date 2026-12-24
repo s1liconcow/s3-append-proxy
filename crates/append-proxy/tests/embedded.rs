@@ -2,7 +2,14 @@ use append_proxy::server::{Args, Embedded};
 use bytes::Bytes;
 use clap::Parser;
 use s3_proxy_client::append::{AppendClient, Error};
-use std::{net::TcpListener, time::Duration};
+use std::{
+    net::TcpListener,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::task::JoinSet;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -124,6 +131,40 @@ async fn busy_callers_over_http_do_not_turn_away_the_process() {
         assert_eq!(local.length("log").await.unwrap(), Some(id + 1));
     }
     others.join_all().await;
+}
+
+/// Append at the end until `count` appends got through or `stop` is set.
+async fn follow(client: AppendClient, name: &str, count: usize, stop: &AtomicBool) -> usize {
+    let mut end = client.length("log").await.unwrap().unwrap_or(0);
+    for landed in 0..count {
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return landed;
+            }
+            let id = format!("{name}-{landed}-{end}");
+            match client.append("log", &id, "x".into(), Some(end)).await {
+                Ok(reply) => break end = reply.receipt.total_length,
+                Err(Error::Status(status)) if status.as_u16() == 409 => {
+                    end = client.length("log").await.unwrap().unwrap();
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+    count
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_over_http_gets_its_turn() {
+    let (local, http) = start(&free_address(), &["--memory"]).await;
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen = stop.clone();
+    let busy = tokio::spawn(async move { follow(local, "local", usize::MAX, &seen).await });
+    follow(http, "http", 50, &AtomicBool::new(false)).await;
+    stop.store(true, Ordering::Relaxed);
+    let local = busy.await.unwrap();
+    println!("{local} appends in the process against 50 over HTTP");
+    assert!(local < 3000, "{local} against 50");
 }
 
 /// Only one voter leads a shard, so the others must forward.

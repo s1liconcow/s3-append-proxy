@@ -789,6 +789,11 @@ impl Shard {
                 delivered,
             } => replica.transport_result(to, snapshot, delivered),
             Event::Write(command, reply) => {
+                let refusal = replica.is_leader().then(|| replica.store.refusal(&command));
+                if let Some(error) = refusal.flatten() {
+                    let _ = reply.send(Err(error));
+                    return Ok(());
+                }
                 let mut position = replica.propose(&command)?;
                 if position.is_none() && replica.is_leader() {
                     // Raft limits what one round may hold, so end this one.

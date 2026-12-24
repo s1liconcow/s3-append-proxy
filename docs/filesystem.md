@@ -30,6 +30,8 @@ target/release/s3afs serve --volume team --create --mount /tmp/team \
 
 - `--create` creates the volume with the default limits if it does not exist. Its root directory belongs to the user running the gateway.
 - The service still listens at its `--listen` address, 127.0.0.1:8787 by default. `s3afs info`, `s3afs check` and other gateways can use it there.
+- Gateways that write at the same time take turns, so one that uses the service over HTTP keeps getting its writes through. In memory it got about 80% of the rate it had beside a separate service, and with `--ssd-dir` the same rate. If it needs more than 50 milliseconds to repeat a refused write, it can wait much longer.
+- Voters given with `--raft-peers` must start within 30 seconds of each other, or a gateway gives up and exits because it cannot open the volume.
 - **Both stop together.** When the gateway exits, crashes or is unmounted, everything else that uses its service loses it too. With `--memory`, everything that is not yet in the bucket is lost. Run `append-proxy` separately if the service must outlive the gateway.
 
 | Access | Use |
@@ -113,7 +115,7 @@ That run used the append service's memory. With every write going to a RustFS S3
 | Unpack all of the source | 201 s | 2.5 s |
 | Compile | 101 s | 45 s |
 
-Unpacking makes about 7 commits per file, since every change is stored before its system call returns. Unpacking only `mm` and `kernel`, about 800 files, takes 2.3 s in memory and 5.2 s with `--ssd`, where each commit is synced to a local disk. Compiling makes about 10 million FUSE requests, mostly to check directories on the paths of included files.
+Unpacking makes about 7 commits per file, since every change is stored before its system call returns. Unpacking only `mm` and `kernel`, about 800 files, takes 2.3 s in memory and 5.2 s with `--ssd`, where each commit is synced to a local disk. With the [append service in the gateway](#one-process-for-the-gateway-and-the-append-service), unpacking all of the source took 31% less time and compiling 7% less, measured in turns. Compiling makes about 10 million FUSE requests, mostly to check directories on the paths of included files.
 
 NFS and HTTP are not in the tables, and nothing has been measured over a network or on AWS S3.
 

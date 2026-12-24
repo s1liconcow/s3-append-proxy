@@ -569,6 +569,34 @@ impl Store {
         })
     }
 
+    /// Why this command can never succeed, if a cached record shows that. An
+    /// offset that an object has passed stays passed, so the writer need not
+    /// wait for a Raft round to be told.
+    pub(super) fn refusal(&self, command: &Command) -> Option<ProxyError> {
+        let Command::Append {
+            key,
+            request_id,
+            expected_offset: Some(expected),
+            ..
+        } = command
+        else {
+            return None;
+        };
+        let record = lock(&self.cache).get(key).cloned()?;
+        let manifest = &record.manifest;
+        // A retry of a committed append gets its receipt. A retired object has
+        // its own answer.
+        let passed = manifest.generation != 0
+            && manifest.length > *expected
+            && !manifest.entries.iter().any(|e| e.request_id == *request_id);
+        passed.then(|| {
+            core_error(AppendError::OffsetConflict {
+                expected: *expected,
+                actual: manifest.length,
+            })
+        })
+    }
+
     pub(super) fn manifest(&self, key: &str) -> Result<Option<Manifest>> {
         Ok(self.record(key)?.map(|record| record.manifest.clone()))
     }
@@ -1022,6 +1050,40 @@ mod tests {
         }
         assert_eq!(data.size, size);
         manifests
+    }
+
+    #[test]
+    fn a_refusal_equals_the_result_of_applying() {
+        let store = open(None, 8 << 20);
+        let command = |key: &str, id: u64, offset| Command::Append {
+            key: key.into(),
+            request_id: id.to_string(),
+            payload: Bytes::from_static(b"data"),
+            expected_offset: offset,
+        };
+        for offset in [0, 4] {
+            let next = command("log", offset, Some(offset));
+            assert!(store.refusal(&next).is_none());
+            apply(&store, next).unwrap();
+        }
+        for (id, offset, refused) in [
+            (5, 0, true),
+            (5, 4, true),
+            (5, 7, true),
+            (5, 12, false), // An append in progress may still reach it.
+            (0, 0, false),  // Repeated.
+            (0, 4, false),  // Reuses an identifier.
+        ] {
+            let next = command("log", id, Some(offset));
+            let refusal = store.refusal(&next);
+            assert_eq!(refusal.is_some(), refused, "{id} at {offset}");
+            let result = apply(&store, next);
+            if let Some(refusal) = refusal {
+                assert_eq!(refusal.to_string(), result.unwrap_err().to_string());
+            }
+        }
+        assert!(store.refusal(&command("new", 9, Some(3))).is_none());
+        assert!(store.refusal(&command("log", 9, None)).is_none());
     }
 
     #[test]
