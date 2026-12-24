@@ -8,7 +8,8 @@ use futures::{stream, StreamExt, TryStreamExt};
 use s3_proxy_client::append::{AppendClient, AppendReply, Error};
 use sha2::{Digest, Sha256};
 use std::{
-    io::Write,
+    io::{Read, Write},
+    ops::Range,
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
@@ -128,40 +129,47 @@ impl Journal {
     }
 
     async fn commit_data(&mut self, data: &[u8], track: bool) -> Result<()> {
-        let mut id = [0; 16];
-        getrandom::fill(&mut id).context("cannot allocate journal intent")?;
-        let kind = if data.is_empty() {
-            CLAIM
-        } else if data.len() <= INLINE {
-            DATA
-        } else {
-            BLOB
-        };
-        let mut frame = Vec::with_capacity(HEADER + if kind == DATA { data.len() } else { 0 });
-        frame.extend_from_slice(MAGIC);
-        frame.push(kind);
-        frame.extend_from_slice(&(data.len() as u64).to_be_bytes());
-        frame.extend_from_slice(&id);
-        frame.extend_from_slice(&Sha256::digest(data));
-        if kind == DATA {
-            frame.extend_from_slice(data);
-        } else if kind == BLOB {
+        let inline = if data.len() <= INLINE { data } else { &[] };
+        let mut frame = Vec::with_capacity(HEADER + inline.len());
+        let id = write_header(&mut frame, data)?;
+        frame.extend_from_slice(inline);
+        let chunk = |range: Range<usize>| Bytes::copy_from_slice(&data[range]);
+        self.publish(&id, frame.into(), data.len(), chunk, track)
+            .await
+    }
+
+    /// Commit a prepared group and record its chunk allocations.
+    pub async fn commit_group(&mut self, group: Group) -> Result<()> {
+        let Group { id, mut frame } = group;
+        let length = frame.len() - HEADER;
+        let payload = frame.slice(HEADER..);
+        if length > INLINE {
+            frame.truncate(HEADER);
+        }
+        self.publish(&id, frame, length, |range| payload.slice(range), true)
+            .await
+    }
+
+    async fn publish(
+        &mut self,
+        id: &[u8; 16],
+        frame: Bytes,
+        length: usize,
+        chunk: impl Fn(Range<usize>) -> Bytes,
+        track: bool,
+    ) -> Result<()> {
+        if length > INLINE {
             if track {
-                ensure!(data.len() as u64 <= MAX_TRACKED, "journal group is too big");
-                self.reserve(RESERVE_BLOB, data.len() as u64, &id).await?;
+                ensure!(length as u64 <= MAX_TRACKED, "journal group is too big");
+                self.reserve(RESERVE_BLOB, length as u64, id).await?;
             }
             let journal = &*self;
-            stream::iter(data.chunks(CHUNK).enumerate())
-                .map(|(i, bytes)| async move {
-                    let key = journal.chunk_key(&id, i as u64);
-                    post(
-                        &journal.endpoints,
-                        &key,
-                        &id,
-                        0,
-                        Bytes::copy_from_slice(bytes),
-                    )
-                    .await?;
+            let chunk = &chunk;
+            stream::iter((0..length).step_by(CHUNK).enumerate())
+                .map(|(i, start)| async move {
+                    let key = journal.chunk_key(id, i as u64);
+                    let bytes = chunk(start..length.min(start + CHUNK));
+                    post(&journal.endpoints, &key, id, 0, bytes).await?;
                     Ok::<_, anyhow::Error>(())
                 })
                 .buffer_unordered(4)
@@ -170,7 +178,7 @@ impl Journal {
         }
         // Only this CAS publishes the flush, including when payload chunks
         // were staged successfully by a writer that subsequently crashed.
-        self.append_frame(&id, frame).await
+        self.append_frame(id, frame).await
     }
 
     async fn reserve(&mut self, kind: u8, bytes: u64, allocation: &[u8; 16]) -> Result<()> {
@@ -183,17 +191,17 @@ impl Journal {
         // They have distinct append intents.
         let mut request = [0; 16];
         getrandom::fill(&mut request)?;
-        self.append_frame(&request, frame).await
+        self.append_frame(&request, frame.into()).await
     }
 
-    async fn append_frame(&mut self, id: &[u8; 16], frame: Vec<u8>) -> Result<()> {
+    async fn append_frame(&mut self, id: &[u8; 16], frame: Bytes) -> Result<()> {
         let size = frame.len();
         let receipt = post(
             &self.endpoints,
             &self.part_key(self.cursor.part),
             id,
             self.cursor.offset,
-            frame.into(),
+            frame,
         )
         .await?;
         ensure!(
@@ -285,6 +293,50 @@ impl Journal {
         }
         Ok(output.flush()?)
     }
+}
+
+/// A payload that is ready to be committed, with its checksum.
+pub struct Group {
+    id: [u8; 16],
+    /// The header and the payload, also when they are stored apart.
+    frame: Bytes,
+}
+
+impl Group {
+    /// Read a payload of `length` bytes that starts with `prefix`.
+    pub fn read(prefix: &[u8], length: usize, input: &mut impl Read) -> Result<Self> {
+        ensure!(
+            length != 0 && prefix.len() <= length,
+            "invalid journal group"
+        );
+        let mut frame = vec![0; HEADER + length];
+        let payload = &mut frame[HEADER..];
+        payload[..prefix.len()].copy_from_slice(prefix);
+        input.read_exact(&mut payload[prefix.len()..])?;
+        let mut header = Vec::with_capacity(HEADER);
+        let id = write_header(&mut header, payload)?;
+        frame[..HEADER].copy_from_slice(&header);
+        Ok(Self {
+            id,
+            frame: frame.into(),
+        })
+    }
+}
+
+/// Start the frame that publishes `data` under a new intent, which this returns.
+fn write_header(frame: &mut Vec<u8>, data: &[u8]) -> Result<[u8; 16]> {
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).context("cannot allocate journal intent")?;
+    frame.extend_from_slice(MAGIC);
+    frame.push(match data.len() {
+        0 => CLAIM,
+        1..=INLINE => DATA,
+        _ => BLOB,
+    });
+    frame.extend_from_slice(&(data.len() as u64).to_be_bytes());
+    frame.extend_from_slice(&id);
+    frame.extend_from_slice(&Sha256::digest(data));
+    Ok(id)
 }
 
 fn frame_layout(header: &[u8]) -> Result<(u8, u64, usize)> {

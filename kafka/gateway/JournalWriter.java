@@ -4,6 +4,7 @@ import java.io.*;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.WritableByteChannel;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -13,6 +14,8 @@ import java.util.concurrent.CompletableFuture;
 final class JournalWriter {
     static final int MAGIC = 0x4b475731; // KGW1
     static final int MAX_FRAME = 128 << 20;
+    /** Tells the worker that another group follows before the receipt. */
+    private static final int FOLLOWED = 1 << 31;
     private static final int GROUP_TARGET = 256 * 1024 - 8;
     private final ArrayBlockingQueue<Call> queue = new ArrayBlockingQueue<>(256);
     private final DataOutputStream out;
@@ -49,6 +52,8 @@ final class JournalWriter {
 
     private void run() {
         try {
+            // Groups that the worker has and that wait for their receipt, oldest first.
+            var sent = new ArrayDeque<List<Call>>();
             while (true) {
                 List<Call> group = new ArrayList<>();
                 Call first = queue.take();
@@ -60,7 +65,10 @@ final class JournalWriter {
                     group.add(queue.remove());
                     length += next.size;
                 }
-                out.writeInt(length);
+                // Waiting cannot add to a group that is full already. The worker prepares it
+                // while the previous one commits.
+                boolean followed = fullGroupWaits();
+                out.writeInt(followed ? length | FOLLOWED : length);
                 out.writeInt(MAGIC);
                 for (Call call : group) {
                     for (Event event : call.events) {
@@ -69,12 +77,23 @@ final class JournalWriter {
                     }
                 }
                 out.flush();
-                if (receipts.read() != 1) throw new IOException("lost storage writer or Raft commit receipt");
-                for (Call call : group) call.done.complete(null);
+                sent.add(group);
+                while (sent.size() > (followed ? 1 : 0)) {
+                    if (receipts.read() != 1) throw new IOException("lost storage writer or Raft commit receipt");
+                    for (Call call : sent.remove()) call.done.complete(null);
+                }
             }
         } catch (Throwable failure) {
             fatal(failure);
         }
+    }
+
+    private boolean fullGroupWaits() {
+        int length = 4;
+        for (Call call : queue) {
+            if ((length = Math.addExact(length, call.size)) > GROUP_TARGET) return true;
+        }
+        return false;
     }
 
     // Some upstream checkpoint paths log and swallow IOExceptions. They must never
