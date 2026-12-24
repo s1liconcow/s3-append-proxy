@@ -238,36 +238,39 @@ mod tests {
         (kernel, readers, threads)
     }
 
+    /// Send single requests until one thread serves. On a busy machine a thread
+    /// may still finish one when the next arrives, so their number varies.
+    fn settle(kernel: &mut UnixStream, readers: &Readers) {
+        for _ in 0..10_000 {
+            let resting = readers.resting.lock();
+            if resting.threads == 3 && resting.called == 0 {
+                return;
+            }
+            drop(resting);
+            kernel.write_all(&[1]).unwrap();
+            kernel.read_exact(&mut [0]).unwrap();
+            thread::sleep(Duration::from_micros(50));
+        }
+        panic!("more than one thread still serves");
+    }
+
     #[test]
     fn one_thread_serves_until_requests_overlap() {
         let (mut kernel, readers, threads) = start(4, Duration::from_micros(200));
-        let resting = |wanted: usize| {
-            for _ in 0..2000 {
-                if readers.resting.lock().threads == wanted {
-                    return true;
-                }
-                thread::sleep(Duration::from_millis(1));
-            }
-            false
-        };
         let mut answers = [0; 4];
         for _ in 0..2 {
-            for _ in 0..200 {
-                kernel.write_all(&[1]).unwrap();
-                kernel.read_exact(&mut answers[..1]).unwrap();
-            }
-            assert!(resting(3), "{} rest", readers.resting.lock().threads);
+            settle(&mut kernel, &readers);
             for _ in 0..200 {
                 kernel.write_all(&[1; 4]).unwrap();
                 kernel.read_exact(&mut answers).unwrap();
             }
-            assert!(resting(0), "{} rest", readers.resting.lock().threads);
+            let woken = (0..2000).any(|_| {
+                thread::sleep(Duration::from_millis(1));
+                readers.resting.lock().threads == 0
+            });
+            assert!(woken, "{} rest", readers.resting.lock().threads);
         }
-        for _ in 0..200 {
-            kernel.write_all(&[1]).unwrap();
-            kernel.read_exact(&mut answers[..1]).unwrap();
-        }
-        assert!(resting(3));
+        settle(&mut kernel, &readers);
         drop(kernel);
         drop(readers);
         for thread in threads {
@@ -278,7 +281,7 @@ mod tests {
     fn long_requests_do_not_hold_up_others() {
         let (mut kernel, readers, threads) = start(4, Duration::from_micros(200));
         let mut answer = [0];
-        let mut ask = |kinds: &[u8]| {
+        let mut ask = |kernel: &mut UnixStream, kinds: &[u8]| {
             kernel.write_all(kinds).unwrap();
             let mut order = Vec::new();
             for _ in kinds {
@@ -288,20 +291,15 @@ mod tests {
             order
         };
         for _ in 0..3 {
-            (0..200).for_each(|_| drop(ask(&[1])));
             for _ in 0..3 {
-                assert!(readers.alone.load(Ordering::Relaxed));
-                assert_eq!(ask(&[LONG, 1, 1]), [1, 1, LONG]);
-                (0..50).for_each(|_| drop(ask(&[1])));
+                settle(&mut kernel, &readers);
+                assert_eq!(ask(&mut kernel, &[LONG, 1, 1]), [1, 1, LONG]);
             }
             // The count of calls must survive a change to all threads.
-            (0..5).for_each(|_| drop(ask(&[LONG, LONG, 1, LONG])));
-            (0..100).for_each(|_| drop(ask(&[1; 4])));
+            (0..5).for_each(|_| drop(ask(&mut kernel, &[LONG, LONG, 1, LONG])));
+            (0..100).for_each(|_| drop(ask(&mut kernel, &[1; 4])));
         }
-        (0..200).for_each(|_| drop(ask(&[1])));
-        let resting = readers.resting.lock();
-        assert!(resting.threads < 4 && resting.called == 0);
-        drop(resting);
+        settle(&mut kernel, &readers);
         drop(kernel);
         for thread in threads {
             thread.join().unwrap();
