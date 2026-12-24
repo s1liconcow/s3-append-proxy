@@ -9,7 +9,7 @@ import tempfile
 import threading
 from urllib.parse import unquote, urlsplit
 
-from support import Client, proxy, server
+from support import Client, checkpoint, proxy, server
 
 
 class Relay(BaseHTTPRequestHandler):
@@ -33,7 +33,9 @@ class Relay(BaseHTTPRequestHandler):
     def forward(self):
         state = self.server
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        log_post = self.command == "POST" and "/log/" in unquote(self.path)
+        # Kinds 3 and 4 only reserve chunks. They do not publish a flush.
+        log_post = (self.command == "POST" and "/log/" in unquote(self.path)
+                    and body[4] not in (3, 4))
         intent = (self.path, self.headers.get("Idempotency-Key"), self.headers.get("Append-Offset"), body)
         if self.command == "POST" and "/blob/" in unquote(self.path):
             with state.lock:
@@ -59,14 +61,15 @@ class Relay(BaseHTTPRequestHandler):
             return
         conn = http.client.HTTPConnection(state.upstream, timeout=5)
         headers = {k: v for k, v in self.headers.items() if k.lower() in {
-            "authorization", "idempotency-key", "append-offset", "range", "content-type"}}
+            "authorization", "idempotency-key", "append-offset", "range", "content-type",
+            "if-match", "if-none-match"}}
         try:
             conn.request(self.command, self.path, body=body, headers=headers)
             response = conn.getresponse()
             data = response.read()
             status = response.status
             headers = [(k, v) for k, v in response.getheaders()
-                       if k.lower() in {"content-length", "content-range", "content-type"}]
+                       if k.lower() in {"content-length", "content-range", "content-type", "etag"}]
         finally:
             conn.close()
         if log_post and status in (200, 201):
@@ -85,7 +88,7 @@ class Relay(BaseHTTPRequestHandler):
                 return
         self.respond(status, data, headers)
 
-    do_HEAD = do_GET = do_POST = forward
+    do_HEAD = do_GET = do_POST = do_DELETE = forward
 
 
 class HTTPRelay(ThreadingHTTPServer):
@@ -100,14 +103,14 @@ class HTTPRelay(ThreadingHTTPServer):
 ACTIONS = {
     "increment": "workload", "transaction": "workload", "restart": "fault",
     "ack-then-crash": "fault", "lost-receipt": "fault", "commit-then-kill": "fault",
-    "refused-before-commit": "fault", "takeover": "schedule",
+    "refused-before-commit": "fault", "takeover": "schedule", "checkpoint": "schedule",
 }
 
 
 class World:
     def __init__(self, stack, mutant):
         directory = stack.enter_context(tempfile.TemporaryDirectory())
-        upstream, _ = stack.enter_context(proxy(directory, extra=["--memory"]))
+        upstream, _ = stack.enter_context(proxy(directory, extra=["--memory", "--allow-retire"]))
         self.relay = HTTPRelay(("127.0.0.1", 0), Relay)
         self.relay.upstream = urlsplit(upstream).netloc
         self.relay.fault = self.relay.lost = None
@@ -176,6 +179,9 @@ class World:
             self.restart()
         elif action == "restart":
             self.restart()
+        elif action == "checkpoint":
+            # The next action can restart the server while history is collected.
+            checkpoint(self.client)
         elif action == "takeover":
             previous, self.primary = self.primary, ExitStack()
             old_client, old_child = self.client, self.child
