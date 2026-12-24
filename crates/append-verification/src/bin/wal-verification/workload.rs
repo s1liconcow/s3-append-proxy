@@ -101,8 +101,10 @@ impl Workload {
         // Cover fault families evenly for any contiguous range of seeds.
         let (faults, crashes) = [(0, 0), (4, 0), (0, 2), (3, 1)][(seed % 4) as usize];
         let retain = if (seed / 4).is_multiple_of(2) { 0 } else { 2 };
-        let inline_bytes = [0, 700][(seed / 8 % 2) as usize];
-        let aim = [Aim::Any, Aim::Commits, Aim::Maintenance, Aim::Reads][(seed / 16 % 4) as usize];
+        // Zero writes every block before its root. Tiny tails freeze at once, so
+        // their payloads leave the root as soon as a background copy is durable.
+        let inline_bytes = [0, 1, 100, 700][(seed / 8 % 4) as usize];
+        let aim = [Aim::Any, Aim::Commits, Aim::Maintenance, Aim::Reads][(seed / 32 % 4) as usize];
         let (a, b) = ("logs/a", "logs/b");
         let first = random.body(3, 3);
         let base = first.len() as u64;
