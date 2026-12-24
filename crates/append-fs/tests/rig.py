@@ -22,6 +22,9 @@ EAGER = ("--grant-probes", "1", "--grant-quiet-ms", "40")
 SHARDS = ("--local-state-bytes", "530000000", "--raft-shards", "8")
 MACOS = sys.platform == "darwin"
 LIBRARY = ".dylib" if MACOS else ".so"
+# System programs on macOS drop DYLD_INSERT_LIBRARIES, so use Homebrew's.
+TOOLS = sorted(str(path) for path in Path("/opt/homebrew/opt").glob("*/libexec/gnubin")) + [
+    "/opt/homebrew/opt/bash/bin"] if MACOS else []
 PREFIX = "/s3afs-test"  # Never exists locally, so a bypass cannot go unnoticed.
 
 
@@ -158,7 +161,8 @@ class Gateway:
 
     def preload_env(self):
         variable = "DYLD_INSERT_LIBRARIES" if MACOS else "LD_PRELOAD"
-        return {**os.environ, variable: str(BIN / f"libs3afs_preload{LIBRARY}"),
+        path = os.pathsep.join([*TOOLS, os.environ["PATH"]])
+        return {**os.environ, "PATH": path, variable: str(BIN / f"libs3afs_preload{LIBRARY}"),
                 "S3AFS_ROOT": PREFIX, "S3AFS_SOCKET": str(self.socket)}
 
     def nfs_mount(self):

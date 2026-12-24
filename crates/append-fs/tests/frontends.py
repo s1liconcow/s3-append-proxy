@@ -10,6 +10,7 @@ import errno
 import hashlib
 import os
 import select
+import shutil
 import stat
 import subprocess
 import sys
@@ -119,7 +120,8 @@ def appends(gateways, name="log"):
 
 
 def bash(script, env=None):
-    result = subprocess.run(["bash", "-euo", "pipefail", "-c", script], env=env, text=True,
+    shell = shutil.which("bash", path=env and env["PATH"])
+    result = subprocess.run([shell, "-euo", "pipefail", "-c", script], env=env, text=True,
                             capture_output=True, timeout=60)
     if result.returncode:
         raise AssertionError(f"{script}\nexited with {result.returncode}: {result.stderr}")
@@ -144,7 +146,8 @@ def programs(gateway):
             diff -r {source} {base}/out/tree
             mv {base}/out/tree {base}/moved
             rmdir {base}/out
-            sed -i 's/^/# /' {base}/moved/Cargo.toml
+            sed -i.old 's/^/# /' {base}/moved/Cargo.toml
+            rm {base}/moved/Cargo.toml.old
             ln -s moved/Cargo.toml {base}/link
             sed 's/^/# /' {source}/Cargo.toml | cmp - {base}/link
             cat {base}/link >> {base}/copy
@@ -160,7 +163,9 @@ def programs(gateway):
 
 
 PRELOADED = r"""
-import ctypes, errno, fcntl, mmap, os, sqlite3, subprocess, sys, tempfile
+import ctypes, errno, fcntl, mmap, os, shutil, sqlite3, subprocess, sys, tempfile
+macos = sys.platform == 'darwin'
+shell = shutil.which('bash')
 root = os.environ['S3AFS_ROOT']
 os.mkdir(root + '/w'); os.chdir(root + '/w')
 assert os.getcwd() == root + '/w'
@@ -184,7 +189,7 @@ with open(root + '/w/text') as file:
         raise AssertionError('shared mapping')
 # Output of children, from their working directory, through a shared description.
 with open('out', 'w') as out:
-    subprocess.run('pwd; ls; cat < text | wc -l; echo end >&2', shell=True, stdout=out, stderr=out, check=True)
+    subprocess.run('pwd; ls; cat < text | wc -l; echo end >&2', shell=True, executable=shell, stdout=out, stderr=out, check=True)
     subprocess.run([sys.executable, '-c', 'print("python")'], stdout=out, check=True)
 assert open('out').read() == f'{root}/w\nout\ntext\n50000\nend\npython\n', open('out').read()
 pid = os.fork()
@@ -207,10 +212,19 @@ with tempfile.NamedTemporaryFile(dir='.') as file:
 descriptor = os.open('text', os.O_RDWR)
 raw = ctypes.CDLL(None, use_errno=True).syscall
 buffer = ctypes.create_string_buffer(10)
-assert raw(ctypes.c_long(0), descriptor, buffer, 10) == -1 and ctypes.get_errno() == errno.EAGAIN
-assert raw(ctypes.c_long(1), descriptor, buffer, 10) == -1 and ctypes.get_errno() == errno.EBADF
-# openat2 confines a path below its directory. GNU tar relies on this.
+SYS_read, SYS_write = map(ctypes.c_long, (3, 4) if macos else (0, 1))
+assert raw(SYS_read, descriptor, buffer, 10) == -1 and ctypes.get_errno() == errno.EAGAIN
+assert raw(SYS_write, descriptor, buffer, 10) == -1 and ctypes.get_errno() == errno.EBADF
+# Some paths are confined below a directory. GNU tar relies on this.
 def beneath(path, resolve=8):
+    if macos:
+        O_RESOLVE_BENEATH, O_NOFOLLOW_ANY, ENOTCAPABLE = 0x1000, 0x20000000, 107
+        flags = {8: O_RESOLVE_BENEATH, 4: O_NOFOLLOW_ANY, 0: 0}[resolve]
+        try:
+            os.close(os.open(path, flags, dir_fd=here))
+        except OSError as error:
+            return 'EXDEV' if error.errno == ENOTCAPABLE else errno.errorcode[error.errno]
+        return 'opened'
     how = (ctypes.c_uint64 * 3)(os.O_RDONLY, 0, resolve)
     result = raw(ctypes.c_long(437), here, path, how, ctypes.c_size_t(24))
     if result < 0:
@@ -222,7 +236,8 @@ os.symlink('/etc/passwd', 'sub/out')
 with open('sub/text', 'w'): pass
 here = os.open('sub', os.O_RDONLY)
 paths = b'text', b'same', b'../sub/text', b'up', b'out', b'/etc/passwd'
-assert [beneath(path) for path in paths] == ['opened'] * 2 + ['EXDEV'] * 4
+found = [beneath(path) for path in paths]
+assert found == ['opened'] * 2 + ['EXDEV'] * 4, found
 assert beneath(b'same', 4) == 'ELOOP' and beneath(b'up', 0) == beneath(b'out', 0) == 'opened'
 os.close(here)
 copy = os.dup(descriptor); os.close(descriptor)

@@ -4,6 +4,8 @@
 // same time. And reassignment can be optimized by compiler.
 #![allow(clippy::field_reassign_with_default)]
 
+#![allow(warnings, clippy::all)]
+
 mod confchange;
 mod confstate;
 

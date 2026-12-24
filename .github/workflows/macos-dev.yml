@@ -6,15 +6,6 @@ concurrency:
 permissions:
   contents: read
 jobs:
-  interpose:
-    strategy:
-      matrix:
-        os: [macos-26]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - run: bash scripts/interpose-probe.sh
   probe:
     strategy:
       fail-fast: false
@@ -32,5 +23,6 @@ jobs:
             target
           key: dev-${{ matrix.os }}-${{ github.sha }}
           restore-keys: dev-${{ matrix.os }}-
-      - run: cargo build --release --locked -p append-proxy -p append-fs -p append-fs-client
+      - run: cargo build --release --locked -p append-proxy -p append-fs -p append-fs-client -p append-fs-preload
+      - run: HOMEBREW_NO_AUTO_UPDATE=1 brew install bash coreutils gnu-tar gnu-sed findutils diffutils
       - run: bash scripts/macos-dev.sh
