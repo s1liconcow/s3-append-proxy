@@ -197,16 +197,25 @@ def automatic(upstream):
     """Growth alone bounds the replay of a small dataset with a long history."""
     options = ("--auto-aof-rewrite-min-size", "256kb")
     with server(endpoint=upstream, name="automatic", extra=options) as (path, _), Client(path) as c:
-        for i in range(120):
-            assert c.call("SET", "key", noise(i, 50_000)) == "OK"
-        wait_for(lambda: info(c)["aof_rewrite_in_progress"] == "0", "checkpoint did not finish")
-        state = info(c)
-        assert int(state["aof_rewrites"]) >= 2 and state["aof_last_bgrewrite_status"] == "ok", state
+        for batch in range(2):
+            before = int(info(c)["aof_rewrites"])
+            for i in range(60):
+                assert c.call("SET", "key", noise(60 * batch + i, 50_000)) == "OK"
+
+            def settled():
+                # The server checks its thresholds ten times a second, so a fast
+                # host can finish the whole batch before the first checkpoint.
+                state = info(c)
+                return (int(state["aof_rewrites"]) > before and state["aof_rewrite_in_progress"] == "0"
+                        and int(state["aof_current_size"]) <= 256 * 1024)
+
+            wait_for(settled, "automatic checkpoints did not bound the replay")
+            assert info(c)["aof_last_bgrewrite_status"] == "ok"
     with server(endpoint=upstream, name="automatic", extra=("--auto-aof-rewrite-percentage", "0")) as (path, _), \
             Client(path) as c:
         assert c.call("GET", "key") == noise(119, 50_000)
         size = int(info(c)["aof_current_size"])
-        assert size < 3_000_000, f"replayed {size} of about 6000000 bytes"
+        assert size <= 256 * 1024, f"replayed {size} of about 6000000 bytes"
 
 
 def without_cleanup():
