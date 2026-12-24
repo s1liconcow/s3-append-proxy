@@ -27,13 +27,13 @@ use std::{
     fs::{self, OpenOptions},
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Weak,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex, Weak,
     },
     time::Duration,
 };
 use tokio::{
-    sync::{mpsc, oneshot, Mutex, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore},
     time::{interval, sleep, timeout, MissedTickBehavior},
 };
 
@@ -41,6 +41,10 @@ const TICK: Duration = Duration::from_millis(100);
 const IDLE_DRAIN: Duration = Duration::from_millis(150);
 const RPC_DEADLINE: Duration = Duration::from_secs(5);
 const PEER_ROUTE: &str = "/_raft/message/{group}";
+/// Larger appends would keep a thread that serves connections for too long.
+const MAX_DIRECT_BYTES: usize = 64 * 1024;
+/// Payload that may join one Raft round, unless a single append is larger.
+const MAX_ROUND_BYTES: usize = 1024 * 1024;
 const IDENTITY_HEADER: &str = "x-append-cluster";
 
 pub struct TierConfig {
@@ -79,21 +83,65 @@ struct Outbound {
     message: Message,
 }
 
+impl Event {
+    /// Bytes to replicate.
+    fn weight(&self) -> usize {
+        match self {
+            Event::Write(Command::Append { payload, .. }, _) => payload.len(),
+            _ => 0,
+        }
+    }
+
+    /// Whether to handle this on the thread that asks. Without a disk that
+    /// costs less than waking another thread and being woken by it.
+    fn brief(&self) -> bool {
+        self.weight() <= MAX_DIRECT_BYTES && !matches!(self, Event::Drain(..))
+    }
+}
+
 struct Group {
     events: mpsc::Sender<Event>,
+    /// Events sent to the group's thread and not yet handled.
+    queued: Arc<AtomicUsize>,
+    /// Set if the shard is in memory, and nothing it does waits for a disk.
+    direct: Option<Arc<Mutex<Option<Shard>>>>,
     leader: Arc<AtomicU64>,
 }
 
 impl Group {
+    /// Handle an event here if the shard is free, or else on its thread.
+    fn submit(&self, event: Event) -> Result<(), ProxyError> {
+        if let Some(direct) = self.direct.as_ref().filter(|_| event.brief()) {
+            // Events that already wait go first.
+            if self.queued.load(Ordering::SeqCst) == 0 {
+                if let Ok(mut shard) = direct.try_lock() {
+                    advance(&mut shard, [event]);
+                    return Ok(());
+                }
+            }
+        }
+        self.queued.fetch_add(1, Ordering::SeqCst);
+        self.events.try_send(event).map_err(|_| {
+            self.queued.fetch_sub(1, Ordering::SeqCst);
+            ProxyError::Unavailable
+        })
+    }
+
+    /// Queue an event for the group's thread, waiting for room.
+    async fn report(&self, event: Event) {
+        self.queued.fetch_add(1, Ordering::SeqCst);
+        if self.events.send(event).await.is_err() {
+            self.queued.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
     async fn ask<T>(
         &self,
         duration: Duration,
         event: impl FnOnce(Answer<T>) -> Event,
     ) -> Result<T, ProxyError> {
         let (reply, response) = oneshot::channel();
-        self.events
-            .try_send(event(reply))
-            .map_err(|_| ProxyError::Unavailable)?;
+        self.submit(event(reply))?;
         timeout(duration, response)
             .await
             .map_err(|_| ProxyError::Unavailable)?
@@ -254,6 +302,9 @@ impl Tier {
             let (events, queue) = mpsc::channel(128);
             let leader = Arc::new(AtomicU64::new(0));
             let metrics = leader.clone();
+            let queued = Arc::new(AtomicUsize::new(0));
+            let waiting = queued.clone();
+            let in_memory = path.is_none();
             let outbound = outbound.clone();
             let (started, wait) = oneshot::channel();
             std::thread::Builder::new()
@@ -263,28 +314,40 @@ impl Tier {
                     let replica =
                         Store::open(path.as_deref(), voters.clone(), limits.clone(), &identity)
                             .and_then(|store| Replica::new(node_id, store, &limits));
-                    match replica {
-                        Ok(replica) => {
-                            let _ = started.send(Ok(()));
-                            if let Err(error) = run_group(
-                                replica,
-                                group,
-                                voters.len() == 1,
-                                queue,
-                                &outbound,
-                                &metrics,
-                            ) {
-                                tracing::error!(group, %error, "Raft group stopped");
-                            }
-                            metrics.store(0, Ordering::Relaxed);
+                    let shard = replica.and_then(|replica| {
+                        let mut shard = Shard {
+                            replica,
+                            group,
+                            writes: BTreeMap::new(),
+                            reads: BTreeMap::new(),
+                            ticket: 0,
+                            network: outbound,
+                            leader: metrics,
+                        };
+                        if voters.len() == 1 {
+                            shard.replica.campaign()?;
                         }
+                        shard.settle()?;
+                        Ok(shard)
+                    });
+                    let shard = match shard {
+                        Ok(shard) => shard,
                         Err(error) => {
                             let _ = started.send(Err(error));
+                            return;
                         }
-                    }
+                    };
+                    let shard = Arc::new(Mutex::new(Some(shard)));
+                    let _ = started.send(Ok(in_memory.then(|| shard.clone())));
+                    run_group(&shard, queue, &waiting);
                 })?;
-            wait.await??;
-            groups.push(Arc::new(Group { events, leader }));
+            let direct = wait.await??;
+            groups.push(Arc::new(Group {
+                events,
+                queued,
+                direct,
+                leader,
+            }));
         }
         let tier = Arc::new(Self {
             config,
@@ -466,7 +529,9 @@ impl Tier {
         let archive = self.archive.clone();
         let wal = self.wal.clone();
         let selection = crate::parse_range(range, manifest.length)?;
-        let archived_snapshot = Arc::new(Mutex::new(None::<(u64, Vec<append_core::Entry>)>));
+        let archived_snapshot = Arc::new(tokio::sync::Mutex::new(
+            None::<(u64, Vec<append_core::Entry>)>,
+        ));
         let io_timeout = self.config.io_timeout;
         read_entries(
             manifest.length,
@@ -659,90 +724,95 @@ impl Tier {
 type WriteReplies = BTreeMap<Position, Answer<Option<AppendReply>>>;
 type ReadReplies = BTreeMap<u64, (String, Answer<Arc<Record>>)>;
 
-fn run_group(
-    mut replica: Replica,
+/// A replica and the requests that wait for it.
+struct Shard {
+    replica: Replica,
     group: usize,
-    standalone: bool,
-    mut events: mpsc::Receiver<Event>,
-    network: &mpsc::Sender<Outbound>,
-    leader: &AtomicU64,
-) -> Result<()> {
-    let mut writes = WriteReplies::new();
-    let mut reads = ReadReplies::new();
-    let mut ticket = 0u64;
-    if standalone {
-        replica.campaign()?;
+    writes: WriteReplies,
+    reads: ReadReplies,
+    ticket: u64,
+    network: mpsc::Sender<Outbound>,
+    leader: Arc<AtomicU64>,
+}
+
+/// Handle events in one Raft round. A failure stops the shard for good.
+fn advance(shard: &mut Option<Shard>, events: impl IntoIterator<Item = Event>) {
+    let Some(running) = shard else { return };
+    let result = events
+        .into_iter()
+        .try_for_each(|event| running.accept(event))
+        .and_then(|()| running.settle());
+    if let Err(error) = result {
+        tracing::error!(group = running.group, %error, "Raft group stopped");
+        running.leader.store(0, Ordering::Relaxed);
+        *shard = None;
     }
-    loop {
-        let output = replica.poll()?;
-        leader.store(replica.leader(), Ordering::Relaxed);
-        for message in output.messages {
-            let to = message.to;
-            let snapshot = message.get_msg_type() == MessageType::MsgSnapshot;
-            if network.try_send(Outbound { group, message }).is_err() {
-                replica.transport_result(to, snapshot, false);
-            }
+}
+
+fn run_group(
+    shard: &Mutex<Option<Shard>>,
+    mut events: mpsc::Receiver<Event>,
+    queued: &AtomicUsize,
+) {
+    while let Some(event) = events.blocking_recv() {
+        let Ok(mut shard) = shard.lock() else { return };
+        // One round, and so one sync, covers all that arrived during the last.
+        let mut weight = event.weight();
+        let mut batch = vec![event];
+        while weight < MAX_ROUND_BYTES {
+            let Ok(event) = events.try_recv() else { break };
+            weight += event.weight();
+            batch.push(event);
         }
-        for (position, result) in output.writes {
-            if let Some(reply) = writes.remove(&position) {
-                let _ = reply.send(result);
-            }
+        queued.fetch_sub(batch.len(), Ordering::SeqCst);
+        advance(&mut shard, batch);
+        if shard.is_none() {
+            return;
         }
-        for ticket in output.reads {
-            if let Some((key, reply)) = reads.remove(&ticket) {
-                let record = match replica.store.record(&key)? {
-                    Some(r) if r.manifest.generation == 0 => Err(ProxyError::Retired),
-                    other => other.ok_or(ProxyError::NotFound),
-                };
-                let _ = reply.send(record);
-            }
-        }
-        if !replica.is_leader() {
-            writes.clear();
-            reads.clear();
-            replica.discard_reads();
-        } else {
-            writes.retain(|_, reply| !reply.is_closed());
-            reads.retain(|_, (_, reply)| !reply.is_closed());
-        }
-        match events.blocking_recv() {
-            None => return Ok(()),
-            Some(Event::Tick) => replica.tick(),
-            Some(Event::Peer(message)) => {
+    }
+}
+
+impl Shard {
+    fn accept(&mut self, event: Event) -> Result<()> {
+        let replica = &mut self.replica;
+        match event {
+            Event::Tick => replica.tick(),
+            Event::Peer(message) => {
                 if let Err(error) = replica.step(message) {
-                    tracing::debug!(group, %error, "Raft discarded a peer message");
+                    tracing::debug!(group = self.group, %error, "Raft discarded a peer message");
                 }
             }
-            Some(Event::Transport {
+            Event::Transport {
                 to,
                 snapshot,
                 delivered,
-            }) => replica.transport_result(to, snapshot, delivered),
-            Some(Event::Write(command, reply)) => match replica.propose(command)? {
+            } => replica.transport_result(to, snapshot, delivered),
+            Event::Write(command, reply) => match replica.propose(command)? {
                 Some(position) => {
-                    writes.insert(position, reply);
+                    self.writes.insert(position, reply);
                 }
                 None => {
                     let _ = reply.send(Err(ProxyError::Unavailable));
                 }
             },
-            Some(Event::Read(key, reply)) => {
-                ticket = ticket
+            Event::Read(key, reply) => {
+                self.ticket = self
+                    .ticket
                     .checked_add(1)
                     .ok_or_else(|| anyhow!("read ticket exhausted"))?;
-                if replica.begin_read(ticket) {
-                    reads.insert(ticket, (key, reply));
+                if replica.begin_read(self.ticket) {
+                    self.reads.insert(self.ticket, (key, reply));
                 } else {
                     let _ = reply.send(Err(ProxyError::Unavailable));
                 }
             }
-            Some(Event::Contains(key, reply)) => {
+            Event::Contains(key, reply) => {
                 let _ = reply.send(Ok(replica.store.contains(&key)?));
             }
-            Some(Event::Payload(key, generation, reply)) => {
+            Event::Payload(key, generation, reply) => {
                 let _ = reply.send(Ok(replica.store.pending(&key, generation)?));
             }
-            Some(Event::Drain(after, max_bytes, max_records, reply)) => {
+            Event::Drain(after, max_bytes, max_records, reply) => {
                 let next = if replica.is_leader() {
                     replica
                         .store
@@ -753,6 +823,45 @@ fn run_group(
                 let _ = reply.send(Ok(next));
             }
         }
+        Ok(())
+    }
+
+    /// Complete what Raft has ready, and answer the requests it completes.
+    fn settle(&mut self) -> Result<()> {
+        let replica = &mut self.replica;
+        let output = replica.poll()?;
+        self.leader.store(replica.leader(), Ordering::Relaxed);
+        for message in output.messages {
+            let to = message.to;
+            let snapshot = message.get_msg_type() == MessageType::MsgSnapshot;
+            let group = self.group;
+            if self.network.try_send(Outbound { group, message }).is_err() {
+                replica.transport_result(to, snapshot, false);
+            }
+        }
+        for (position, result) in output.writes {
+            if let Some(reply) = self.writes.remove(&position) {
+                let _ = reply.send(result);
+            }
+        }
+        for ticket in output.reads {
+            if let Some((key, reply)) = self.reads.remove(&ticket) {
+                let record = match replica.store.record(&key)? {
+                    Some(r) if r.manifest.generation == 0 => Err(ProxyError::Retired),
+                    other => other.ok_or(ProxyError::NotFound),
+                };
+                let _ = reply.send(record);
+            }
+        }
+        if !replica.is_leader() {
+            self.writes.clear();
+            self.reads.clear();
+            replica.discard_reads();
+        } else {
+            self.writes.retain(|_, reply| !reply.is_closed());
+            self.reads.retain(|_, (_, reply)| !reply.is_closed());
+        }
+        Ok(())
     }
 }
 
@@ -763,7 +872,7 @@ async fn tick(tier: Weak<Tier>) {
         clock.tick().await;
         let Some(tier) = tier.upgrade() else { return };
         for group in &tier.groups {
-            let _ = group.events.try_send(Event::Tick);
+            let _ = group.submit(Event::Tick);
         }
     }
 }
@@ -791,10 +900,7 @@ async fn receive_message(
     if msg.to != tier.node_id || msg.from == tier.node_id || !tier.peers.contains_key(&msg.from) {
         return Err(ProxyError::Unauthorized);
     }
-    group
-        .events
-        .try_send(Event::Peer(msg))
-        .map_err(|_| ProxyError::Unavailable)?;
+    group.submit(Event::Peer(msg))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -811,10 +917,10 @@ async fn send_messages(tier: Weak<Tier>, mut receive: mpsc::Receiver<Outbound>) 
         let Some(token) = tier.peer_token.as_ref() else {
             continue;
         };
-        let events = tier.groups[group].events.clone();
+        let replica = tier.groups[group].clone();
         let Ok(permit) = permits.clone().try_acquire_owned() else {
-            let _ = events
-                .send(Event::Transport {
+            replica
+                .report(Event::Transport {
                     to,
                     snapshot,
                     delivered: false,
@@ -839,8 +945,8 @@ async fn send_messages(tier: Weak<Tier>, mut receive: mpsc::Receiver<Outbound>) 
                 Err(_) => false,
             };
             if snapshot || !delivered {
-                let _ = events
-                    .send(Event::Transport {
+                replica
+                    .report(Event::Transport {
                         to,
                         snapshot,
                         delivered,
