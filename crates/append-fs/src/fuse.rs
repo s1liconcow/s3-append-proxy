@@ -1,4 +1,5 @@
-//! FUSE frontend. The kernel checks permissions against fresh attributes.
+//! FUSE frontend. Linux checks permissions against fresh attributes. macOS
+//! leaves that to the filesystem.
 
 use crate::{
     lend::Recall,
@@ -41,6 +42,7 @@ use tokio::{
 };
 
 const MAX_WRITE: u32 = 1024 * 1024;
+const MACOS: bool = cfg!(target_os = "macos");
 /// Copying this much takes long enough to let another thread serve meanwhile.
 const LARGE: usize = 256 * 1024;
 
@@ -146,6 +148,9 @@ impl Drop for Mount {
 /// Whether recalling attributes also stops a reply that is on its way. That
 /// came between Linux 5.4 and 5.10.
 fn recalls_replies() -> bool {
+    if MACOS {
+        return false;
+    }
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
     let mut parts = release.split(|c: char| !c.is_ascii_digit());
     let mut part = || parts.next()?.parse::<u32>().ok();
@@ -177,24 +182,18 @@ impl Mount {
         allow_other: bool,
         ended: mpsc::Sender<()>,
     ) -> io::Result<fuser::BackgroundSession> {
+        let ttl = fs.volume.options.max_staleness;
         let mut config = Config::default();
-        config.mount_options = vec![
-            MountOption::FSName(fs.volume.name.clone()),
-            MountOption::Subtype("s3afs".into()),
-            MountOption::DefaultPermissions,
-            MountOption::NoAtime,
-            MountOption::NoDev,
-            MountOption::NoSuid,
-        ];
+        config.mount_options = Self::options(&fs.volume.name, ttl);
         if allow_other {
             config.acl = SessionACL::All;
         }
         let threads = std::thread::available_parallelism()?.get().clamp(2, 8);
         config.n_threads = Some(threads);
         let readers = Arc::new(Readers::new(threads));
-        config.clone_fd = true;
+        config.clone_fd = !MACOS;
         let mount = Self {
-            ttl: fs.volume.options.max_staleness,
+            ttl,
             fs,
             runtime: runtime::Handle::current(),
             readers: readers.clone(),
@@ -205,18 +204,58 @@ impl Mount {
         };
         let volume = mount.fs.volume.clone();
         let session = Session::new(mount, path, &config)?;
-        readers.watch(session.as_fd().try_clone_to_owned()?);
+        // macOS has no descriptor for a mount.
+        if !MACOS {
+            readers.watch(session.as_fd().try_clone_to_owned()?);
+        }
         if recalls_replies() {
             volume.connect_kernel(Some(recall(session.as_fd().try_clone_to_owned()?)));
         }
         session.spawn()
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn options(name: &str, _ttl: Duration) -> Vec<MountOption> {
+        vec![
+            MountOption::FSName(name.into()),
+            MountOption::Subtype("s3afs".into()),
+            MountOption::DefaultPermissions,
+            MountOption::NoAtime,
+            MountOption::NoDev,
+            MountOption::NoSuid,
+        ]
+    }
+
+    #[cfg(target_os = "macos")]
+    fn options(name: &str, ttl: Duration) -> Vec<MountOption> {
+        let mut options = vec![
+            MountOption::FSName(name.into()),
+            MountOption::NoAtime,
+            MountOption::NoDev,
+            MountOption::NoSuid,
+        ];
+        if cfg!(feature = "system-mount") {
+            // The NFS client counts whole seconds.
+            let seconds = ttl.as_secs();
+            options.push(MountOption::CUSTOM(format!("actimeo={seconds}")));
+            options.push(MountOption::AutoUnmount);
+        } else {
+            options.push(MountOption::CUSTOM(format!("volname={name}")));
+        }
+        options
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn cred(uid: u32, gid: u32) -> Cred {
         Cred {
             checked: true,
             ..Cred::new(uid, gid, [].into())
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn cred(uid: u32, gid: u32) -> Cred {
+        Cred::new(uid, gid, crate::macos::groups(uid, gid))
     }
 
     fn caller(request: &Request) -> Cred {
@@ -309,17 +348,27 @@ impl Mount {
 
 impl Filesystem for Mount {
     fn init(&mut self, _request: &Request, config: &mut KernelConfig) -> io::Result<()> {
-        let mut wanted = InitFlags::FUSE_POSIX_LOCKS
+        #[cfg(not(target_os = "macos"))]
+        let wanted = {
+            let mut wanted = InitFlags::FUSE_POSIX_LOCKS
+                | InitFlags::FUSE_FLOCK_LOCKS
+                | InitFlags::FUSE_ATOMIC_O_TRUNC
+                | InitFlags::FUSE_PARALLEL_DIROPS
+                // Shared mappings, which linkers and databases write through.
+                | InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP;
+            if !self.ttl.is_zero() {
+                wanted |= InitFlags::FUSE_AUTO_INVAL_DATA
+                    | InitFlags::FUSE_DO_READDIRPLUS
+                    | InitFlags::FUSE_READDIRPLUS_AUTO;
+            }
+            wanted
+        };
+        // The gateway orders changes itself, so they may come at the same time.
+        #[cfg(target_os = "macos")]
+        let wanted = InitFlags::FUSE_POSIX_LOCKS
             | InitFlags::FUSE_FLOCK_LOCKS
             | InitFlags::FUSE_ATOMIC_O_TRUNC
-            | InitFlags::FUSE_PARALLEL_DIROPS
-            // Shared mappings, which linkers and databases write through.
-            | InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP;
-        if !self.ttl.is_zero() {
-            wanted |= InitFlags::FUSE_AUTO_INVAL_DATA
-                | InitFlags::FUSE_DO_READDIRPLUS
-                | InitFlags::FUSE_READDIRPLUS_AUTO;
-        }
+            | InitFlags::FUSE_NODE_RWLOCK;
         for flag in wanted.iter() {
             if config.add_capabilities(flag).is_err() {
                 tracing::warn!("the kernel does not support {flag:?}");
@@ -368,11 +417,14 @@ impl Filesystem for Mount {
         request: &Request,
         ino: INodeNo,
         changes: SetAttr,
-        _fh: Option<FileHandle>,
+        fh: Option<FileHandle>,
         _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
         let (fs, ttl, cred) = (self.fs.clone(), self.ttl, Self::caller(request));
+        let opened = fh.and_then(|fh| self.handle(fh).ok());
+        // Linux has checked whether the caller may change the size.
+        let writable = !MACOS || opened.is_some_and(|handle| handle.writable());
         let set = protocol::SetAttr {
             mode: changes.mode.map(|mode| u32::from(mode.bits()) & 0o7777),
             uid: changes.uid,
@@ -382,7 +434,7 @@ impl Filesystem for Mount {
             mtime: changes.mtime.map(set_time),
         };
         self.run(async move {
-            match fs.setattr(&cred, ino.0, set, true, None).await {
+            match fs.setattr(&cred, ino.0, set, writable, None).await {
                 Ok(attr) => reply.attr(&ttl, &file_attr(&attr)),
                 Err(code) => reply.error(error(code)),
             }
@@ -487,7 +539,11 @@ impl Filesystem for Mount {
         _owner: Option<Owner>,
         reply: ReplyEmpty,
     ) {
-        if !(flags - RenameFlags::RENAME_NOREPLACE).is_empty() {
+        #[cfg(not(target_os = "macos"))]
+        let supported = RenameFlags::RENAME_NOREPLACE;
+        #[cfg(target_os = "macos")]
+        let supported = RenameFlags::RENAME_EXCL;
+        if !(flags - supported).is_empty() {
             return reply.error(Errno::EINVAL);
         }
         let noreplace = !flags.is_empty();
@@ -820,8 +876,16 @@ impl Filesystem for Mount {
         });
     }
 
-    fn access(&self, _request: &Request, _ino: INodeNo, _mask: AccessFlags, reply: ReplyEmpty) {
-        reply.ok();
+    fn access(&self, request: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
+        if !MACOS {
+            return reply.ok();
+        }
+        let (fs, cred) = (self.fs.clone(), Self::caller(request));
+        let mask = mask.bits() as u32 & (ops::READ | ops::WRITE | ops::EXEC);
+        self.done(
+            reply,
+            async move { cred.check(&fs.getattr(ino.0).await?, mask) },
+        );
     }
 
     fn getlk(

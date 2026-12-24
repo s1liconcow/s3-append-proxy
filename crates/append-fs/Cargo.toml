@@ -10,6 +10,12 @@ license.workspace = true
 name = "s3afs"
 path = "src/main.rs"
 
+[features]
+default = ["system-mount"]
+# Mount through the NFS client of macOS. Without this, mounting on macOS needs
+# macFUSE. Other systems are not affected.
+system-mount = ["fuser/experimental-macos-nfs"]
+
 [dependencies]
 anyhow.workspace = true
 append-fs-client = { path = "../append-fs-client" }

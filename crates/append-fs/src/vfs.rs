@@ -741,7 +741,7 @@ impl Handle {
             Kind::Symlink => return fail(libc::ELOOP),
             _ => {}
         }
-        if flags & libc::O_PATH != 0 {
+        if flags & s3afs::sys::O_PATH != 0 {
             return Ok(());
         }
         cred.check(&self.attr, mask)
@@ -759,11 +759,11 @@ impl Handle {
     }
 
     pub fn readable(&self) -> bool {
-        self.access() & libc::O_ACCMODE != libc::O_WRONLY && self.access() & libc::O_PATH == 0
+        self.access() & libc::O_ACCMODE != libc::O_WRONLY && self.access() & s3afs::sys::O_PATH == 0
     }
 
     pub fn writable(&self) -> bool {
-        self.access() & libc::O_ACCMODE != libc::O_RDONLY && self.access() & libc::O_PATH == 0
+        self.access() & libc::O_ACCMODE != libc::O_RDONLY && self.access() & s3afs::sys::O_PATH == 0
     }
 
     pub async fn read(&self, offset: u64, len: usize) -> Res<Bytes> {

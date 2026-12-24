@@ -259,6 +259,9 @@ async fn embed(options: &[String]) -> Result<(Embedded, AppendClient)> {
 }
 
 async fn run(serve: Serve) -> Result<()> {
+    if let Err(error) = s3afs::sys::raise_file_limit() {
+        tracing::warn!("could not raise the limit on open files: {error}");
+    }
     ensure!(
         serve.mount.is_some()
             || serve.socket.is_some()

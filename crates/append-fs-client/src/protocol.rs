@@ -12,6 +12,14 @@ pub const MAX_IO: usize = 8 * 1024 * 1024;
 /// The largest encoded head. A directory page or path always fits.
 pub const MAX_HEAD: usize = 1024 * 1024;
 
+/// The `RESOLVE_` flags of Linux's `openat2`, which macOS lacks.
+pub mod resolve {
+    pub const NO_XDEV: u64 = 0x01;
+    pub const NO_MAGICLINKS: u64 = 0x02;
+    pub const NO_SYMLINKS: u64 = 0x04;
+    pub const BENEATH: u64 = 0x08;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
 #[cbor(index_only)]
 pub enum Kind {
@@ -25,11 +33,12 @@ pub enum Kind {
 
 impl Kind {
     /// The `S_IFMT` bits of `st_mode`.
+    #[allow(clippy::unnecessary_cast)]
     pub fn format(self) -> u32 {
         match self {
-            Kind::File => libc::S_IFREG,
-            Kind::Dir => libc::S_IFDIR,
-            Kind::Symlink => libc::S_IFLNK,
+            Kind::File => libc::S_IFREG as u32,
+            Kind::Dir => libc::S_IFDIR as u32,
+            Kind::Symlink => libc::S_IFLNK as u32,
         }
     }
 

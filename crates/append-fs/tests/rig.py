@@ -1,5 +1,6 @@
 """Starts a proxy and gateways, and offers one interface to every access method."""
 import ctypes
+import errno
 import http.client
 import json
 import os
@@ -19,6 +20,8 @@ BIN = Path(os.environ.get("S3AFS_TEST_BIN", ROOT / "target/release"))
 # Take read grants at the first chance.
 EAGER = ("--grant-probes", "1", "--grant-quiet-ms", "40")
 SHARDS = ("--local-state-bytes", "530000000", "--raft-shards", "8")
+MACOS = sys.platform == "darwin"
+LIBRARY = ".dylib" if MACOS else ".so"
 PREFIX = "/s3afs-test"  # Never exists locally, so a bypass cannot go unnoticed.
 
 
@@ -34,6 +37,12 @@ def storage(rustfs):
         yield (("--endpoint", endpoint, "--bucket", BUCKET, "--prefix", "filesystem",
                 "--region", REGION, "--allow-http"),
                {"AWS_ACCESS_KEY_ID": ACCESS_KEY, "AWS_SECRET_ACCESS_KEY": SECRET_KEY})
+
+
+def unmount(path):
+    """Unmount even if the gateway behind the mount is gone."""
+    how = "-f" if MACOS else "-l"
+    return subprocess.run(["umount", how, str(path)], stderr=subprocess.DEVNULL).returncode == 0
 
 
 def free_port():
@@ -103,7 +112,7 @@ class Rig:
 
     def __exit__(self, kind, *_):
         for path in reversed(self.mounts):
-            subprocess.run(["umount", "-l", path], stderr=subprocess.DEVNULL)
+            unmount(path)
         for child in reversed(self.children):
             if child.poll() is None:
                 child.terminate()
@@ -145,18 +154,20 @@ class Gateway:
         self.child.kill()
         self.child.wait()
         if str(self.mount) in self.rig.mounts:
-            subprocess.run(["umount", "-l", str(self.mount)], check=False)
+            unmount(self.mount)
 
     def preload_env(self):
-        return {**os.environ, "LD_PRELOAD": str(BIN / "libs3afs_preload.so"),
+        variable = "DYLD_INSERT_LIBRARIES" if MACOS else "LD_PRELOAD"
+        return {**os.environ, variable: str(BIN / f"libs3afs_preload{LIBRARY}"),
                 "S3AFS_ROOT": PREFIX, "S3AFS_SOCKET": str(self.socket)}
 
     def nfs_mount(self):
         """Mount with the kernel's client if this machine has one."""
         path = self.rig.directory / f"{self.mount.name}-nfs"
         path.mkdir(exist_ok=True)
-        options = (f"vers=3,tcp,nolock,noac,lookupcache=none,hard,port={self.nfs},"
-                   f"mountport={self.nfs},mountproto=tcp")
+        options = f"vers=3,tcp,noac,hard,port={self.nfs},mountport={self.nfs},"
+        options += ("locallocks,nonegnamecache,rsize=1048576,wsize=1048576,nobrowse" if MACOS
+                    else "nolock,lookupcache=none,mountproto=tcp")
         result = subprocess.run(["mount", "-t", "nfs", "-o", options, "127.0.0.1:/", path],
                                 capture_output=True, text=True)
         if result.returncode:
@@ -259,6 +270,8 @@ class Http:
         data = response.read()
         if response.status >= 400:
             code = json.loads(data).get("errno", 5) if data else 5
+            # The API uses the numbers of Linux.
+            code = {39: errno.ENOTEMPTY, 40: errno.ELOOP, 116: errno.ESTALE}.get(code, code)
             raise OSError(code, data.decode(), path)
         return data
 
@@ -330,7 +343,7 @@ class Entry(ctypes.Structure):
 
 class CApi:
     def __init__(self, path):
-        self.lib = ctypes.CDLL(BIN / "libs3afs.so")
+        self.lib = ctypes.CDLL(BIN / f"libs3afs{LIBRARY}")
         for name in ("pread", "pwrite", "readdir"):
             getattr(self.lib, f"s3afs_{name}").restype = ctypes.c_int64
         self.client = ctypes.c_void_p()
@@ -372,6 +385,9 @@ class CApi:
         # Offsets of st_nlink, st_mode and st_size differ between architectures.
         buffer = ctypes.create_string_buffer(256)
         self.call("lstat", path, buffer)
+        if MACOS:
+            mode, nlink = struct.unpack_from("HH", buffer, 4)
+            return mode, struct.unpack_from("q", buffer, 96)[0], nlink
         if os.uname().machine == "x86_64":
             nlink, mode = struct.unpack_from("QI", buffer, 16)
         else:

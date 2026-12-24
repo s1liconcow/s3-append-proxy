@@ -1,9 +1,12 @@
 //! Blocking, thread-safe client for a gateway's Unix socket.
 //!
-//! Socket I/O uses raw system calls. The preload library links this module and
-//! interposes `read`, `write` and `close`, so calling those would recurse.
+//! Socket I/O goes through `sys`. The preload library links this module and
+//! interposes `read`, `write` and `close`, so calling those could recurse.
 
-use crate::protocol::{head, lengths, Request, Response, VERSION};
+use crate::{
+    protocol::{head, lengths, Request, Response, VERSION},
+    sys,
+};
 use std::{
     mem,
     os::fd::RawFd,
@@ -14,31 +17,17 @@ use std::{
     },
 };
 
-/// A Linux errno.
+/// An errno of this system.
 pub type Errno = i32;
 
 const IDLE: usize = 16;
-/// Socket descriptors start here to stay clear of the numbers shells and
-/// daemons reuse.
-pub const FLOOR: i32 = 700;
-
-fn errno() -> Errno {
-    std::io::Error::last_os_error()
-        .raw_os_error()
-        .unwrap_or(libc::EIO)
-}
-
-fn syscall(result: libc::c_long) -> Result<usize, Errno> {
-    if result < 0 {
-        Err(errno())
-    } else {
-        Ok(result as usize)
-    }
+fn result(count: isize) -> Result<usize, Errno> {
+    usize::try_from(count).map_err(|_| sys::last_error())
 }
 
 /// Close a descriptor without passing through an interposed `close`.
 pub fn close(fd: RawFd) {
-    unsafe { libc::syscall(libc::SYS_close, fd) };
+    unsafe { sys::close(fd) };
 }
 
 struct Conn(RawFd);
@@ -60,18 +49,18 @@ impl Conn {
             *slot = *byte as _;
         }
         unsafe {
-            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            let fd = sys::stream_socket();
             if fd < 0 {
-                return Err(errno());
+                return Err(sys::last_error());
             }
             let mut conn = Conn(fd);
             let length = mem::size_of::<libc::sockaddr_un>() as u32;
             if libc::connect(fd, ptr::from_ref(&address).cast(), length) < 0 {
                 return Err(libc::EHOSTUNREACH);
             }
-            let high = libc::syscall(libc::SYS_fcntl, fd, libc::F_DUPFD_CLOEXEC, FLOOR);
+            let high = sys::fcntl(fd, libc::F_DUPFD_CLOEXEC, sys::floor() as usize);
             if high >= 0 {
-                conn = Conn(high as RawFd);
+                conn = Conn(high);
             }
             Ok(conn)
         }
@@ -86,9 +75,7 @@ impl Conn {
             let mut message: libc::msghdr = unsafe { mem::zeroed() };
             message.msg_iov = parts.as_ptr() as *mut _;
             message.msg_iovlen = 2;
-            let sent =
-                unsafe { libc::syscall(libc::SYS_sendmsg, self.0, &message, libc::MSG_NOSIGNAL) };
-            match syscall(sent) {
+            match result(unsafe { sys::sendmsg(self.0, &message) }) {
                 Ok(count) => {
                     let first = count.min(head.len());
                     head = &head[first..];
@@ -103,9 +90,8 @@ impl Conn {
 
     fn read(&self, mut into: &mut [u8]) -> Result<(), Errno> {
         while !into.is_empty() {
-            let count =
-                unsafe { libc::syscall(libc::SYS_read, self.0, into.as_mut_ptr(), into.len()) };
-            match syscall(count) {
+            let count = unsafe { sys::read(self.0, into.as_mut_ptr().cast(), into.len()) };
+            match result(count) {
                 Ok(0) => return Err(libc::EPIPE),
                 Ok(count) => into = &mut into[count..],
                 Err(libc::EINTR) => {}
@@ -129,28 +115,14 @@ impl Conn {
         message.msg_control = control.as_mut_ptr().cast();
         message.msg_controllen = mem::size_of_val(&control) as _;
         let count = loop {
-            let count = unsafe {
-                libc::syscall(
-                    libc::SYS_recvmsg,
-                    self.0,
-                    &mut message,
-                    libc::MSG_CMSG_CLOEXEC,
-                )
-            };
-            match syscall(count) {
+            match result(unsafe { sys::recvmsg(self.0, &mut message) }) {
                 Ok(0) => return Err(libc::EPIPE),
                 Ok(count) => break count,
                 Err(libc::EINTR) => {}
                 Err(error) => return Err(error),
             }
         };
-        let fd = unsafe {
-            let first = libc::CMSG_FIRSTHDR(&message);
-            (!first.is_null()
-                && (*first).cmsg_level == libc::SOL_SOCKET
-                && (*first).cmsg_type == libc::SCM_RIGHTS)
-                .then(|| ptr::read_unaligned(libc::CMSG_DATA(first).cast::<RawFd>()))
-        };
+        let fd = unsafe { sys::passed(&message) };
         if let Err(error) = self.read(&mut prefix[count..]) {
             if let Some(fd) = fd {
                 close(fd);
@@ -194,7 +166,7 @@ impl Client {
 
     /// Whether this descriptor is one of the client's idle connections.
     pub fn owns(&self, fd: RawFd) -> bool {
-        fd >= FLOOR && self.lock().iter().any(|conn| conn.0 == fd)
+        fd >= sys::floor() && self.lock().iter().any(|conn| conn.0 == fd)
     }
 
     /// Close idle connections, before the caller reuses or closes a range of
@@ -278,19 +250,7 @@ fn stale(conn: &Conn) -> bool {
         revents: 0,
     };
     // An idle connection has nothing to read, so any event means it closed.
-    unsafe {
-        libc::syscall(
-            libc::SYS_ppoll,
-            &mut poll,
-            1,
-            &libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            },
-            0,
-            0,
-        ) != 0
-    }
+    unsafe { sys::poll(&mut poll) != 0 }
 }
 
 fn repeatable(request: &Request) -> bool {
@@ -312,15 +272,15 @@ fn repeatable(request: &Request) -> bool {
 }
 
 fn exchange(conn: &Conn, request: &Request, data: &[u8], into: &mut [u8]) -> Result<Reply, Errno> {
-    conn.write(&head(request, data.len()), data)?;
+    conn.write(&head(request.to_wire().as_ref(), data.len()), data)?;
     let (prefix, fd) = conn.prefix()?;
     let result = (|| {
         let (size, length) = lengths(prefix).ok_or(libc::EPROTO)?;
         let mut message = vec![0; size];
         conn.read(&mut message)?;
-        let response = minicbor::decode(&message).map_err(|_| libc::EPROTO)?;
+        let response: Response = minicbor::decode(&message).map_err(|_| libc::EPROTO)?;
         conn.read(into.get_mut(..length).ok_or(libc::EPROTO)?)?;
-        Ok((response, length))
+        Ok((response.from_wire(), length))
     })();
     match result {
         Ok((response, data)) => Ok(Reply { response, data, fd }),
