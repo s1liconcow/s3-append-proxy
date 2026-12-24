@@ -45,3 +45,10 @@ with tempfile.TemporaryDirectory() as d:
         for c in rig.children: c.kill()
 P
 python3 /tmp/probe.py 2>&1
+python3 crates/append-fs/tests/benchmark.py 2>&1 | tail -30
+if [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 27 ]; then
+  brew install --cask macfuse 2>&1 | tail -3; bash scripts/macos-fskit-dev.sh
+  cargo build --release --locked -p append-fs --no-default-features 2>&1 | tail -2
+  sed 's/"http": lambda.*$//; s/^ *"preload": lambda.*$//; s/, "nfs": lambda.*items/}.items/' /tmp/probe.py > /tmp/probe2.py
+  python3 /tmp/probe2.py 2>&1
+fi
