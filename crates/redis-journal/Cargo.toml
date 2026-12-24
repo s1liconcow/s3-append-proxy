@@ -12,6 +12,11 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 anyhow.workspace = true
 append-journal = { path = "../append-journal" }
+append-proxy = { path = "../append-proxy" }
+clap.workspace = true
 http = "1"
+libc = "0.2"
 s3-proxy-client = { path = "../s3-proxy-client" }
 tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

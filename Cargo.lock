@@ -1986,9 +1986,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "append-journal",
+ "append-proxy",
+ "clap",
  "http",
+ "libc",
  "s3-proxy-client",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

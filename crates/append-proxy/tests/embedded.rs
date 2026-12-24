@@ -133,6 +133,37 @@ async fn busy_callers_over_http_do_not_turn_away_the_process() {
     others.join_all().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_that_waits_for_the_disk_shares_it_with_others() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path().to_str().unwrap();
+    let options = ["--ssd-dir", directory, "--raft-shards", "1"];
+    let (local, http) = start(&free_address(), &options).await;
+    let write = |client: AppendClient, key: &'static str| async move {
+        for id in 0..200 {
+            let reply = client
+                .append(key, &id.to_string(), "x".into(), Some(id))
+                .await
+                .unwrap();
+            assert!(!reply.replayed);
+        }
+    };
+    let runtime = tokio::runtime::Handle::current();
+    let patient = local.clone();
+    let patient = std::thread::spawn(move || {
+        append_proxy::tier::wait_here();
+        runtime.block_on(write(patient, "patient"));
+    });
+    tokio::join!(write(http.clone(), "http"), write(local, "local"));
+    while !patient.is_finished() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    patient.join().unwrap();
+    for key in ["patient", "http", "local"] {
+        assert_eq!(http.length(key).await.unwrap(), Some(200));
+    }
+}
+
 /// Append at the end until `count` appends got through or `stop` is set.
 async fn follow(client: AppendClient, name: &str, count: usize, stop: &AtomicBool) -> usize {
     let mut end = client.length("log").await.unwrap().unwrap_or(0);
