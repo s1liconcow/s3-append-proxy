@@ -1,0 +1,25 @@
+{
+  "object_model": "An initially absent object is a sequence of nonempty records. Each record keeps its idempotency key, original body and expected-offset intent.",
+  "append": [
+    "An exact retry returns the original receipt. Reusing a key for a different body or offset conflicts. New records then check the expected offset.",
+    "A batch commits every record or none. Its records occupy consecutive generations.",
+    "A lost reply, HTTP 503 or process death leaves the outcome unknown. The records may be published later, at most once."
+  ],
+  "retention": [
+    "With a horizon of N records, a read exposes exactly the last N. Offsets and generations never reset.",
+    "An expired retry fails its offset check. A retry that shares a group commit with the trimming append may still return its original receipt."
+  ],
+  "read": [
+    "GET and HEAD observe one committed prefix within the request interval. A validator identifies one generation.",
+    "A read fails or stops early only after a storage fault or a collection by the other process."
+  ],
+  "storage": [
+    "Every root names only blocks that exist and match their digests. Its records extend all earlier roots.",
+    "An acknowledgment escapes only after the root that contains its record. Collection never removes a block the current root needs."
+  ],
+  "properties": [
+    "append.wal.linearizable",
+    "append.wal.durable",
+    "append.wal.collection_safe"
+  ]
+}

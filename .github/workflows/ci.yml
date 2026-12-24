@@ -48,6 +48,30 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 14
+  shared-wal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: cargo build --release --locked -p append-proxy -p append-verification
+      - run: python3 scripts/install-verifier.py
+      - name: Crash and fault two shared WAL processes under a controlled scheduler
+        run: python3 scripts/wal-demo.py
+      - run: python3 -m pip install aiohttp==3.14.5
+      - name: Fail over a three-voter tier while its shared archive is stalled
+        run: python3 scripts/wal_failover.py
+      - name: Retain verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shared-wal-verification-${{ github.sha }}
+          path: .verify/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
   redis:
     runs-on: ubuntu-latest
     timeout-minutes: 30
