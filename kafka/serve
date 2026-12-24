@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("name", help="Stable, unique s3-append journal name for this Kafka node")
-    p.add_argument("--endpoint", action="append", required=True, help="Append API origin; repeat for failover")
+    p.add_argument("--endpoint", action="append", default=[], help="Append API origin; repeat for failover")
     p.add_argument("--allow-http", action="store_true", help="Permit plaintext append endpoints")
     operation = p.add_mutually_exclusive_group()
     operation.add_argument("--checkpoint", action="store_true", help="Publish a compact checkpoint of a stopped node, then exit")
@@ -28,7 +28,14 @@ def main():
                    help="Parent of the private, disposable per-run Kafka data directory")
     p.add_argument("--data-dirs", type=int, default=1, help="Number of Kafka replica directories for this node")
     p.add_argument("--kafka-home", type=Path, default=os.getenv("KAFKA_HOME", ROOT / ".tools/kafka_2.13-4.4.0"))
-    args = p.parse_args()
+    p.epilog = "Options of append-proxy after -- run the append service in the gateway, in place of --endpoint."
+    options, service = sys.argv[1:], []
+    if "--" in options:
+        at = options.index("--")
+        options, service = options[:at], options[at:]
+    args = p.parse_args(options)
+    if bool(args.endpoint) == (len(service) > 1):
+        p.error("give either --endpoint or the options of an append service after --")
     format_opts = args.initial_controllers or args.no_initial_controllers or args.static_quorum
     if not args.create and (args.cluster_id or format_opts):
         p.error("cluster format options require --create")
@@ -46,7 +53,7 @@ def main():
     if args.allow_http:
         worker.append("--allow-http")
     if args.collect:
-        os.execv(sidecar, [*worker, "--collect"])
+        os.execv(sidecar, [*worker, "--collect", *service])
     if args.create:
         worker.append("--create")
     kafka = args.kafka_home.resolve()
@@ -66,7 +73,7 @@ def main():
     os.environ.setdefault("KAFKA_HEAP_OPTS", "-Xms256m -Xmx1g")
     action = "create" if args.create else "checkpoint" if args.checkpoint else "open"
     command = [runner, "io.s3append.kafka.Gateway", args.cache_dir.resolve(), args.config.resolve(strict=True),
-               str(args.data_dirs), action, args.cluster_id or "", mode, value, *worker]
+               str(args.data_dirs), action, args.cluster_id or "", mode, value, *worker, *service]
     os.execv(runner, command)
 
 

@@ -1,17 +1,30 @@
 //! Private pipe transport between one gateway JVM and its fenced journal cursor.
 use anyhow::{ensure, Context, Result};
-use append_journal::Journal;
+use append_journal::{Checkpoint, Journal};
+use append_proxy::{
+    server::{self, Embedded},
+    tier,
+};
 use clap::Parser;
-use s3_proxy_client::append::AppendClient;
+use s3_proxy_client::append::{AppendClient, Error};
 use std::{
     fs::File,
     io::{self, BufReader, BufWriter, Read, Write},
     path::PathBuf,
+    time::Duration,
 };
+use tokio::{
+    runtime::{Builder, Runtime},
+    time::Instant,
+};
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest wait at startup for the Raft peers of a service in this process.
+const ELECTION: Duration = Duration::from_secs(30);
 
 #[derive(Parser)]
 struct Args {
-    #[arg(long, required = true)]
+    #[arg(long, required_unless_present = "append_service")]
     endpoint: Vec<http::Uri>,
     #[arg(long)]
     name: String,
@@ -28,21 +41,87 @@ struct Args {
     collect: bool,
     #[arg(long)]
     allow_http: bool,
+    /// Run the append service in this process, with these options of append-proxy.
+    #[arg(last = true, value_name = "APPEND_PROXY_OPTIONS", conflicts_with = "endpoint")]
+    append_service: Vec<String>,
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let args = Args::parse();
+    let (runtime, clients) = if args.append_service.is_empty() {
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        (runtime, connect(&args)?)
+    } else {
+        open_service(&args.append_service)?
+    };
+    let result = runtime.block_on(run(args, clients));
+    // An exit must not wait for a drain. The next start resumes it.
+    runtime.shutdown_background();
+    result
+}
+
+fn connect(args: &Args) -> Result<Vec<AppendClient>> {
     let mut clients = Vec::new();
-    for endpoint in args.endpoint {
-        let mut builder = AppendClient::builder(endpoint).allow_http(args.allow_http);
+    for endpoint in &args.endpoint {
+        let mut builder = AppendClient::builder(endpoint.clone()).allow_http(args.allow_http);
         if let Ok(token) = std::env::var("APPEND_BEARER_TOKEN") {
             builder = builder.bearer_token(token);
         }
         clients.push(builder.build()?);
     }
+    Ok(clients)
+}
+
+/// Other processes can use the service at its listen address.
+fn open_service(options: &[String]) -> Result<(Runtime, Vec<AppendClient>)> {
+    let command = std::iter::once("append-proxy").chain(options.iter().map(String::as_str));
+    let options = server::Args::parse_from(command);
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "append_proxy=info".into()),
+        )
+        .with_writer(io::stderr)
+        .init();
+    let runtime = Builder::new_multi_thread().enable_all().build()?;
+    let service = runtime.block_on(Embedded::open(options, TIMEOUT))?;
+    let client = service.client();
+    runtime.spawn(async {
+        if let Err(error) = service.serve().await {
+            tracing::error!("the append service stopped listening: {error:#}");
+        }
+    });
+    // The gateway waits for each commit, so this thread can also be the one that syncs.
+    tier::wait_here();
+    Ok((runtime, vec![client]))
+}
+
+/// The first request to the service. Raft voters answer only once enough of
+/// them have started.
+async fn latest_checkpoint(journal: &mut Journal, wait: Duration) -> Result<Option<Checkpoint>> {
+    let limit = Instant::now() + wait;
+    loop {
+        match journal.latest_checkpoint().await {
+            Err(error)
+                if Instant::now() < limit
+                    && matches!(error.downcast_ref::<Error>(),
+                        Some(Error::Status(status)) if status.as_u16() == 503) =>
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn run(args: Args, clients: Vec<AppendClient>) -> Result<()> {
     let mut journal = Journal::new(clients, "kafka/gateway/v1", &args.name)?;
-    let checkpoint = journal.latest_checkpoint().await?;
+    let wait = if args.append_service.is_empty() {
+        Duration::ZERO
+    } else {
+        ELECTION
+    };
+    let checkpoint = latest_checkpoint(&mut journal, wait).await?;
     if args.collect {
         let checkpoint = checkpoint
             .as_ref()
