@@ -129,7 +129,8 @@ def check_cluster(work, env, origins):
         members = clients[0].call("member", "list")["members"]
         ids = [next(m["ID"] for m in members if m["name"] == f"node{i}") for i in range(len(clients))]
         def leader(i):
-            return clients[i].call("endpoint", "status")[0]["Status"]["leader"]
+            # The field is absent while the member knows no leader, as in an election.
+            return clients[i].call("endpoint", "status")[0]["Status"].get("leader")
         initial = ids.index(leader(0))
         target = (initial + 1) % len(clients)
         clients[target].call("put", "/before", "one")
