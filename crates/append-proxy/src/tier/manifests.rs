@@ -2,7 +2,14 @@
 //! parse, copy and serialize every earlier entry again.
 use append_core::{digest_hex, AppendError, Entry, Manifest};
 use hashlink::LruCache;
-use std::sync::{Arc, OnceLock};
+use std::{
+    collections::HashSet,
+    hash::{BuildHasher, RandomState},
+    sync::{Arc, LazyLock, OnceLock},
+};
+
+/// Seeded, so that a client cannot choose colliding request IDs.
+static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
 const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
 /// Upper estimate of the memory for a record without entries.
@@ -16,6 +23,8 @@ pub(crate) struct Record {
     encoded: Vec<u8>,
     etag: OnceLock<String>,
     validated: bool,
+    /// Hashes of all request IDs, once somebody asked for one.
+    requests: OnceLock<HashSet<u64>>,
     /// Set while the database holds this version.
     saved: OnceLock<()>,
 }
@@ -23,6 +32,7 @@ pub(crate) struct Record {
 impl Record {
     pub fn new(manifest: Manifest) -> serde_json::Result<Self> {
         Ok(Self {
+            requests: OnceLock::new(),
             saved: OnceLock::new(),
             encoded: serde_json::to_vec(&manifest)?,
             manifest,
@@ -34,6 +44,7 @@ impl Record {
     pub fn decode(encoded: Vec<u8>) -> serde_json::Result<Self> {
         let manifest: Manifest = serde_json::from_slice(&encoded)?;
         Ok(Self {
+            requests: OnceLock::new(),
             saved: OnceLock::from(()),
             manifest,
             encoded,
@@ -56,6 +67,19 @@ impl Record {
             .get_or_init(|| format!("\"{}\"", digest_hex(&self.encoded)))
     }
 
+    /// The entry of an earlier request with its generation.
+    pub fn find(&self, request_id: &str) -> Option<(u64, &Entry)> {
+        let hashes = self
+            .requests
+            .get_or_init(|| (self.manifest.entries.iter().map(|e| hash(&e.request_id))).collect());
+        if !hashes.contains(&hash(request_id)) {
+            return None;
+        }
+        (1..)
+            .zip(&self.manifest.entries)
+            .find(|(_, entry)| entry.request_id == request_id)
+    }
+
     /// A planned entry keeps a valid manifest valid, so one full check after
     /// decoding is enough.
     pub fn validate(&self) -> Result<(), AppendError> {
@@ -71,6 +95,9 @@ impl Record {
         let first = self.manifest.entries.is_empty();
         self.manifest.length = entry.offset + entry.length;
         self.manifest.generation += 1;
+        if let Some(hashes) = self.requests.get_mut() {
+            hashes.insert(hash(&entry.request_id));
+        }
         self.manifest.entries.push(entry);
         self.etag = OnceLock::new();
         self.validated = true;
@@ -96,6 +123,7 @@ impl Record {
         if let Some(entry) = self.manifest.entries.pop() {
             self.manifest.length = entry.offset;
             self.manifest.generation -= 1;
+            self.requests = OnceLock::new();
         }
         self.etag = OnceLock::new();
         self.encoded = serde_json::to_vec(&self.manifest)?;
@@ -107,6 +135,10 @@ impl Record {
     fn cost(&self) -> usize {
         self.encoded.len() * 4 + RECORD_BYTES
     }
+}
+
+fn hash(request_id: &str) -> u64 {
+    HASHER.hash_one(request_id)
 }
 
 /// The encoding up to the first entry.

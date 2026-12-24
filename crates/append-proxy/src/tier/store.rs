@@ -14,7 +14,8 @@ use raft::{GetEntriesContext, RaftState, Storage, StorageError};
 use rusqlite::{params, Connection, OptionalExtension, Params, Row};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
+    ops::Bound,
     path::Path,
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -60,6 +61,9 @@ struct Meta {
     /// these keys are in the cache, unless they had to leave it.
     fresh: Vec<(String, u64, Bytes)>,
     fresh_bytes: usize,
+    /// All payloads that are not archived, if the shard is not durable. The
+    /// table of a durable one holds them.
+    waiting: BTreeMap<String, VecDeque<(u64, Bytes)>>,
     /// The tables changed, so the rest has to follow in this transaction.
     due: bool,
     /// An error left the state in memory ahead of the database.
@@ -302,8 +306,14 @@ impl Store {
                     objects.execute(params![key, manifest, archived])?;
                 }
                 let mut pending = db.prepare_cached("INSERT INTO pending VALUES (?1, ?2, ?3)")?;
+                state.waiting.clear();
                 for (key, generation, payload) in data.pending {
-                    pending.execute(params![key, generation, payload])?;
+                    if self.durable {
+                        pending.execute(params![key, generation, payload])?;
+                    } else {
+                        let queue = state.waiting.entry(key).or_default();
+                        queue.push_back((generation, payload.into()));
+                    }
                 }
             }
             state.applied = meta.index;
@@ -426,7 +436,7 @@ impl Store {
                 let input = AppendInput::from_bytes(&key, &request_id, &payload, expected_offset);
                 let plan = old
                     .validate()
-                    .and_then(|()| plan(&old.manifest, &input, self.limits.entries));
+                    .and_then(|()| plan(&old, &input, self.limits.entries));
                 let receipt = match plan {
                     Ok(ReceiptPlan::Existing(receipt)) => {
                         return Ok(Ok(Some(AppendReply {
@@ -457,17 +467,17 @@ impl Store {
                     return Ok(Err(ProxyError::Full));
                 }
                 if self.durable {
-                    let row = (key.clone(), receipt.generation, payload);
-                    meta.fresh_bytes += row.2.len();
-                    meta.fresh.push(row);
+                    meta.fresh_bytes += payload.len();
+                    (meta.fresh).push((key.clone(), receipt.generation, payload));
                 } else {
                     if new_object {
                         save(tx, &key, &next)?;
                     }
-                    tx.run(
-                        "INSERT INTO pending VALUES (?1, ?2, ?3)",
-                        params![key, receipt.generation, payload.as_ref()],
-                    )?;
+                    let next = (receipt.generation, payload);
+                    match meta.waiting.get_mut(&key) {
+                        Some(queue) => queue.push_back(next),
+                        None => drop(meta.waiting.insert(key.clone(), [next].into())),
+                    }
                 }
                 meta.size = next_size;
                 remember(tx, cache, meta, &key, Arc::new(next))?;
@@ -477,10 +487,10 @@ impl Store {
                 })))
             }
             Command::Archived { key, generation } => {
-                Self::confirm_archive(tx, &mut meta.size, &key, generation, generation)
+                self.confirm_archive(tx, meta, &key, generation, generation)
             }
             Command::ArchivedBatch { key, first, last } => {
-                Self::confirm_archive(tx, &mut meta.size, &key, first, last)
+                self.confirm_archive(tx, meta, &key, first, last)
             }
             Command::Retire {
                 key,
@@ -512,9 +522,13 @@ impl Store {
                 if require_archived && archived(tx, &key)? != Some(record.manifest.generation) {
                     return Ok(Err(ProxyError::Unavailable));
                 }
-                let (count, pending): (u64, u64) = tx.fetch(
+                let (mut count, mut pending): (u64, u64) = tx.fetch(
                     "SELECT count(*), coalesce(sum(length(payload)), 0) FROM pending WHERE key = ?1",
                     [&key], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                for (_, payload) in meta.waiting.remove(&key).into_iter().flatten() {
+                    count += 1;
+                    pending += payload.len() as u64;
+                }
                 let freed = record.encoded().len() as u64 + pending + count * record_cost(&key, 0)
                     - marker.len() as u64;
                 cache.remove(&key);
@@ -588,7 +602,7 @@ impl Store {
         // its own answer.
         let passed = manifest.generation != 0
             && manifest.length > *expected
-            && !manifest.entries.iter().any(|e| e.request_id == *request_id);
+            && record.find(request_id).is_none();
         passed.then(|| {
             core_error(AppendError::OffsetConflict {
                 expected: *expected,
@@ -610,9 +624,20 @@ impl Store {
     }
 
     pub(super) fn pending(&self, key: &str, generation: u64) -> Result<Option<Bytes>> {
-        for (name, number, payload) in &lock(&self.meta).fresh {
-            if *number == generation && name == key {
-                return Ok(Some(payload.clone()));
+        {
+            let meta = lock(&self.meta);
+            for (name, number, payload) in &meta.fresh {
+                if *number == generation && name == key {
+                    return Ok(Some(payload.clone()));
+                }
+            }
+            if !self.durable {
+                let queue = meta.waiting.get(key);
+                let found = queue.and_then(|queue| {
+                    let place = generation.checked_sub(queue.front()?.0)?;
+                    queue.get(usize::try_from(place).ok()?)
+                });
+                return Ok(found.map(|(_, payload)| payload.clone()));
             }
         }
         let db = lock(&self.db);
@@ -650,7 +675,14 @@ impl Store {
                 )
                 .optional()
         };
-        let mut row = find()?;
+        let mut row = if self.durable {
+            find()?
+        } else {
+            let meta = lock(&self.meta);
+            let after = (Bound::Excluded(after), Bound::Unbounded);
+            let mut queues = meta.waiting.range::<str, _>(after);
+            queues.find_map(|(key, queue)| Some((key.clone(), queue.front()?.0 - 1)))
+        };
         if row.is_none() && !lock(&self.meta).fresh.is_empty() {
             self.flush()?;
             row = find()?;
@@ -672,7 +704,10 @@ impl Store {
         let mut rows = query.query(params![key, archived, max_records])?;
         let meta = lock(&self.meta);
         // These follow the rows of the table without a gap.
-        let mut fresh = meta.fresh.iter().filter(|(name, ..)| *name == key);
+        let fresh = meta.fresh.iter().filter(|(name, ..)| *name == key);
+        let fresh = fresh.map(|(_, generation, payload)| (generation, payload));
+        let waiting = meta.waiting.get(&key).into_iter().flatten();
+        let mut fresh = fresh.chain(waiting.map(|(generation, payload)| (generation, payload)));
         let mut bytes = 0;
         let mut batch = Vec::new();
         while batch.len() < max_records {
@@ -680,7 +715,7 @@ impl Store {
             let new = if row.is_none() { fresh.next() } else { None };
             let (generation, length) = match (row, new) {
                 (Some(row), _) => (row.get::<_, u64>(0)?, row.get::<_, usize>(1)?),
-                (None, Some((_, generation, payload))) => (*generation, payload.len()),
+                (None, Some((generation, payload))) => (*generation, payload.len()),
                 (None, None) => break,
             };
             if !batch.is_empty() && bytes + length > max_bytes {
@@ -702,7 +737,7 @@ impl Store {
                 sha256: entry.sha256.clone(),
                 payload: match (row, new) {
                     (Some(row), _) => Bytes::from(row.get::<_, Vec<u8>>(2)?),
-                    (None, new) => new.map_or_else(Bytes::new, |new| new.2.clone()),
+                    (None, new) => new.map_or_else(Bytes::new, |new| new.1.clone()),
                 },
             });
             bytes += length;
@@ -711,8 +746,9 @@ impl Store {
     }
 
     fn confirm_archive(
+        &self,
         tx: &Connection,
-        used: &mut u64,
+        meta: &mut Meta,
         key: &str,
         first: u64,
         last: u64,
@@ -726,24 +762,38 @@ impl Store {
         if first == 0 || first > last || first > archived + 1 {
             return Ok(Err(ProxyError::Corrupt));
         }
-        let (count, bytes): (u64, u64) = tx.fetch(
-            "SELECT count(*), coalesce(sum(length(payload)), 0) FROM pending
-             WHERE key = ?1 AND generation > ?2 AND generation <= ?3",
-            params![key, archived, last],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let (count, bytes) = if self.durable {
+            tx.fetch(
+                "SELECT count(*), coalesce(sum(length(payload)), 0) FROM pending
+                 WHERE key = ?1 AND generation > ?2 AND generation <= ?3",
+                params![key, archived, last],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+        } else {
+            let queue = meta.waiting.get(key).into_iter().flatten();
+            queue
+                .take_while(|(generation, _)| *generation <= last)
+                .fold((0, 0), |sum, next| (sum.0 + 1, sum.1 + next.1.len() as u64))
+        };
         if count != last - archived {
             return Ok(Err(ProxyError::Corrupt));
         }
-        tx.run(
-            "DELETE FROM pending WHERE key = ?1 AND generation > ?2 AND generation <= ?3",
-            params![key, archived, last],
-        )?;
+        if self.durable {
+            tx.run(
+                "DELETE FROM pending WHERE key = ?1 AND generation > ?2 AND generation <= ?3",
+                params![key, archived, last],
+            )?;
+        } else if let Some(queue) = meta.waiting.get_mut(key) {
+            queue.drain(..count as usize);
+            if queue.is_empty() {
+                meta.waiting.remove(key);
+            }
+        }
         tx.run(
             "UPDATE objects SET archived = ?2 WHERE key = ?1",
             params![key, last],
         )?;
-        *used -= bytes + count * record_cost(key, 0);
+        meta.size -= bytes + count * record_cost(key, 0);
         Ok(Ok(None))
     }
 
@@ -772,13 +822,19 @@ impl Store {
         let objects = objects
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let pending = pending
+        let mut pending = pending
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let meta = lock(&self.meta);
+        for (key, queue) in &meta.waiting {
+            let row =
+                |(generation, payload): &(u64, Bytes)| (key.clone(), *generation, payload.to_vec());
+            pending.extend(queue.iter().map(row));
+        }
         Ok(SnapshotData {
             objects,
             pending,
-            size: lock(&self.meta).size,
+            size: meta.size,
         })
     }
 }
@@ -813,18 +869,10 @@ fn record_cost(key: &str, bytes: usize) -> u64 {
     (key.len() + bytes + 32) as u64
 }
 
-/// Plan against a validated manifest.
-fn plan(
-    manifest: &Manifest,
-    input: &AppendInput,
-    limit: usize,
-) -> Result<ReceiptPlan, AppendError> {
-    let existing = manifest
-        .entries
-        .iter()
-        .zip(1..)
-        .find(|(entry, _)| entry.request_id == input.request_id)
-        .map(|(entry, generation)| (generation, entry));
+/// Plan against a validated record.
+fn plan(record: &Record, input: &AppendInput, limit: usize) -> Result<ReceiptPlan, AppendError> {
+    let manifest = &record.manifest;
+    let existing = record.find(&input.request_id);
     plan_receipt(manifest.length, manifest.generation, existing, input, limit)
 }
 
@@ -1464,6 +1512,64 @@ mod tests {
             assert_eq!(state(&copy), state(&store));
         }
         assert!(behind > 80, "the tables were rarely behind the log");
+    }
+
+    #[test]
+    fn a_shard_in_memory_equals_a_durable_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let durable = open(Some(&directory.path().join("shard")), 20_000);
+        let memory = open(None, 20_000);
+        let stores = [&durable, &memory];
+        let (mut random, mut full, mut drained) = (11u64, 0, 0);
+        for step in 0..600 {
+            random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let key = format!("log-{}", (random >> 33) % 4);
+            let command = match (random >> 40) % 64 {
+                0 => {
+                    let record = memory.record(&key).unwrap();
+                    Command::Retire {
+                        key,
+                        etag: record.map(|record| record.etag().to_owned()),
+                        require_archived: (random >> 50) % 2 == 0,
+                    }
+                }
+                1..6 => {
+                    let [one, two] = stores.map(|store| {
+                        let batch = store.next_drain_batch(&key, 40, 9).unwrap();
+                        batch.map(|batch| {
+                            let record = |next: DrainRecord| {
+                                (next.key, next.receipt, next.sha256, next.payload)
+                            };
+                            batch.into_iter().map(record).collect::<Vec<_>>()
+                        })
+                    });
+                    // A durable one may look at a later key first, because it
+                    // looks at the table before the rows that wait for it.
+                    let Some(batch) = [&two, &one][(random >> 50) as usize % 2] else {
+                        assert_eq!(one, two);
+                        continue;
+                    };
+                    drained += batch.len();
+                    Command::ArchivedBatch {
+                        key: batch[0].0.clone(),
+                        first: batch[0].1.generation,
+                        last: batch[0].1.generation + batch.len() as u64 - 1,
+                    }
+                }
+                6 => append(&key, step / 2),
+                _ => append(&key, step),
+            };
+            let command = bincode::serialize(&command).unwrap();
+            let [one, two] = stores.map(|store| {
+                let applied = apply(store, bincode::deserialize(&command).unwrap());
+                format!("{applied:?}")
+            });
+            assert_eq!(one, two);
+            full += u32::from(one.contains("Full"));
+            assert_eq!(state(&durable), state(&memory));
+        }
+        assert_eq!(check(&durable), check(&memory));
+        assert!(full > 0 && drained > 100, "{full} full, {drained} drained");
     }
 
     #[test]

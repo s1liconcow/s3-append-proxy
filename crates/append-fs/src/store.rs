@@ -76,7 +76,7 @@ impl Store {
     ) -> Result<Result<(), Conflict>> {
         let key = self.key(name);
         let mut intent = offset.to_be_bytes().to_vec();
-        intent.extend_from_slice(&frame::digest(&body));
+        intent.extend_from_slice(&frame::identity(&body));
         let id = hex::encode(frame::digest(&intent));
         match self
             .retry(|| self.client.append(&key, &id, body.clone(), Some(offset)))
