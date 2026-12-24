@@ -40,16 +40,21 @@ def round_(rig, job, option):
     kinds = collections.Counter(re.sub(r".*COMPOUND ", "", l) for l in text if "COMPOUND" in l and not l.endswith("status 0"))
     print("RESULT", name, "HUNG" if hung else "ok", [k.stdout.readline().strip() for k in kids if k.poll() is not None], flush=True)
     for k, n in kinds.most_common(12): print("   ", n, k)
+    ended = collections.Counter(re.sub(r"[0-9]+ (of node [0-9]+ )?", "", l.split("NFSv4 ")[1]) for l in text if "had ended" in l)
+    print("ENDED", dict(ended), flush=True)
     if hung:
         bad = [i for i, l in enumerate(text) if "status 10025" in l]
         for i in bad[:2]: print("\n".join(text[max(0, i - 25):i + 12])); print("=====")
-    print("KERNEL", name); print(sh("sudo dmesg | grep -i nfs | cut -c1-200 | sed -E 's/^\\[[^]]*\\]: //; s/0x[0-9a-f]+//g; s/(inode|seqid) [0-9]+//' | sort | uniq -c | sort -rn | head -25"), flush=True)
+    print("KERNEL", name); print(sh("sudo dmesg | grep -io 'nfs[^<>]*' | cut -c1-120 | sed -E 's/^\\[[^]]*\\]: //; s/0x[0-9a-f]+//g; s/(inode|seqid) [0-9]+//' | sort | uniq -c | sort -rn | head -12"), flush=True)
     sh("sudo dmesg -c > /dev/null")
+    before = time.time()
+    try: print("UMOUNT", subprocess.run(["umount", str(g.mount)], capture_output=True, text=True, timeout=15), round(time.time() - before, 1), flush=True)
+    except subprocess.TimeoutExpired: print("UMOUNT HUNG", flush=True)
     g.child.kill()
     for k in kids: k.kill()
 with tempfile.TemporaryDirectory() as d:
     rig = Rig(d)
-    for job, option in [("flock", "filter"), ("posix", "filter"), ("drop", "filter"), ("attributes", "filter")]:
+    for job, option in [("flock", "filter"), ("posix", "filter"), ("drop", "filter"), ("attributes", "filter"), ("flock", "keep"), ("attributes", "keep")]:
         round_(rig, job, option)
     for c in rig.children: c.kill()
     sys.stdout.flush(); os._exit(0)
