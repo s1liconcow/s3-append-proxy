@@ -794,6 +794,21 @@ async fn a_dead_gateway_with_a_grant_delays_others_only_briefly() {
     assert_eq!(commits() - before, 1, "the grant is gone");
 }
 
+#[tokio::test]
+async fn a_new_grant_lasts_until_it_is_idle() {
+    let service = Service::start().await;
+    let fs = service.mount(options()).await;
+    // Longer than an unused grant lasts.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let before = fs.volume.revision();
+    for _ in 0..50 {
+        fs.getattr(ROOT).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(fs.volume.stats.granted.load(Ordering::Relaxed) > 40);
+    assert_eq!(fs.volume.revision(), before + 1, "it was given up early");
+}
+
 /// An append whose reply never comes can land long after it was given up.
 /// Until the journal has moved past it, a grant must not vouch for a replica.
 #[tokio::test(flavor = "multi_thread")]

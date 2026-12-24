@@ -1002,6 +1002,11 @@ impl Volume {
         let started = Time::now();
         match self.store.append(&epoch_name(epoch), offset, body).await {
             Ok(Ok(())) => {
+                let granted = grant::granted_by(&changes.edits, self.session);
+                if granted {
+                    // It is not idle before its first read.
+                    self.grants.used();
+                }
                 if let Err(error) = self.apply(epoch, offset, length, changes) {
                     self.damaged.store(true, Ordering::Relaxed);
                     tracing::error!("{error:#}");
@@ -1014,7 +1019,7 @@ impl Volume {
                 }
                 *self.fresh_at.lock() = Some(started);
                 self.stats.batches.fetch_add(1, Ordering::Relaxed);
-                if grant::granted_by(&changes.edits, self.session) {
+                if granted {
                     self.grant.notify_one();
                 }
                 Ok(true)
