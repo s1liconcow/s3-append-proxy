@@ -41,6 +41,8 @@ use tokio::{
 };
 
 const MAX_WRITE: u32 = 1024 * 1024;
+/// Copying this much takes long enough to let another thread serve meanwhile.
+const LARGE: usize = 256 * 1024;
 
 pub struct Mount {
     fs: Fs,
@@ -244,8 +246,10 @@ impl Mount {
         }
     }
 
-    fn open_flags(ttl: Duration) -> FopenFlags {
-        if ttl.is_zero() {
+    /// The page cache splits a write where a new page begins, so that appends
+    /// of two mounts could mix. Files opened for appending bypass it.
+    fn open_flags(ttl: Duration, flags: i32) -> FopenFlags {
+        if ttl.is_zero() || flags & libc::O_APPEND != 0 {
             FopenFlags::FOPEN_DIRECT_IO | FopenFlags::FOPEN_PARALLEL_DIRECT_WRITES
         } else {
             FopenFlags::FOPEN_KEEP_CACHE
@@ -308,11 +312,10 @@ impl Filesystem for Mount {
         let mut wanted = InitFlags::FUSE_POSIX_LOCKS
             | InitFlags::FUSE_FLOCK_LOCKS
             | InitFlags::FUSE_ATOMIC_O_TRUNC
-            | InitFlags::FUSE_PARALLEL_DIROPS;
-        if self.ttl.is_zero() {
+            | InitFlags::FUSE_PARALLEL_DIROPS
             // Shared mappings, which linkers and databases write through.
-            wanted |= InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP;
-        } else {
+            | InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP;
+        if !self.ttl.is_zero() {
             wanted |= InitFlags::FUSE_AUTO_INVAL_DATA
                 | InitFlags::FUSE_DO_READDIRPLUS
                 | InitFlags::FUSE_READDIRPLUS_AUTO;
@@ -526,7 +529,7 @@ impl Filesystem for Mount {
                 Ok(handle) => {
                     let fh = next.fetch_add(1, Ordering::Relaxed);
                     handles.lock().insert(fh, handle);
-                    reply.opened(FileHandle(fh), Self::open_flags(ttl));
+                    reply.opened(FileHandle(fh), Self::open_flags(ttl, flags.0));
                 }
                 Err(code) => reply.error(error(code)),
             }
@@ -557,7 +560,7 @@ impl Filesystem for Mount {
                     let fh = next.fetch_add(1, Ordering::Relaxed);
                     let attr = file_attr(&handle.attr);
                     handles.lock().insert(fh, handle);
-                    let flags = Self::open_flags(ttl);
+                    let flags = Self::open_flags(ttl, flags);
                     reply.created(&ttl, &attr, Generation(0), FileHandle(fh), flags);
                 }
                 Err(code) => reply.error(error(code)),
@@ -580,7 +583,11 @@ impl Filesystem for Mount {
             Ok(handle) => handle,
             Err(code) => return reply.error(error(code)),
         };
+        let readers = self.readers.clone();
         self.run(async move {
+            if size as usize >= LARGE {
+                readers.copy();
+            }
             // The page cache also reads through write-only descriptors.
             let fs = &handle.fs;
             let result = if handle.readable() {
@@ -619,7 +626,11 @@ impl Filesystem for Mount {
             flags.0 & libc::O_APPEND != 0 && !write_flags.contains(WriteFlags::FUSE_WRITE_CACHE);
         let at = (!append).then_some(offset);
         let data = Bytes::copy_from_slice(data);
+        let readers = self.readers.clone();
         self.run(async move {
+            if data.len() >= LARGE {
+                readers.copy();
+            }
             match handle.write(at, data, None, false).await {
                 Ok((_, count)) => reply.written(count as u32),
                 Err(code) => reply.error(error(code)),
@@ -703,8 +714,11 @@ impl Filesystem for Mount {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        let handle = self.handle(fh);
+        let (handle, readers) = (self.handle(fh), self.readers.clone());
         self.run(async move {
+            if offset == 0 {
+                readers.long();
+            }
             let entries = async { handle?.listing(offset == 0).await };
             match entries.await {
                 Ok(entries) => {
@@ -731,7 +745,11 @@ impl Filesystem for Mount {
         mut reply: ReplyDirectoryPlus,
     ) {
         let (handle, ttl) = (self.handle(fh), self.ttl);
+        let readers = self.readers.clone();
         self.run(async move {
+            if offset == 0 {
+                readers.long();
+            }
             let entries = async {
                 let handle = handle?;
                 Ok((handle.listing(offset == 0).await?, handle.fs.clone()))

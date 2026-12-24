@@ -1,9 +1,9 @@
 //! Shares an object between the process of its service and other processes.
 //!
 //! Writers that share an object append at the offset they have read up to.
-//! Whoever is refused must read the new entries first. The process of the
-//! service would have appended again by then, so it lets one refused writer
-//! finish after each append of its own.
+//! Whoever is refused must read the new entries first, and by then the winner
+//! has often appended again. So each side lets a refused writer of the other
+//! side finish after each append of its own.
 use axum::{
     extract::{Request, State},
     http::{Method, StatusCode},
@@ -23,64 +23,99 @@ use tokio::{
 /// Longest wait for a refused writer to come back.
 const WAIT: Duration = Duration::from_millis(50);
 /// A writer that needs longer than this gets at most half of the time.
-const QUICK: Duration = Duration::from_micros(800);
+const QUICK: Duration = Duration::from_micros(2500);
 /// Time without waiting after a writer did not come back.
 const REST: Duration = Duration::from_secs(1);
 /// Forget objects that nobody was refused on for this long.
 const KEEP: Duration = Duration::from_secs(10);
 
+/// Where a writer runs.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Side {
+    /// In the process of the service.
+    Here,
+    /// In another process.
+    Away,
+}
+
 struct Turn {
-    /// Another process was refused since the last wait.
+    /// The other side was refused since the last wait.
     owed: bool,
-    /// This process has waited since its last append.
+    /// This side has waited since its last append.
     waited: bool,
     rest_until: Instant,
-    refused: Instant,
+    /// Signals appends of this side.
     landed: Arc<Notify>,
 }
 
+struct Object {
+    turns: [Turn; 2],
+    refused: Instant,
+}
+
+impl Object {
+    fn of(&mut self, side: Side) -> &mut Turn {
+        &mut self.turns[side as usize]
+    }
+
+    fn other(&mut self, side: Side) -> &mut Turn {
+        &mut self.turns[1 - side as usize]
+    }
+}
+
 #[derive(Default)]
-pub struct Turns(Mutex<HashMap<String, Turn>>);
+pub struct Turns(Mutex<HashMap<String, Object>>);
 
 impl Turns {
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, Turn>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Object>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn refused(&self, key: String) {
+    /// Note that an append of this side came too late.
+    pub fn refused(&self, key: &str, side: Side) {
         let now = Instant::now();
-        let mut turns = self.lock();
-        if !turns.contains_key(&key) {
-            turns.retain(|_, turn| now - turn.refused < KEEP);
+        let mut objects = self.lock();
+        if !objects.contains_key(key) {
+            objects.retain(|_, object| now - object.refused < KEEP);
+            let turn = || Turn {
+                owed: false,
+                waited: false,
+                rest_until: now,
+                landed: Arc::default(),
+            };
+            let turns = [turn(), turn()];
+            let refused = now;
+            objects.insert(key.to_owned(), Object { turns, refused });
         }
-        let turn = turns.entry(key).or_insert_with(|| Turn {
-            owed: false,
-            waited: false,
-            rest_until: now,
-            refused: now,
-            landed: Arc::default(),
-        });
-        turn.refused = now;
-        turn.owed = !turn.waited && now >= turn.rest_until;
-    }
-
-    fn landed(&self, key: &str) {
-        if let Some(turn) = self.lock().get_mut(key) {
-            turn.owed = false;
-            turn.landed.notify_waiters();
+        if let Some(object) = objects.get_mut(key) {
+            object.refused = now;
+            let turn = object.other(side);
+            turn.owed = !turn.waited && now >= turn.rest_until;
         }
     }
 
-    /// Wait before an append of this process if it is another one's turn.
-    pub async fn give(&self, key: &str) {
+    /// Note an append of this side.
+    pub fn landed(&self, key: &str, side: Side) {
+        if let Some(object) = self.lock().get_mut(key) {
+            object.other(side).owed = false;
+            object.of(side).waited = false;
+            object.of(side).landed.notify_waiters();
+        }
+    }
+
+    /// Wait before an append of this side if it is the other one's turn.
+    pub async fn give(&self, key: &str, side: Side) {
         let landed = {
-            let mut turns = self.lock();
-            let Some(turn) = turns.get_mut(key).filter(|turn| turn.owed) else {
+            let mut objects = self.lock();
+            let Some(object) = objects.get_mut(key) else {
                 return;
             };
-            turn.owed = false;
+            let turn = object.of(side);
+            if !std::mem::take(&mut turn.owed) {
+                return;
+            }
             turn.waited = true;
-            turn.landed.clone().notified_owned()
+            object.other(side).landed.clone().notified_owned()
         };
         let started = Instant::now();
         let rest = match timeout(WAIT, landed).await {
@@ -88,15 +123,8 @@ impl Turns {
             Ok(()) if started.elapsed() > QUICK => started.elapsed(),
             Ok(()) => return,
         };
-        if let Some(turn) = self.lock().get_mut(key) {
-            turn.rest_until = Instant::now() + rest;
-        }
-    }
-
-    /// Note an append of this process.
-    pub fn taken(&self, key: &str) {
-        if let Some(turn) = self.lock().get_mut(key) {
-            turn.waited = false;
+        if let Some(object) = self.lock().get_mut(key) {
+            object.of(side).rest_until = Instant::now() + rest;
         }
     }
 }
@@ -106,11 +134,14 @@ pub async fn observe(State(turns): State<Arc<Turns>>, request: Request, next: Ne
     let key = (request.method() == Method::POST)
         .then(|| object_key(request.uri().path()))
         .flatten();
+    if let Some(key) = &key {
+        turns.give(key, Side::Away).await;
+    }
     let response = next.run(request).await;
     if let Some(key) = key {
         match response.status() {
-            StatusCode::CONFLICT => turns.refused(key),
-            StatusCode::OK | StatusCode::CREATED => turns.landed(&key),
+            StatusCode::CONFLICT => turns.refused(&key, Side::Away),
+            StatusCode::OK | StatusCode::CREATED => turns.landed(&key, Side::Away),
             _ => {}
         }
     }
@@ -131,7 +162,7 @@ mod tests {
 
     async fn waited(turns: &Turns) -> Duration {
         let started = Instant::now();
-        turns.give("log").await;
+        turns.give("log", Side::Here).await;
         started.elapsed()
     }
 
@@ -142,45 +173,45 @@ mod tests {
             let turns = turns.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(after)).await;
-                turns.landed("log");
+                turns.landed("log", Side::Away);
             })
         };
         assert_eq!(waited(&turns).await, Duration::ZERO);
         for _ in 0..3 {
-            turns.taken("log");
-            turns.refused("log".into());
+            turns.landed("log", Side::Here);
+            turns.refused("log", Side::Away);
             // Too little to measure.
             land(0);
             assert_eq!(waited(&turns).await, Duration::ZERO);
-            assert!(turns.lock()["log"].waited);
+            assert!(turns.lock()["log"].turns[0].waited);
             // A second refused writer must not keep this process waiting.
-            turns.refused("log".into());
+            turns.refused("log", Side::Away);
             assert_eq!(waited(&turns).await, Duration::ZERO);
         }
         // Nobody waits for a writer that has come back already.
-        turns.taken("log");
-        turns.refused("log".into());
-        turns.landed("log");
+        turns.landed("log", Side::Here);
+        turns.refused("log", Side::Away);
+        turns.landed("log", Side::Away);
         assert_eq!(waited(&turns).await, Duration::ZERO);
     }
 
     #[tokio::test(start_paused = true)]
     async fn slow_and_lost_writers_cost_a_bounded_share() {
         let turns = Arc::new(Turns::default());
-        turns.refused("log".into());
+        turns.refused("log", Side::Away);
         let other = turns.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            other.landed("log");
+            other.landed("log", Side::Away);
         });
         assert_eq!(waited(&turns).await, Duration::from_millis(20));
         for (rest, wait) in [(20, WAIT), (1000, WAIT)] {
-            turns.taken("log");
+            turns.landed("log", Side::Here);
             tokio::time::advance(Duration::from_millis(rest - 1)).await;
-            turns.refused("log".into());
+            turns.refused("log", Side::Away);
             assert_eq!(waited(&turns).await, Duration::ZERO);
             tokio::time::advance(Duration::from_millis(1)).await;
-            turns.refused("log".into());
+            turns.refused("log", Side::Away);
             let took = waited(&turns).await;
             assert!(
                 took >= wait && took < wait + Duration::from_millis(2),

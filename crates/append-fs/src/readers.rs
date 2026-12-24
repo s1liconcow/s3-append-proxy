@@ -22,6 +22,8 @@ const RECENT: u32 = 32;
 /// A program needs longer than this, in nanoseconds, to get its answer and
 /// send its next request.
 const NEXT: u64 = 4000;
+/// How many copies get help after a request had to wait.
+const HELP: u32 = 64;
 /// How often a resting thread looks whether the mount has ended.
 const LOOK: Duration = Duration::from_millis(100);
 
@@ -36,10 +38,20 @@ pub struct Readers {
     /// Whether a request waited for the only thread that serves.
     waited: AtomicBool,
     alone: AtomicBool,
-    /// Threads that rest.
-    resting: Mutex<usize>,
+    /// How many more long copies should let another thread serve meanwhile.
+    help: AtomicU32,
+    resting: Mutex<Resting>,
     wake: Condvar,
     threads: usize,
+}
+
+#[derive(Default)]
+struct Resting {
+    threads: usize,
+    /// How many of them should serve again.
+    called: usize,
+    /// Whether one of them looks at the device from time to time.
+    looking: bool,
 }
 
 /// A request in progress on this thread.
@@ -55,7 +67,8 @@ impl Readers {
             since: Instant::now(),
             waited: AtomicBool::new(false),
             alone: AtomicBool::new(false),
-            resting: Mutex::new(0),
+            help: AtomicU32::new(0),
+            resting: Mutex::default(),
             wake: Condvar::new(),
             threads,
         }
@@ -112,20 +125,59 @@ impl Readers {
         Handling(self)
     }
 
-    /// Rest while one thread is enough, unless this is the last one.
+    /// Call this before work that takes much longer than the kernel needs to
+    /// wake a thread. Another one then serves in the meantime.
+    pub fn long(&self) {
+        if self.alone.load(Ordering::Relaxed) {
+            let mut resting = self.resting.lock();
+            if self.last(&resting, 0) && resting.called < resting.threads {
+                resting.called += 1;
+                self.wake.notify_one();
+            }
+        }
+    }
+
+    /// Like `long`, for work that is only somewhat longer. A program that is
+    /// alone would lose more than it gains, so this needs a reason.
+    pub fn copy(&self) {
+        let help = self.help.load(Ordering::Relaxed);
+        if help > 0 {
+            self.help.store(help - 1, Ordering::Relaxed);
+            self.long();
+        }
+    }
+
+    /// Whether no thread is free but for `mine` that ask.
+    fn last(&self, resting: &Resting, mine: usize) -> bool {
+        resting.threads - resting.called + self.busy.load(Ordering::Relaxed) + mine >= self.threads
+    }
+
+    /// Rest while one thread is enough and another one is free.
     fn rest(&self) {
         let mut resting = self.resting.lock();
-        if *resting + 1 >= self.threads {
+        if self.last(&resting, 1) {
             return;
         }
-        *resting += 1;
-        while self.alone.load(Ordering::Relaxed) {
-            let timeout = self.wake.wait_for(&mut resting, LOOK).timed_out();
-            if timeout && self.waiting().is_none() {
+        resting.threads += 1;
+        while resting.called == 0 && self.alone.load(Ordering::Relaxed) {
+            if resting.looking {
+                self.wake.wait(&mut resting);
+                continue;
+            }
+            resting.looking = true;
+            let looked = self.wake.wait_for(&mut resting, LOOK).timed_out();
+            resting.looking = false;
+            // Either the mount has ended or a request waits for the thread
+            // that serves.
+            if looked && self.waiting() != Some(false) {
                 break;
             }
         }
-        *resting -= 1;
+        resting.threads -= 1;
+        resting.called = resting.called.saturating_sub(1);
+        if !resting.looking {
+            self.wake.notify_one();
+        }
     }
 }
 
@@ -138,6 +190,7 @@ impl Drop for Handling<'_> {
         if readers.alone.load(Ordering::Relaxed) && !std::thread::panicking() {
             if readers.waiting() == Some(true) {
                 readers.waited.store(true, Ordering::Relaxed);
+                readers.help.store(HELP, Ordering::Relaxed);
             }
             readers.rest();
         }
@@ -154,6 +207,9 @@ mod tests {
         thread,
     };
 
+    /// A request that takes long and lets another thread serve.
+    const LONG: u8 = 2;
+
     /// Stands for the device: a byte is a request, and closing ends the mount.
     fn start(
         threads: usize,
@@ -169,6 +225,10 @@ mod tests {
                     let mut request = [0];
                     while device.read(&mut request).is_ok_and(|count| count == 1) {
                         let _handling = readers.begin();
+                        if request[0] == LONG {
+                            readers.long();
+                            thread::sleep(Duration::from_millis(60));
+                        }
                         thread::sleep(work);
                         device.write_all(&request).unwrap();
                     }
@@ -183,7 +243,7 @@ mod tests {
         let (mut kernel, readers, threads) = start(4, Duration::from_micros(200));
         let resting = |wanted: usize| {
             for _ in 0..2000 {
-                if *readers.resting.lock() == wanted {
+                if readers.resting.lock().threads == wanted {
                     return true;
                 }
                 thread::sleep(Duration::from_millis(1));
@@ -196,12 +256,12 @@ mod tests {
                 kernel.write_all(&[1]).unwrap();
                 kernel.read_exact(&mut answers[..1]).unwrap();
             }
-            assert!(resting(3), "{} rest", readers.resting.lock());
+            assert!(resting(3), "{} rest", readers.resting.lock().threads);
             for _ in 0..200 {
                 kernel.write_all(&[1; 4]).unwrap();
                 kernel.read_exact(&mut answers).unwrap();
             }
-            assert!(resting(0), "{} rest", readers.resting.lock());
+            assert!(resting(0), "{} rest", readers.resting.lock().threads);
         }
         for _ in 0..200 {
             kernel.write_all(&[1]).unwrap();
@@ -210,6 +270,39 @@ mod tests {
         assert!(resting(3));
         drop(kernel);
         drop(readers);
+        for thread in threads {
+            thread.join().unwrap();
+        }
+    }
+    #[test]
+    fn long_requests_do_not_hold_up_others() {
+        let (mut kernel, readers, threads) = start(4, Duration::from_micros(200));
+        let mut answer = [0];
+        let mut ask = |kinds: &[u8]| {
+            kernel.write_all(kinds).unwrap();
+            let mut order = Vec::new();
+            for _ in kinds {
+                kernel.read_exact(&mut answer).unwrap();
+                order.push(answer[0]);
+            }
+            order
+        };
+        for _ in 0..3 {
+            (0..200).for_each(|_| drop(ask(&[1])));
+            for _ in 0..3 {
+                assert!(readers.alone.load(Ordering::Relaxed));
+                assert_eq!(ask(&[LONG, 1, 1]), [1, 1, LONG]);
+                (0..50).for_each(|_| drop(ask(&[1])));
+            }
+            // The count of calls must survive a change to all threads.
+            (0..5).for_each(|_| drop(ask(&[LONG, LONG, 1, LONG])));
+            (0..100).for_each(|_| drop(ask(&[1; 4])));
+        }
+        (0..200).for_each(|_| drop(ask(&[1])));
+        let resting = readers.resting.lock();
+        assert!(resting.threads < 4 && resting.called == 0);
+        drop(resting);
+        drop(kernel);
         for thread in threads {
             thread.join().unwrap();
         }

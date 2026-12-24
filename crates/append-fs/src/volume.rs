@@ -290,9 +290,10 @@ impl Queue {
 struct Commits(Arc<Volume>);
 
 impl Commits {
-    async fn run(self) {
+    /// With `lend`, a caller that waits for the first batch polls this.
+    async fn run(self, lend: bool) {
         let volume = &self.0;
-        let mut first = true;
+        let (mut first, mut lent) = (true, lend);
         loop {
             let batch = {
                 let mut queue = volume.queue.lock();
@@ -302,8 +303,7 @@ impl Commits {
                 }
                 queue.next()
             };
-            if !std::mem::take(&mut first) {
-                // Whoever started this waits only for the first batch.
+            if !std::mem::take(&mut first) && std::mem::take(&mut lent) {
                 tokio::task::yield_now().await;
             }
             volume.commit(batch).await;
@@ -939,11 +939,17 @@ impl Volume {
 
     /// Submit for a handle that was opened under this lease.
     pub async fn submit_as(&self, op: Op, lease: u64) -> Res<Out> {
+        if !self.store.is_local() {
+            return self
+                .enqueue(op, lease)?
+                .await
+                .map_err(|_| Errno(libc::EIO))?;
+        }
         let (outcome, commits) = self.queue(op, lease)?;
         if let Some(commits) = commits {
             // A commit that never has to wait costs less here than the
             // handover to another thread.
-            let mut commits = Box::pin(commits.run());
+            let mut commits = Box::pin(commits.run(true));
             let _entered = self.runtime.enter();
             // Nothing needs to wake this poll. The new task polls again at once.
             let mut context = task::Context::from_waker(Waker::noop());
@@ -958,7 +964,7 @@ impl Volume {
     pub fn enqueue(&self, op: Op, lease: u64) -> Res<oneshot::Receiver<Res<Out>>> {
         let (outcome, commits) = self.queue(op, lease)?;
         if let Some(commits) = commits {
-            self.runtime.spawn(commits.run());
+            self.runtime.spawn(commits.run(false));
         }
         Ok(outcome)
     }

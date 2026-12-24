@@ -20,6 +20,8 @@ from concurrent.futures import ThreadPoolExecutor
 from rig import PREFIX, ROOT, CApi, Http, LibNfs, Posix, Rig, lock, storage
 
 LEASE = 4
+# How old, in milliseconds, relaxed gateways may show changes.
+STALE = 50
 
 
 def check(actual, expected, reason):
@@ -88,7 +90,7 @@ def matrix(writers, readers):
             refused(errno.ENOENT, reader.stat, base)
 
 
-def appends(gateways):
+def appends(gateways, name="log"):
     """Concurrent appends through different methods and gateways never collide."""
     kinds = [make for gateway in gateways for make in (
         lambda g=gateway: Posix(g.mount), lambda g=gateway: Posix(PREFIX, g.preload_env()),
@@ -98,12 +100,13 @@ def appends(gateways):
     def run(index):
         client = kinds[index]()
         for step in range(count):
-            client.append("/log", f"{index:02}:{step:03}:{'x' * (50 + index * 300)}\n".encode())
+            client.append(f"/{name}", f"{index:02}:{step:03}:{'x' * (50 + index * 300)}\n".encode())
         client.close()
 
     with ThreadPoolExecutor(len(kinds)) as pool:
         list(pool.map(run, range(len(kinds))))
-    lines = (gateways[0].mount / "log").read_text().splitlines()
+    time.sleep(2 * STALE / 1000)
+    lines = (gateways[0].mount / name).read_text().splitlines()
     seen = {}
     for line in lines:
         index, step, fill = line.split(":")
@@ -302,6 +305,12 @@ def write_back(rig, second):
     check((second.mount / "lazy").read_bytes()[10:14], b"last", "closed write-back data")
 
 
+def relaxed(rig):
+    """The page cache of relaxed mounts must not split appends."""
+    options = ("--lease-seconds", str(LEASE), "--max-staleness-ms", str(STALE), "--writeback")
+    appends([rig.gateway(name, *options) for name in ("relaxed-1", "relaxed-2")], "relaxed-log")
+
+
 def run(proxy_args, env, kernel_nfs, embedded):
     with tempfile.TemporaryDirectory() as directory, \
             Rig(directory, proxy_args, env, embedded) as rig:
@@ -333,6 +342,8 @@ def run(proxy_args, env, kernel_nfs, embedded):
         print("ok  gateway crash", flush=True)
         write_back(rig, second)
         print("ok  write-back", flush=True)
+        relaxed(rig)
+        print("ok  concurrent appends with relaxed freshness", flush=True)
         if embedded:
             second.crash()
             second = rig.gateway("second", *options)

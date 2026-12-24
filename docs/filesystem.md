@@ -21,7 +21,7 @@ Run `s3afs serve` on every host that uses the volume, each with an append servic
 
 ### One process for the gateway and the append service
 
-A gateway can run the append service itself. Its requests then need no connection, which made small writes about twice as fast with `--memory` and 1.3 to 1.4 times as fast with `--ssd-dir`. With a bucket alone, the storage takes most of the time. Give the options of `append-proxy` after `--`:
+A gateway can run the append service itself. Its requests then need no connection, which made small writes 2 to 2.6 times as fast with `--memory` and about 1.4 times as fast with `--ssd-dir`. With a bucket alone, the storage takes most of the time. Give the options of `append-proxy` after `--`:
 
 ```bash
 target/release/s3afs serve --volume team --create --mount /tmp/team \
@@ -65,7 +65,7 @@ curl -X DELETE "$F/report.csv"
 - **Freshness.** By default every read and lookup shows each change that was complete when it began, whichever gateway made it. `--max-staleness-ms N` relaxes that to changes up to N milliseconds old, and lets the kernel cache pages and attributes for as long.
 - **Durability.** By default a write returns once it is stored, with the durability of the append service behind it. With `--writeback`, writes return from memory and are stored on `fsync`, on close, or within about a second. Writes an NFS client marks as unstable work that way until its commit.
 - **Mappings.** FUSE supports `mmap`, from Linux 6.6 on also shared and writable. A page keeps the contents it had when the mapping first used it, so a mapping does not follow later changes from elsewhere. Changes made through a mapping are stored on `msync`, on close, or when the kernel writes them back.
-- **Appends.** `O_APPEND` writes from different hosts never overlap. NFSv3 has no append operation, so over NFS only one host at a time should append to a file.
+- **Appends.** `O_APPEND` writes from different hosts never overlap. NFSv3 has no append operation, so over NFS only one host at a time should append to a file. A file opened with `O_APPEND` bypasses the kernel's page cache, because the cache would split some appends in two.
 - **Locks.** `flock` and `fcntl` locks work between hosts over FUSE and `LD_PRELOAD`. NFS clients must mount with `nolock`, which keeps locks local to the client.
 - **Failures.** A gateway that crashes or hangs while it holds a [read grant](#read-grants) delays the next change by up to 0.4 seconds. It loses its locks after `--lease-seconds`, 60 by default. If a gateway loses contact for longer than that, its open files return `ESTALE`. Damaged or missing data returns an error and never zeros.
 
@@ -110,12 +110,12 @@ That run used the append service's memory. With every write going to a RustFS S3
 
 [`linux.py`](../crates/append-fs/tests/linux.py) unpacks the Linux 6.8 source, 89,125 entries, on a strict FUSE mount and compiles a `tinyconfig` kernel with 4 jobs:
 
-| Work | Append service in memory | Local disk |
-| --- | ---: | ---: |
-| Unpack all of the source | 201 s | 2.5 s |
-| Compile | 101 s | 45 s |
+| Work | Append service in memory | The same in the gateway | Local disk |
+| --- | ---: | ---: | ---: |
+| Unpack all of the source | 155 s | 70 s | 2.5 s |
+| Compile | 101 s | 97 s | 45 s |
 
-Unpacking makes about 7 commits per file, since every change is stored before its system call returns. Unpacking only `mm` and `kernel`, about 800 files, takes 2.3 s in memory and 5.2 s with `--ssd`, where each commit is synced to a local disk. With the [append service in the gateway](#one-process-for-the-gateway-and-the-append-service), unpacking all of the source took 31% less time and compiling 7% less, measured in turns. Compiling makes about 10 million FUSE requests, mostly to check directories on the paths of included files.
+Unpacking makes about 7 commits per file, since every change is stored before its system call returns. Unpacking only `mm` and `kernel`, about 800 files, takes about 1.7 s in memory and 4 s on an SSD tier, where each commit is synced to a local disk, and 0.7 s and 2.6 s with the [append service in the gateway](#one-process-for-the-gateway-and-the-append-service). Compiling makes about 10 million FUSE requests, mostly to check directories on the paths of included files.
 
 NFS and HTTP are not in the tables, and nothing has been measured over a network or on AWS S3.
 
@@ -125,7 +125,7 @@ Each gateway replays one append-only journal per volume into memory. To commit, 
 
 File data of more than 16 KiB goes to immutable objects of up to 4 MiB, uploaded in parallel before the commit that refers to them. Smaller writes travel inside the journal entry. The journal moves to a new object after 512 commits or 64 MiB. A checkpoint of the catalog starts the new one, and shares unchanged pages with its predecessor.
 
-A FUSE mount has up to eight threads. One of them serves while each request waits for the answer to the last, as with a single program, and all of them serve once requests overlap. The kernel would otherwise pass the requests of one program from CPU to CPU.
+A FUSE mount has up to eight threads. One of them serves while each request waits for the answer to the last, as with a single program, and all of them serve once requests overlap or one takes long. The kernel would otherwise pass the requests of one program from CPU to CPU.
 
 ### Read grants
 

@@ -2,7 +2,7 @@
 use crate::{
     router_with_retirement, s3,
     tier::{Tier, TierConfig},
-    turns::{self, Turns},
+    turns::{self, Side, Turns},
     wal::{Options as WalOptions, Wal},
     AppendService, Backend, Config, ProxyError,
 };
@@ -296,13 +296,15 @@ impl LocalService for Local {
         expected_offset: Option<u64>,
     ) -> LocalFuture<'a, Result<append::AppendReply, StatusCode>> {
         Box::pin(async move {
-            self.turns.give(key).await;
-            let reply = self
-                .backend
-                .append(key, request_id, payload, expected_offset)
-                .await
-                .map_err(status)?;
-            self.turns.taken(key);
+            self.turns.give(key, Side::Here).await;
+            let append = (self.backend).append(key, request_id, payload, expected_offset);
+            let reply = append.await.map_err(status);
+            match &reply {
+                Ok(_) => self.turns.landed(key, Side::Here),
+                Err(StatusCode::CONFLICT) => self.turns.refused(key, Side::Here),
+                Err(_) => {}
+            }
+            let reply = reply?;
             Ok(append::AppendReply {
                 receipt: reply.receipt,
                 replayed: reply.replayed,

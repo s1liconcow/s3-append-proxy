@@ -232,6 +232,11 @@ impl AppendClient {
             .map_err(Error::Status)
     }
 
+    /// Whether the service runs in this process.
+    pub fn is_local(&self) -> bool {
+        matches!(self.route, Route::Local(_))
+    }
+
     /// The service in this process, if it can serve this object directly.
     fn local(&self, key: &str) -> Option<&dyn LocalService> {
         match &self.route {
