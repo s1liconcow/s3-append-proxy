@@ -228,21 +228,15 @@ impl Mount {
 
     #[cfg(target_os = "macos")]
     fn options(name: &str, ttl: Duration) -> Vec<MountOption> {
-        let mut options = vec![
+        vec![
             MountOption::FSName(name.into()),
             MountOption::NoAtime,
             MountOption::NoDev,
             MountOption::NoSuid,
-        ];
-        if cfg!(feature = "system-mount") {
+            MountOption::AutoUnmount,
             // The NFS client counts whole seconds.
-            let seconds = ttl.as_secs();
-            options.push(MountOption::CUSTOM(format!("actimeo={seconds}")));
-            options.push(MountOption::AutoUnmount);
-        } else {
-            options.push(MountOption::CUSTOM(format!("volname={name}")));
-        }
-        options
+            MountOption::CUSTOM(format!("actimeo={}", ttl.as_secs())),
+        ]
     }
 
     #[cfg(not(target_os = "macos"))]

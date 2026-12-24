@@ -10,12 +10,6 @@ license.workspace = true
 name = "s3afs"
 path = "src/main.rs"
 
-[features]
-default = ["system-mount"]
-# Mount through the NFS client of macOS. Without this, mounting on macOS needs
-# macFUSE. Other systems are not affected.
-system-mount = ["fuser/experimental-macos-nfs"]
-
 [dependencies]
 anyhow.workspace = true
 append-fs-client = { path = "../append-fs-client" }
@@ -43,6 +37,11 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+# macOS mounts through its own NFS client. macFUSE would need an installation,
+# keeps old contents after changes from elsewhere, and does not pass on locks.
+[target.'cfg(target_os = "macos")'.dependencies]
+fuser = { version = "0.23", default-features = false, features = ["experimental-macos-nfs"] }
 
 [dev-dependencies]
 object_store.workspace = true
