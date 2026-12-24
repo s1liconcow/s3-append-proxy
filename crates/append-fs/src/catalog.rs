@@ -591,7 +591,7 @@ mod tests {
                         }
                     }
                 }
-                if random(&mut seed) % 4 == 0 {
+                if random(&mut seed).is_multiple_of(4) {
                     txn.rollback(point);
                     model = before;
                 }

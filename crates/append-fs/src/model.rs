@@ -395,7 +395,7 @@ mod tests {
 
     #[test]
     fn extent_slices_and_joins_keep_valid_checksums() {
-        let data: Vec<u8> = (0..300_000u32).map(|n| (n * 7 >> 3) as u8).collect();
+        let data: Vec<u8> = (0..300_000u32).map(|n| ((n * 7) >> 3) as u8).collect();
         let whole = Extent::whole(Object::Pack(9), 0, data.len() as u32, checksums(&data));
         for (from, to) in [
             (0, 1),
