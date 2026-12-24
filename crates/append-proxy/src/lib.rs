@@ -33,6 +33,7 @@ use object_store::{
 };
 use serde::Serialize;
 use std::{
+    borrow::Borrow,
     future::Future,
     ops::Range,
     sync::{
@@ -537,7 +538,7 @@ fn manifest_etag(manifest: &Manifest) -> Result<String, ProxyError> {
 
 fn read_entries<F, Fetch>(
     full_length: u64,
-    entries: Vec<Entry>,
+    entries: impl IntoIterator<Item = impl Borrow<Entry>>,
     etag: String,
     range_header: Option<&str>,
     config: &Config,
@@ -553,11 +554,12 @@ where
         .into_iter()
         .enumerate()
         .filter_map(|(index, entry)| {
+            let entry = entry.borrow();
             let start = range.start.max(entry.offset);
             let end = range.end.min(entry.offset + entry.length);
             (start < end).then(|| {
                 let slice = (start - entry.offset) as usize..(end - entry.offset) as usize;
-                (index as u64 + 1, entry, slice)
+                (index as u64 + 1, entry.clone(), slice)
             })
         })
         .collect();
@@ -732,11 +734,7 @@ impl Backend {
         match self {
             Self::Wal(service) => Ok(Pinned::Wal(service.view(key, range, head).await?)),
             Self::Direct(service) => Ok(Pinned::Direct(service, service.head(key).await?)),
-            Self::Tiered(service) => {
-                let manifest = service.snapshot(key).await?;
-                let etag = manifest_etag(&manifest)?;
-                Ok(Pinned::Tiered(service, manifest, etag))
-            }
+            Self::Tiered(service) => Ok(Pinned::Tiered(service, service.record(key).await?)),
         }
     }
 }
@@ -746,7 +744,7 @@ impl Backend {
 enum Pinned<'a> {
     Wal(wal::View),
     Direct(&'a AppendService, Head),
-    Tiered(&'a tier::Tier, Manifest, String),
+    Tiered(&'a tier::Tier, Arc<tier::Record>),
 }
 
 impl Pinned<'_> {
@@ -754,7 +752,7 @@ impl Pinned<'_> {
         match self {
             Self::Wal(view) => (view.length, &view.etag),
             Self::Direct(_, head) => (head.root.length, &head.etag),
-            Self::Tiered(_, manifest, tag) => (manifest.length, tag),
+            Self::Tiered(_, record) => (record.manifest.length, record.etag()),
         }
     }
 
@@ -762,7 +760,9 @@ impl Pinned<'_> {
         match self {
             Self::Wal(view) => Ok(view.read()),
             Self::Direct(service, head) => service.read_head(head, range).await,
-            Self::Tiered(service, manifest, _) => service.read_manifest(key, manifest, range),
+            Self::Tiered(service, record) => {
+                service.read_committed(key, &record.manifest, record.etag().to_owned(), range)
+            }
         }
     }
 }

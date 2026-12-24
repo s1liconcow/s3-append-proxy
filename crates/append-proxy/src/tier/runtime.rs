@@ -1,4 +1,5 @@
 use super::{
+    manifests::Record,
     replica::{Position, Replica},
     store::Store,
     Command, DrainRecord, Limits,
@@ -67,7 +68,7 @@ enum Event {
         delivered: bool,
     },
     Write(Command, Answer<Option<AppendReply>>),
-    Read(String, Answer<Manifest>),
+    Read(String, Answer<Arc<Record>>),
     Contains(String, Answer<bool>),
     Payload(String, u64, Answer<Option<Bytes>>),
     Drain(String, usize, usize, Answer<Option<Vec<DrainRecord>>>),
@@ -428,6 +429,10 @@ impl Tier {
     }
 
     pub async fn snapshot(&self, key: &str) -> Result<Manifest, ProxyError> {
+        Ok(self.record(key).await?.manifest.clone())
+    }
+
+    pub(crate) async fn record(&self, key: &str) -> Result<Arc<Record>, ProxyError> {
         validate_object_key(key).map_err(crate::core_error)?;
         if self.recover_from_archive {
             self.import_archived(key).await?;
@@ -445,6 +450,17 @@ impl Tier {
         manifest: Manifest,
         range: Option<&str>,
     ) -> Result<ReadResult, ProxyError> {
+        let etag = manifest_etag(&manifest)?;
+        self.read_committed(key, &manifest, etag, range)
+    }
+
+    pub(crate) fn read_committed(
+        &self,
+        key: &str,
+        manifest: &Manifest,
+        etag: String,
+        range: Option<&str>,
+    ) -> Result<ReadResult, ProxyError> {
         let group = self.group(key).clone();
         let key = Arc::<str>::from(key);
         let archive = self.archive.clone();
@@ -452,10 +468,9 @@ impl Tier {
         let selection = crate::parse_range(range, manifest.length)?;
         let archived_snapshot = Arc::new(Mutex::new(None::<(u64, Vec<append_core::Entry>)>));
         let io_timeout = self.config.io_timeout;
-        let etag = manifest_etag(&manifest)?;
         read_entries(
             manifest.length,
-            manifest.entries,
+            &manifest.entries,
             etag,
             range,
             &self.config,
@@ -642,7 +657,7 @@ impl Tier {
 }
 
 type WriteReplies = BTreeMap<Position, Answer<Option<AppendReply>>>;
-type ReadReplies = BTreeMap<u64, (String, Answer<Manifest>)>;
+type ReadReplies = BTreeMap<u64, (String, Answer<Arc<Record>>)>;
 
 fn run_group(
     mut replica: Replica,
@@ -675,11 +690,11 @@ fn run_group(
         }
         for ticket in output.reads {
             if let Some((key, reply)) = reads.remove(&ticket) {
-                let manifest = match replica.store.manifest(&key)? {
-                    Some(m) if m.generation == 0 => Err(ProxyError::Retired),
+                let record = match replica.store.record(&key)? {
+                    Some(r) if r.manifest.generation == 0 => Err(ProxyError::Retired),
                     other => other.ok_or(ProxyError::NotFound),
                 };
-                let _ = reply.send(manifest);
+                let _ = reply.send(record);
             }
         }
         if !replica.is_leader() {
