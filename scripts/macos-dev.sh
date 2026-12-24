@@ -6,7 +6,7 @@ man mount_nfs | col -b | sed -n '1,420p' | grep -v '^$' > /tmp/man.txt; cat /tmp
 cargo test --release --locked -p append-fs-client -p append-fs 2>&1 | tail -40
 cat > /tmp/probe.py <<'P'
 import sys, tempfile, time, os, traceback, subprocess, faulthandler
-faulthandler.dump_traceback_later(420, exit=True)
+faulthandler.dump_traceback_later(300, exit=True)
 sys.path.insert(0, 'crates/append-fs/tests')
 import frontends as f
 from rig import *
@@ -39,6 +39,7 @@ with tempfile.TemporaryDirectory() as d:
         step("relaxed", lambda: f.relaxed(rig))
         step("check", lambda: print(rig.s3afs("check", "--data")))
     finally:
+        print(subprocess.run('tail -n +1 ~/Library/Logs/DiagnosticReports/*.ips | grep -v uuid | head -c 60000', shell=True, capture_output=True, text=True).stdout)
         for log in sorted(rig.directory.glob("*.log")):
             print("---", log.name, log.read_text(errors="replace")[-3000:])
         for path in reversed(rig.mounts): unmount(path)

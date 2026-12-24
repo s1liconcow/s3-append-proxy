@@ -166,10 +166,15 @@ mod os {
         libc::linkat(from.0, from.1, to.0, to.1, flags)
     }
 
+    /// `getcwd` opens the directory through this library, which would ask again.
     pub unsafe fn cwd() -> Option<Vec<u8>> {
-        let mut buffer = [0; libc::PATH_MAX as usize];
-        let path = libc::getcwd(buffer.as_mut_ptr(), buffer.len());
-        (!path.is_null()).then(|| CStr::from_ptr(path).to_bytes().to_vec())
+        let mut info: libc::proc_vnodepathinfo = std::mem::zeroed();
+        let size = size_of::<libc::proc_vnodepathinfo>() as c_int;
+        let into = (&raw mut info).cast();
+        let kind = libc::PROC_PIDVNODEPATHINFO;
+        let filled = libc::proc_pidinfo(libc::getpid(), kind, 0, into, size);
+        let path = CStr::from_ptr((&raw const info.pvi_cdir.vip_path).cast()).to_bytes();
+        (filled == size && !path.is_empty()).then(|| path.to_vec())
     }
 
     /// The path of an open directory.
