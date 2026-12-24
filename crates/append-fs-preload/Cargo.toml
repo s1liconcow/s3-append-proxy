@@ -1,0 +1,17 @@
+[package]
+name = "append-fs-preload"
+description = "LD_PRELOAD access to the S3 Append Filesystem without a mount"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "s3afs_preload"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+append-fs-client = { path = "../append-fs-client" }
+libc = "0.2"

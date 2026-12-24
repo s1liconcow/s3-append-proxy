@@ -1,0 +1,15 @@
+[package]
+name = "append-fs-client"
+description = "Wire protocol, blocking client and C API for the S3 Append Filesystem"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "s3afs"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+libc = "0.2"
+minicbor = { version = "2", features = ["alloc", "derive"] }
