@@ -56,6 +56,8 @@ target/release/append-proxy --ssd-dir .local/voter-3 --node-id 3 \
 
 Use one durable SSD directory per voter and keep its node ID, peer origins, shard count, archive target, prefix and storage limits consistent across restarts. Membership and shard count are fixed for the lifetime of the data directories. A voter must reopen its original durable database after an outage. Replacing a voter with an empty database under the old ID, restoring a stale copy of a voter in place, and changing membership online are outside the supported recovery procedure. In production, spread replicas across independent failure domains.
 
+Run `append-proxy --prepare` with the same options before each start to enforce part of this. It records the directory's identity, the voters and the shard count in the bucket, and fails if a voter comes back with another directory. The [deployment configurations](../deploy/README.md) do so.
+
 A proxy can return 503 during election, overload, quorum loss or an ambiguous append. Retry with the original idempotency key, body and expected offset. Clients should be able to reach both public proxies. Drain retries safely after a lost S3 response. The archive verifies the payload SHA-256 from the committed manifest, compares the archived receipt against the committed offset and generation, and evicts staging only after commit of the archival watermark. A pinned read can resolve the same logical record from either tier after eviction.
 
 See the [verification report](tier-verification.md) for the fault model and retained evidence.

@@ -1,5 +1,6 @@
 use append_proxy::server;
 use clap::Parser;
+use tokio::signal::unix::{signal, SignalKind};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -10,8 +11,12 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| "append_proxy=info".into()),
         )
         .init();
-    server::run(args, async {
-        let _ = tokio::signal::ctrl_c().await;
+    let mut terminate = signal(SignalKind::terminate())?;
+    server::run(args, async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
     })
     .await
 }

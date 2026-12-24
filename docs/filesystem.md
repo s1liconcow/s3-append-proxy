@@ -143,7 +143,7 @@ That run used the append service's memory. With every write going to a RustFS S3
 
 | Work | Append service in memory | The same in the gateway | Local disk |
 | --- | ---: | ---: | ---: |
-| Unpack all of the source | 155 s | 70 s | 2.5 s |
+| Unpack all of the source | 155 s | 65 s | 2.5 s |
 | Compile | 101 s | 97 s | 45 s |
 
 Unpacking makes about 7 commits per file, since every change is stored before its system call returns. Unpacking only `mm` and `kernel`, about 800 files, takes about 1.7 s in memory and 4 s on an SSD tier, where each commit is synced to a local disk, and 0.7 s and 2.6 s with the [append service in the gateway](#one-process-for-the-gateway-and-the-append-service). Compiling makes about 10 million FUSE requests, mostly to check directories on the paths of included files.

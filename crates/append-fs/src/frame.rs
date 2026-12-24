@@ -60,6 +60,15 @@ pub fn split(bytes: &[u8]) -> Result<(&[u8], &[u8])> {
     Ok(bytes.split_at(total))
 }
 
+/// A digest that identifies frames made in this process. A single frame has
+/// one already.
+pub fn identity(frames: &[u8]) -> Digest {
+    match split(frames) {
+        Ok((frame, [])) => frame[frame.len() - TRAILER..][..32].try_into().unwrap(),
+        _ => digest(frames),
+    }
+}
+
 /// Validate one complete frame and return its kind and payload.
 pub fn decode(bytes: &[u8]) -> Result<(u8, &[u8])> {
     let (frame, rest) = split(bytes)?;
@@ -71,4 +80,20 @@ pub fn decode(bytes: &[u8]) -> Result<(u8, &[u8])> {
         "metadata frame is damaged"
     );
     Ok((frame[8], &frame[HEADER..body]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identities_differ_between_frames() {
+        let (one, two) = (encode(BATCH, b"one"), encode(BATCH, b"two"));
+        let both = [one.clone(), two.clone()].concat();
+        assert_eq!(identity(&one), digest(&one[..one.len() - TRAILER]));
+        let all = [&one[..], &two, &both, &both[1..], b""].map(identity);
+        for (index, identity) in all.iter().enumerate() {
+            assert!(!all[..index].contains(identity));
+        }
+    }
 }

@@ -1,0 +1,16 @@
+[Unit]
+Description=S3 append proxy node
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/sbin/append-node run
+Restart=always
+RestartSec=5
+# The first start installs Docker and may compile the image.
+TimeoutStartSec=infinity
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
