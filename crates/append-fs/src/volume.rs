@@ -66,8 +66,8 @@ pub struct Options {
     pub grant: GrantOptions,
     /// Give up on an unavailable append service after this long.
     pub deadline: Duration,
-    /// Let mounts create files named `._*`, where macOS keeps extended attributes.
-    pub apple_double: bool,
+    /// Store files of mounts in which macOS keeps nothing but its own tag.
+    pub keep_tags: bool,
 }
 
 impl Default for Options {
@@ -83,7 +83,7 @@ impl Default for Options {
             lease: Duration::from_secs(60),
             grant: GrantOptions::default(),
             deadline: Duration::from_secs(30),
-            apple_double: !cfg!(target_os = "macos"),
+            keep_tags: !cfg!(target_os = "macos"),
         }
     }
 }

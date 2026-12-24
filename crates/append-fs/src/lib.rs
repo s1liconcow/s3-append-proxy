@@ -21,5 +21,6 @@ pub mod nfs;
 pub mod ops;
 mod readers;
 mod store;
+mod tags;
 pub mod vfs;
 pub mod volume;

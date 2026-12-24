@@ -260,23 +260,48 @@ def preload(gateway):
 
 
 def attributes(places):
-    """macOS must not keep extended attributes in `._*` files on a mount."""
+    """macOS keeps extended attributes in `._*` files, but not for its own tag alone."""
+    def call(*command):
+        return subprocess.run(command, check=True, capture_output=True, text=True).stdout
+
+    def names(directory):
+        return sorted(path.name for path in directory.iterdir())
+
     for name, place in places.items():
         place = place / f"attributes-{name}"
         place.mkdir()
-        (place / "file").write_text("text")
-        tag = subprocess.run(["/usr/bin/xattr", "-w", "user.tag", "value", place / "file"],
-                             capture_output=True, text=True)
-        check((tag.returncode != 0, "not permitted" in tag.stderr), (True, True),
-              f"extended attribute over {name}: {tag.stderr}")
-        subprocess.run(["/bin/cp", "-p", ROOT / "Cargo.toml", place / "copy"], check=True)
-        subprocess.run(["/usr/bin/git", "init", "-q", place / "git"], check=True)
-        commit = "add -A && {0} -c user.name=test -c user.email=test commit -qm test && {0} fsck"
-        git = f"/usr/bin/git -C {place}/git"
-        subprocess.run(f"touch {place}/git/file && {git} {commit.format(git)}", shell=True,
-                       check=True, capture_output=True)
-        left = [str(path) for path in place.rglob("*") if path.name.startswith("._")]
-        check(left, [], f"files for extended attributes over {name}")
+        file = place / "file"
+        file.write_text("text")
+        check(names(place), ["file"], f"a new file over {name}")
+        call("/usr/bin/xattr", "-w", "user.tag", "value", file)
+        check(call("/usr/bin/xattr", "-p", "user.tag", file), "value\n", f"attribute over {name}")
+        check(names(place), ["._file", "file"], f"a file with an attribute over {name}")
+        with tempfile.TemporaryDirectory() as local:
+            download = Path(local, "download")
+            download.write_text("text")
+            mark = "0081;00000000;test;"
+            call("/usr/bin/xattr", "-w", "com.apple.quarantine", mark, download)
+            call("/bin/cp", "-p", download, place)
+            check((place / "download").read_text(), "text", f"downloaded file over {name}")
+            kept = call("/usr/bin/xattr", "-p", "com.apple.quarantine", place / "download")
+            check(kept.split(";")[0], mark.split(";")[0], f"mark of a download over {name}")
+        for left in ("file", "download"):
+            (place / left).unlink()
+        check(names(place), [], f"attributes of removed files over {name}")
+        # It has names like `__init__.py`, for which rsync makes files named `.__*`.
+        source = ROOT / "crates/s3-proxy-python"
+        for tool in (["/bin/cp", "-Rp"], ["/usr/bin/ditto"], ["/usr/bin/rsync", "-a"]):
+            copy = place / Path(tool[0]).name
+            call(*tool, f"{source}/", copy)
+            call("/usr/bin/diff", "-r", "-x", "._*", source, copy)
+        call("/usr/bin/git", "init", "-q", place / "git")
+        (place / "git/file").touch()
+        git = ["/usr/bin/git", "-C", place / "git", "-c", "user.name=test", "-c", "user.email=test"]
+        call(*git, "add", "-A")
+        call(*git, "commit", "-qm", "test")
+        call(*git, "fsck")
+        extra = [str(path) for path in (place / "git").rglob("._*")]
+        check(extra, [], f"files for extended attributes over {name}")
         shutil.rmtree(place)
 
 
@@ -372,7 +397,7 @@ def run(proxy_args, env, kernel_nfs, embedded):
         ]
         if MACOS:
             mounts = {"mount": first.mount, "nfs": rig.directory / "first-nfs"}
-            steps.append(("no files for extended attributes", lambda: attributes(mounts)))
+            steps.append(("extended attributes and copies with the tools of macOS", lambda: attributes(mounts)))
         for name, step in steps:
             started = time.monotonic()
             step()

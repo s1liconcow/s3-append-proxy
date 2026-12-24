@@ -5,6 +5,7 @@ use crate::{
     data::{Stream, WriteOptions},
     model::*,
     ops::{conflict, fail, Cred, Errno, New, Op, Out, Res, EXEC, READ, WRITE},
+    tags::Tags,
     volume::Volume,
 };
 use bytes::Bytes;
@@ -70,12 +71,12 @@ impl Place {
     }
 }
 
-fn attr(catalog: &Catalog, ino: u64) -> Res<Attr> {
+pub(crate) fn attr(catalog: &Catalog, ino: u64) -> Res<Attr> {
     let value = catalog.get(&inode_key(ino)).ok_or(Errno(libc::ESTALE))?;
     Ok(decode::<Inode>(value)?.attr(ino))
 }
 
-fn find(catalog: &Catalog, parent: u64, name: &[u8]) -> Res<Option<(u64, Kind)>> {
+pub(crate) fn find(catalog: &Catalog, parent: u64, name: &[u8]) -> Res<Option<(u64, Kind)>> {
     Ok(match catalog.get(&dentry_key(parent, name)) {
         Some(value) => Some(decode_dentry(value)?),
         None => None,
@@ -203,21 +204,13 @@ fn walk(
 #[derive(Clone)]
 pub struct Fs {
     pub volume: Arc<Volume>,
+    pub(crate) tags: Option<Arc<Tags>>,
 }
 
 impl Fs {
     pub fn new(volume: Arc<Volume>) -> Self {
-        Self { volume }
-    }
-
-    /// Whether a mount may create a file of this name. macOS tags most files
-    /// that programs create, and would put each tag in a file of its own. Those
-    /// break git repositories, and show up on all other hosts.
-    pub fn check_new_name(&self, name: &[u8]) -> Res<()> {
-        if name.starts_with(b"._") && !self.volume.options.apple_double {
-            return fail(libc::ENOTSUP);
-        }
-        Ok(())
+        let tags = (!volume.options.keep_tags).then(Arc::default);
+        Self { volume, tags }
     }
 
     pub async fn walk(
@@ -296,7 +289,10 @@ impl Fs {
             }
             _ => match find(&state.catalog, parent, name)? {
                 Some((ino, _)) => ino,
-                None => return fail(libc::ENOENT),
+                None => {
+                    let tag = self.find_tag(parent, name).ok_or(Errno(libc::ENOENT))?;
+                    return Ok(Found::Attr(tag, Duration::ZERO));
+                }
             },
         };
         if self.volume.is_dirty(ino) {
@@ -314,12 +310,17 @@ impl Fs {
     }
 
     pub async fn getattr(&self, ino: u64) -> Res<Attr> {
-        self.volume.observe(ino).await?;
-        attr(&self.volume.state().catalog, ino)
+        if let Some(ino) = self.stored(ino) {
+            self.volume.observe(ino).await?;
+        }
+        self.cached_attr(ino)
     }
 
     /// Like `getattr`, with how long the kernel may keep the result.
     pub(crate) async fn getattr_lent(&self, ino: u64) -> Res<(Attr, Duration)> {
+        if self.stored(ino) != Some(ino) {
+            return Ok((self.getattr(ino).await?, Duration::ZERO));
+        }
         self.volume.observe(ino).await?;
         let state = self.volume.state();
         let time = self.volume.lend(&state, ino);
@@ -328,7 +329,11 @@ impl Fs {
 
     /// Attributes at the current replica position, without a freshness check.
     pub fn cached_attr(&self, ino: u64) -> Res<Attr> {
-        attr(&self.volume.state().catalog, ino)
+        let Some(stored) = self.stored(ino) else {
+            return self.tag_attr(ino);
+        };
+        let attr = attr(&self.volume.state().catalog, stored)?;
+        Ok(Attr { ino, ..attr })
     }
 
     pub async fn readlink(&self, ino: u64) -> Res<Vec<u8>> {
@@ -458,13 +463,17 @@ impl Fs {
     }
 
     pub async fn unlink(&self, cred: &Cred, parent: u64, name: &[u8], dir: bool) -> Res<()> {
+        let tag = self.forget_tag(parent, name);
         let op = Op::Unlink {
             cred: cred.clone(),
             parent,
             name: name.to_vec(),
             dir,
         };
-        self.volume.submit(op).await.map(|_| ())
+        match self.volume.submit(op).await {
+            Err(Errno(libc::ENOENT)) if tag => Ok(()),
+            result => result.map(|_| ()),
+        }
     }
 
     pub async fn rename(
@@ -474,13 +483,22 @@ impl Fs {
         to: (u64, &[u8]),
         noreplace: bool,
     ) -> Res<()> {
+        let tag = self.forget_tag(from.0, from.1);
+        self.forget_tag(to.0, to.1);
         let op = Op::Rename {
             cred: cred.clone(),
             from: (from.0, from.1.to_vec()),
             to: (to.0, to.1.to_vec()),
             noreplace,
         };
-        self.volume.submit(op).await.map(|_| ())
+        match self.volume.submit(op).await {
+            // The new name must not keep the attributes of a replaced file.
+            Err(Errno(libc::ENOENT)) if tag => match self.unlink(cred, to.0, to.1, false).await {
+                Err(Errno(libc::ENOENT)) => Ok(()),
+                result => result,
+            },
+            result => result.map(|_| ()),
+        }
     }
 
     pub async fn setattr(
@@ -491,23 +509,58 @@ impl Fs {
         writable: bool,
         guard: Option<i64>,
     ) -> Res<Attr> {
-        self.volume.flush(ino).await?;
+        let Some(stored) = self.stored(ino) else {
+            return self.set_tag_attr(cred, ino, set, writable);
+        };
+        self.volume.flush(stored).await?;
         let op = Op::SetAttr {
             cred: cred.clone(),
-            ino,
+            ino: stored,
             set,
             writable,
             guard,
         };
-        Ok(self.node(op).await?.0)
+        let attr = self.node(op).await?.0;
+        Ok(Attr { ino, ..attr })
+    }
+
+    pub async fn read(
+        &self,
+        ino: u64,
+        offset: u64,
+        len: usize,
+        stream: Option<&Stream>,
+    ) -> Res<Bytes> {
+        match self.stored(ino) {
+            Some(ino) => self.volume.read(ino, offset, len, stream).await,
+            None => self.read_tag(ino, offset, len),
+        }
+    }
+
+    pub async fn write(&self, ino: u64, data: Bytes, options: WriteOptions) -> Res<(u64, u64)> {
+        let stored = match self.stored(ino) {
+            Some(ino) => ino,
+            None => match self.write_tag(ino, options.at, &data).await? {
+                Ok(written) => return Ok(written),
+                Err(stored) => stored,
+            },
+        };
+        self.volume.write(stored, data, options).await
+    }
+
+    /// Wait until earlier writes are durable.
+    pub async fn flush(&self, ino: u64) -> Res<()> {
+        match self.stored(ino) {
+            Some(ino) => self.volume.flush(ino).await,
+            None => Ok(()),
+        }
     }
 
     /// Open an existing inode. The handle keeps its contents after unlinking.
     pub async fn open(&self, cred: &Cred, ino: u64, flags: i32) -> Res<Arc<Handle>> {
         self.join().await?;
         let mut handle = Handle::new(self, ino, flags);
-        self.volume.observe(ino).await?;
-        handle.attr = attr(&self.volume.state().catalog, ino)?;
+        handle.attr = self.getattr(ino).await?;
         if handle.attr.nlink == 0 {
             return fail(libc::ENOENT);
         }
@@ -520,6 +573,25 @@ impl Fs {
             handle.attr = self.setattr(cred, ino, set, false, None).await?;
         }
         Ok(Arc::new(handle))
+    }
+
+    /// Create and open a file for a mount, where some hold attributes.
+    pub async fn open_new(
+        &self,
+        cred: &Cred,
+        parent: u64,
+        name: &[u8],
+        flags: i32,
+        mode: u32,
+    ) -> Res<Arc<Handle>> {
+        let exclusive = flags & libc::O_EXCL != 0;
+        match self.create_tag(cred, parent, name, mode, exclusive).await? {
+            Some(tag) => self.open(cred, tag.ino, flags & !libc::O_CREAT).await,
+            None => {
+                let flags = flags | libc::O_CREAT;
+                self.open_name(cred, parent, name, flags, mode).await
+            }
+        }
     }
 
     /// Open a name, creating a regular file if `O_CREAT` is set.
@@ -578,6 +650,9 @@ impl Fs {
 
     /// Report a conflicting lock, if any.
     pub async fn get_lock(&self, ino: u64, lock: &Lock) -> Res<Option<Lock>> {
+        let Some(ino) = self.stored(ino) else {
+            return Ok(None);
+        };
         self.volume.refresh().await?;
         let state = self.volume.state();
         let held = match state.catalog.get(&locks_key(ino)) {
@@ -593,6 +668,10 @@ impl Fs {
         if lock.start >= lock.end {
             return fail(libc::EINVAL);
         }
+        // The system that made a file in memory orders its own users.
+        let Some(ino) = self.stored(ino) else {
+            return Ok(());
+        };
         if lock.kind == LockKind::Unlock {
             // Most files are never locked, so avoid committing for them.
             let state = self.volume.state();
@@ -783,10 +862,8 @@ impl Handle {
         if self.attr.kind == Kind::Dir {
             return fail(libc::EISDIR);
         }
-        let volume = &self.fs.volume;
-        let bytes = volume
-            .read(self.ino, offset, len, Some(&self.stream))
-            .await?;
+        let stream = Some(&self.stream);
+        let bytes = self.fs.read(self.ino, offset, len, stream).await?;
         // The read refreshed the replica, so this sees a fence it passed.
         self.valid()?;
         Ok(bytes)
@@ -813,11 +890,11 @@ impl Handle {
             clear_ids,
             key,
         };
-        volume.write(self.ino, data, options).await
+        self.fs.write(self.ino, data, options).await
     }
 
     pub async fn sync(&self) -> Res<()> {
-        self.fs.volume.flush(self.ino).await?;
+        self.fs.flush(self.ino).await?;
         self.valid()
     }
 

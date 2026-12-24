@@ -83,9 +83,9 @@ enum Command {
 #[derive(Clone, Copy, Default, ValueEnum)]
 enum AppleDouble {
     #[cfg_attr(not(target_os = "macos"), default)]
-    Allow,
+    Keep,
     #[cfg_attr(target_os = "macos", default)]
-    Refuse,
+    Filter,
 }
 
 #[derive(Args)]
@@ -125,8 +125,9 @@ struct Serve {
     /// Give NFS callers with user ID 0 full access.
     #[arg(long, requires = "nfs")]
     nfs_no_root_squash: bool,
-    /// Whether mounts may create files named `._*`. macOS makes them for extended
-    /// attributes, which volumes do not have. The default is `refuse` on macOS.
+    /// What to do with the `._*` files in which macOS keeps extended attributes on
+    /// mounts. `filter`, the default on macOS, does not store those with nothing
+    /// but the tag that macOS puts on most new files.
     #[arg(long, value_enum, default_value_t)]
     apple_double: AppleDouble,
     /// Acknowledge writes from memory and publish them on fsync, on close or
@@ -312,7 +313,7 @@ async fn run(serve: Serve) -> Result<()> {
             probes: serve.grant_probes,
             quiet: Duration::from_millis(serve.grant_quiet_ms),
         },
-        apple_double: matches!(serve.apple_double, AppleDouble::Allow),
+        keep_tags: matches!(serve.apple_double, AppleDouble::Keep),
         ..Options::default()
     };
     // Bind everything before reporting that the gateway is ready.

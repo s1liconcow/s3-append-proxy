@@ -601,11 +601,8 @@ impl Filesystem for Mount {
         let cred = Self::cred(owner.uid, owner.gid);
         let mode = u32::from(mode.bits()) & 0o7777;
         self.run(async move {
-            if let Err(code) = fs.check_new_name(&name) {
-                return reply.error(error(code));
-            }
-            let flags = flags.0 | libc::O_CREAT;
-            match fs.open_name(&cred, parent.0, &name, flags, mode).await {
+            let flags = flags.0;
+            match fs.open_new(&cred, parent.0, &name, flags, mode).await {
                 Ok(handle) => {
                     let fh = next.fetch_add(1, Ordering::Relaxed);
                     let attr = file_attr(&handle.attr);
@@ -639,13 +636,11 @@ impl Filesystem for Mount {
                 readers.copy();
             }
             // The page cache also reads through write-only descriptors.
-            let fs = &handle.fs;
             let result = if handle.readable() {
                 handle.read(offset, size as usize).await
             } else {
-                fs.volume
-                    .read(handle.ino, offset, size as usize, None)
-                    .await
+                let fs = &handle.fs;
+                fs.read(handle.ino, offset, size as usize, None).await
             };
             match result {
                 Ok(bytes) => reply.data(&bytes),
@@ -702,7 +697,7 @@ impl Filesystem for Mount {
             let fs = &handle.fs;
             fs.unlock(ino.0, LockClass::Posix, lock_owner.0, handle.lease)
                 .await;
-            fs.volume.flush(ino.0).await
+            fs.flush(ino.0).await
         });
     }
 
