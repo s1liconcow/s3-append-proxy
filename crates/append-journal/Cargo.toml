@@ -19,3 +19,9 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+append-proxy = { path = "../append-proxy" }
+axum.workspace = true
+object_store.workspace = true
+tempfile = "3"
