@@ -1,18 +1,75 @@
 --- a/src/server.h
 +++ b/src/server.h
-@@ -2856,6 +2856,9 @@
+@@ -2856,6 +2856,17 @@
  
  /* AOF persistence */
  void flushAppendOnlyFile(int force);
 +void loadS3Journal(void);
-+int s3_redis_recover(int fd);
++int startS3Checkpoint(void);
++int s3CheckpointInProgress(void);
++void s3CheckpointChildDone(int exitcode, int bysignal);
++void s3CheckpointCron(void);
++int s3_redis_recover(int fd, uint64_t *checkpoint_bytes);
 +int s3_redis_commit(const unsigned char *data, size_t len);
++int s3_redis_checkpoint_begin(void);
++int s3_redis_checkpoint_publish(int fd);
++int s3_redis_checkpoint_poll(void);
++int s3_redis_checkpoint_due(void);
  void feedAppendOnlyFile(int dictid, robj **argv, int argc);
  void aofRemoveTempFile(pid_t childpid);
  int rewriteAppendOnlyFileBackground(void);
 --- a/src/server.c
 +++ b/src/server.c
-@@ -2075,9 +2075,7 @@
+@@ -1182,7 +1182,7 @@
+             if (server.child_type == CHILD_TYPE_RDB) {
+                 backgroundSaveDoneHandler(exitcode, bysignal);
+             } else if (server.child_type == CHILD_TYPE_AOF) {
+-                backgroundRewriteDoneHandler(exitcode, bysignal);
++                s3CheckpointChildDone(exitcode, bysignal);
+             } else if (server.child_type == CHILD_TYPE_MODULE) {
+                 ModuleForkDoneHandler(exitcode, bysignal);
+             } else {
+@@ -1379,11 +1379,12 @@
+ 
+     /* Start a scheduled AOF rewrite if this was requested by the user while
+      * a BGSAVE was in progress. */
+-    if (!hasActiveChildProcess() &&
++    s3CheckpointCron();
++    if (!hasActiveChildProcess() && !s3CheckpointInProgress() &&
+         server.aof_rewrite_scheduled &&
+         !aofRewriteLimited())
+     {
+-        rewriteAppendOnlyFileBackground();
++        startS3Checkpoint();
+     }
+ 
+     /* Check if a background saving or AOF rewrite in progress terminated. */
+@@ -1418,16 +1419,19 @@
+ 
+         /* Trigger an AOF rewrite if needed. */
+         if (server.aof_state == AOF_ON &&
+-            !hasActiveChildProcess() &&
++            !hasActiveChildProcess() && !s3CheckpointInProgress() &&
+             server.aof_rewrite_perc &&
+-            server.aof_current_size > server.aof_rewrite_min_size)
++            (server.aof_current_size > server.aof_rewrite_min_size ||
++             s3_redis_checkpoint_due()))
+         {
+             long long base = server.aof_rewrite_base_size ?
+                 server.aof_rewrite_base_size : 1;
+             long long growth = (server.aof_current_size*100/base) - 100;
+-            if (growth >= server.aof_rewrite_perc && !aofRewriteLimited()) {
+-                serverLog(LL_NOTICE,"Starting automatic rewriting of AOF on %lld%% growth",growth);
+-                rewriteAppendOnlyFileBackground();
++            if (((server.aof_current_size > server.aof_rewrite_min_size &&
++                  growth >= server.aof_rewrite_perc) ||
++                 s3_redis_checkpoint_due()) && !aofRewriteLimited()) {
++                serverLog(LL_NOTICE,"Starting automatic s3-append checkpoint on %lld%% growth",growth);
++                startS3Checkpoint();
+             }
+         }
+     }
+@@ -2075,9 +2079,7 @@
      server.lruclock = getLRUClock();
      resetServerSaveParams();
  
@@ -23,18 +80,18 @@
  
      /* Replication related */
      server.masterhost = NULL;
-@@ -3034,6 +3032,10 @@
+@@ -3034,6 +3036,10 @@
          if (c->declared_name == NULL)
              break;
  
 +        /* This server owns one standalone dataset and its remote journal. */
-+        if (c->proc == bgrewriteaofCommand || c->proc == replicaofCommand ||
-+            c->proc == failoverCommand || c->proc == syncCommand)
++        if (c->proc == replicaofCommand || c->proc == failoverCommand ||
++            c->proc == syncCommand)
 +            continue;
          int retval1, retval2;
  
          c->fullname = sdsnew(c->declared_name);
-@@ -4395,13 +4397,8 @@
+@@ -4395,13 +4401,8 @@
          killAppendOnlyChild();
      }
      if (server.aof_state != AOF_OFF) {
@@ -49,7 +106,20 @@
      }
  
      /* Create a new RDB file before exiting. */
-@@ -7257,7 +7254,18 @@
+@@ -5801,10 +5802,10 @@
+             server.rdb_last_load_keys_expired,
+             server.rdb_last_load_keys_loaded,
+             server.aof_state != AOF_OFF,
+-            server.child_type == CHILD_TYPE_AOF,
++            s3CheckpointInProgress(),
+             server.aof_rewrite_scheduled,
+             (intmax_t)server.aof_rewrite_time_last,
+-            (intmax_t)((server.child_type != CHILD_TYPE_AOF) ?
++            (intmax_t)(!s3CheckpointInProgress() ?
+                 -1 : time(NULL)-server.aof_rewrite_time_start),
+             (server.aof_lastbgrewrite_status == C_OK) ? "ok" : "err",
+             server.stat_aof_rewrites,
+@@ -7257,7 +7258,18 @@
          if (server.sentinel_mode) loadSentinelConfigFromQueue();
          sdsfree(options);
      }
@@ -62,14 +132,14 @@
 +        exit(1);
 +    }
 +    if (!server.aof_enabled || server.aof_fsync != AOF_FSYNC_ALWAYS ||
-+        server.aof_rewrite_perc || server.aof_load_truncated || server.aof_no_fsync_on_rewrite) {
-+        serverLog(LL_WARNING,"The s3-append server requires appendonly yes, appendfsync always, auto-aof-rewrite-percentage 0, aof-load-truncated no and no-appendfsync-on-rewrite no.");
++        server.aof_load_truncated || server.aof_no_fsync_on_rewrite) {
++        serverLog(LL_WARNING,"The s3-append server requires appendonly yes, appendfsync always, aof-load-truncated no and no-appendfsync-on-rewrite no.");
 +        exit(1);
 +    }
  
      /* Do system checks */
  #ifdef __linux__
-@@ -7327,10 +7335,7 @@
+@@ -7327,10 +7339,7 @@
      if (!server.sentinel_mode) {
          /* Things not needed when running in Sentinel mode. */
          serverLog(LL_NOTICE,"Server initialized");
@@ -114,15 +184,6 @@
      createEnumConfig("oom-score-adj", NULL, MODIFIABLE_CONFIG, oom_score_adj_enum, server.oom_score_adj, OOM_SCORE_ADJ_NO, NULL, updateOOMScoreAdj),
      createEnumConfig("acl-pubsub-default", NULL, MODIFIABLE_CONFIG, acl_pubsub_default_enum, server.acl_pubsub_default, 0, NULL, NULL),
      createEnumConfig("sanitize-dump-payload", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, sanitize_dump_payload_enum, server.sanitize_dump_payload, SANITIZE_DUMP_NO, NULL, NULL),
-@@ -3170,7 +3170,7 @@
-     createIntConfig("databases", NULL, IMMUTABLE_CONFIG, 1, INT_MAX, server.dbnum, 16, INTEGER_CONFIG, NULL, NULL),
-     createIntConfig("port", NULL, MODIFIABLE_CONFIG, 0, 65535, server.port, 6379, INTEGER_CONFIG, NULL, updatePort), /* TCP port. */
-     createIntConfig("io-threads", NULL, DEBUG_CONFIG | IMMUTABLE_CONFIG, 1, 128, server.io_threads_num, 1, INTEGER_CONFIG, NULL, NULL), /* Single threaded by default */
--    createIntConfig("auto-aof-rewrite-percentage", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.aof_rewrite_perc, 100, INTEGER_CONFIG, NULL, NULL),
-+    createIntConfig("auto-aof-rewrite-percentage", NULL, IMMUTABLE_CONFIG, 0, INT_MAX, server.aof_rewrite_perc, 0, INTEGER_CONFIG, NULL, NULL),
-     createIntConfig("cluster-replica-validity-factor", "cluster-slave-validity-factor", MODIFIABLE_CONFIG, 0, INT_MAX, server.cluster_slave_validity_factor, 10, INTEGER_CONFIG, NULL, NULL), /* Slave max data age factor. */
-     createIntConfig("list-max-listpack-size", "list-max-ziplist-size", MODIFIABLE_CONFIG, INT_MIN, INT_MAX, server.list_max_listpack_size, -2, INTEGER_CONFIG, NULL, NULL),
-     createIntConfig("tcp-keepalive", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.tcpkeepalive, 300, INTEGER_CONFIG, NULL, NULL),
 --- a/src/aof.c
 +++ b/src/aof.c
 @@ -1128,7 +1128,11 @@
@@ -177,18 +238,17 @@
      if (fp == NULL) {
          int en = errno;
          if (redis_stat(aof_filepath, &sb) == 0 || errno != ENOENT) {
-@@ -1645,6 +1637,25 @@
-     fclose(fp);
-     sdsfree(aof_filepath);
+@@ -1647,6 +1639,28 @@
      return ret;
-+}
-+
+ }
+ 
 +/* Replay only verified, published flushes. tmpfile is unlinked and local
 + * persistence files from a previous process are never a recovery source. */
 +void loadS3Journal(void) {
 +    FILE *fp = tmpfile();
 +    struct redis_stat sb;
-+    if (fp == NULL || s3_redis_recover(fileno(fp)) != 0 ||
++    uint64_t checkpoint_bytes = 0;
++    if (fp == NULL || s3_redis_recover(fileno(fp), &checkpoint_bytes) != 0 ||
 +        redis_fstat(fileno(fp), &sb) != 0 || fseeko(fp, 0, SEEK_SET) != 0) {
 +        serverLog(LL_WARNING,"Unable to recover s3-append journal into a temporary file.");
 +        exit(1);
@@ -199,11 +259,15 @@
 +    stopLoading(ok);
 +    if (!ok) exit(1);
 +    server.aof_current_size = sb.st_size;
-+    serverLog(LL_NOTICE,"Replayed %lld bytes from s3-append.", (long long)sb.st_size);
- }
- 
++    server.aof_rewrite_base_size = checkpoint_bytes;
++    serverLog(LL_NOTICE,"Replayed %lld bytes from s3-append, including a %lld byte checkpoint.",
++        (long long)sb.st_size, (long long)checkpoint_bytes);
++}
++
  /* Load the AOF files according the aofManifest pointed by am. */
-@@ -1704,7 +1715,7 @@
+ int loadAppendOnlyFiles(aofManifest *am) {
+     serverAssert(am != NULL);
+@@ -1704,7 +1718,7 @@
          base_size = getAppendOnlyFileSize(aof_name, NULL);
          last_file = ++aof_num == total_num;
          start = ustime();
@@ -212,7 +276,7 @@
          if (ret == AOF_OK || (ret == AOF_TRUNCATED && last_file)) {
              serverLog(LL_NOTICE, "DB loaded from base file %s: %.3f seconds",
                  aof_name, (float)(ustime()-start)/1000000);
-@@ -1734,7 +1745,7 @@
+@@ -1734,7 +1748,7 @@
              updateLoadingFileName(aof_name);
              last_file = ++aof_num == total_num;
              start = ustime();
@@ -221,6 +285,141 @@
              if (ret == AOF_OK || (ret == AOF_TRUNCATED && last_file)) {
                  serverLog(LL_NOTICE, "DB loaded from incr file %s: %.3f seconds",
                      aof_name, (float)(ustime()-start)/1000000);
+@@ -2494,8 +2508,124 @@
+     return C_OK; /* unreached */
+ }
+ 
++/* A checkpoint replaces the AOF rewrite. The parent seals the journal and forks.
++ * The child writes the dataset to an unlinked file as an RDB preamble, which the
++ * native AOF loader accepts in front of the commits that follow the seal. The
++ * journal library then uploads and publishes it on its own thread. */
++static FILE *s3_checkpoint_file = NULL; /* Open while the child runs. */
++static int s3_checkpoint_publishing = 0;
++static off_t s3_checkpoint_size = 0;
++
++int s3CheckpointInProgress(void) {
++    return server.child_type == CHILD_TYPE_AOF || s3_checkpoint_publishing;
++}
++
++static void s3CheckpointFailed(const char *reason) {
++    server.aof_lastbgrewrite_status = C_ERR;
++    server.stat_aofrw_consecutive_failures++;
++    serverLog(LL_WARNING,"s3-append checkpoint failed: %s", reason);
++}
++
++static void s3CheckpointFinished(void) {
++    server.aof_rewrite_time_last = time(NULL)-server.aof_rewrite_time_start;
++    server.aof_rewrite_time_start = -1;
++}
++
++static int writeS3Checkpoint(FILE *fp) {
++    rio rdb;
++    int error;
++
++    rioInitWithFile(&rdb,fp);
++    startSaving(RDBFLAGS_AOF_PREAMBLE);
++    int ok = rdbSaveRio(SLAVE_REQ_NONE,&rdb,&error,RDBFLAGS_AOF_PREAMBLE,NULL) == C_OK;
++    if (!ok) errno = error;
++    ok = ok && fflush(fp) == 0;
++    if (!ok) serverLog(LL_WARNING,"Error writing the checkpoint file: %s", strerror(errno));
++    stopSaving(ok);
++    return ok ? C_OK : C_ERR;
++}
++
++int startS3Checkpoint(void) {
++    pid_t childpid;
++
++    if (hasActiveChildProcess() || s3CheckpointInProgress()) return C_ERR;
++    server.aof_rewrite_scheduled = 0;
++    if ((s3_checkpoint_file = tmpfile()) == NULL) {
++        s3CheckpointFailed(strerror(errno));
++        return C_ERR;
++    }
++
++    /* Everything in memory must precede the cut, and the first commit after it
++     * must select its database again. */
++    flushAppendOnlyFile(1);
++    if (s3_redis_checkpoint_begin() != 0) {
++        serverLog(LL_WARNING,"No s3-append receipt for the checkpoint cut. Exiting.");
++        _exit(1);
++    }
++    server.aof_selected_db = -1;
++    server.aof_last_incr_size = 0;
++    server.aof_last_incr_fsync_offset = 0;
++
++    server.stat_aof_rewrites++;
++    if ((childpid = redisFork(CHILD_TYPE_AOF)) == 0) {
++        redisSetProcTitle("redis-s3-checkpoint");
++        redisSetCpuAffinity(server.aof_rewrite_cpulist);
++        if (writeS3Checkpoint(s3_checkpoint_file) != C_OK) exitFromChild(1);
++        sendChildCowInfo(CHILD_INFO_TYPE_AOF_COW_SIZE, "s3-append checkpoint");
++        exitFromChild(0);
++    }
++    if (childpid == -1) {
++        s3CheckpointFailed(strerror(errno));
++        fclose(s3_checkpoint_file);
++        s3_checkpoint_file = NULL;
++        return C_ERR;
++    }
++    serverLog(LL_NOTICE,"s3-append checkpoint started by pid %ld",(long) childpid);
++    server.aof_rewrite_time_start = time(NULL);
++    return C_OK;
++}
++
++void s3CheckpointChildDone(int exitcode, int bysignal) {
++    struct redis_stat sb;
++
++    if (bysignal || exitcode != 0) {
++        /* SIGUSR1 is how Redis cancels a child without reporting an error. */
++        if (bysignal != SIGUSR1) s3CheckpointFailed("the child did not finish");
++        s3CheckpointFinished();
++    } else if (redis_fstat(fileno(s3_checkpoint_file),&sb) != 0) {
++        s3CheckpointFailed(strerror(errno));
++        s3CheckpointFinished();
++    } else if (s3_redis_checkpoint_publish(fileno(s3_checkpoint_file)) != 0) {
++        serverLog(LL_WARNING,"No s3-append receipt for the checkpoint reservation. Exiting.");
++        _exit(1);
++    } else {
++        s3_checkpoint_size = sb.st_size;
++        s3_checkpoint_publishing = 1;
++    }
++    fclose(s3_checkpoint_file);
++    s3_checkpoint_file = NULL;
++}
++
++void s3CheckpointCron(void) {
++    int status = s3_checkpoint_publishing ? s3_redis_checkpoint_poll() : 0;
++
++    if (status == 0) return;
++    s3_checkpoint_publishing = 0;
++    s3CheckpointFinished();
++    if (status < 0) {
++        s3CheckpointFailed("it was not published");
++        return;
++    }
++    server.aof_lastbgrewrite_status = C_OK;
++    server.stat_aofrw_consecutive_failures = 0;
++    server.aof_current_size = s3_checkpoint_size + server.aof_last_incr_size;
++    server.aof_rewrite_base_size = s3_checkpoint_size;
++    serverLog(LL_NOTICE,"s3-append checkpoint of %lld bytes published",
++        (long long)s3_checkpoint_size);
++}
++
+ void bgrewriteaofCommand(client *c) {
+-    if (server.child_type == CHILD_TYPE_AOF) {
++    if (s3CheckpointInProgress()) {
+         addReplyError(c,"Background append only file rewriting already in progress");
+     } else if (hasActiveChildProcess() || server.in_exec) {
+         server.aof_rewrite_scheduled = 1;
+@@ -2503,7 +2633,7 @@
+          * so that it can be executed immediately. */
+         server.stat_aofrw_consecutive_failures = 0;
+         addReplyStatus(c,"Background append only file rewriting scheduled");
+-    } else if (rewriteAppendOnlyFileBackground() == C_OK) {
++    } else if (startS3Checkpoint() == C_OK) {
+         addReplyStatus(c,"Background append only file rewriting started");
+     } else {
+         addReplyError(c,"Can't execute an AOF background rewriting. "
 --- a/src/script_lua.c
 +++ b/src/script_lua.c
 @@ -1119,6 +1119,10 @@

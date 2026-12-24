@@ -1,6 +1,6 @@
 //! Paged append streams with a single conditional publication point per commit.
 mod checkpoint;
-pub use checkpoint::Checkpoint;
+pub use checkpoint::{Checkpoint, Cut, Reservation};
 
 use anyhow::{bail, ensure, Context, Result};
 use bytes::{Buf, Bytes, BytesMut};
@@ -18,6 +18,8 @@ use std::{
 const FRAMES_PER_PART: u64 = 128;
 const INLINE: usize = 256 * 1024;
 const CHUNK: usize = 1024 * 1024;
+/// Bounds how much one frame of a damaged part can ask a collector to retire.
+const MAX_TRACKED: u64 = 64 << 30;
 const HEADER: usize = 4 + 1 + 8 + 16 + 32;
 const MAGIC: &[u8; 4] = b"RJL1";
 const CLAIM: u8 = 0;
@@ -58,6 +60,8 @@ pub struct Journal {
     endpoints: Endpoints,
     prefix: String,
     cursor: Cursor,
+    /// Highest superseded checkpoint this handle has seen fully collected.
+    collected: u64,
 }
 
 impl Journal {
@@ -81,6 +85,7 @@ impl Journal {
             },
             prefix: format!("{namespace}/{name}"),
             cursor: Cursor::default(),
+            collected: 0,
         })
     }
 
@@ -90,6 +95,11 @@ impl Journal {
 
     fn chunk_key(&self, id: &[u8], index: u64) -> String {
         format!("{}/blob/{}/{index:016x}", self.prefix, hex::encode(id))
+    }
+
+    /// The part that receives the next commit.
+    pub fn part(&self) -> u64 {
+        self.cursor.part
     }
 
     /// Check the first part of a new cursor before choosing create or reopen.
@@ -137,6 +147,7 @@ impl Journal {
             frame.extend_from_slice(data);
         } else if kind == BLOB {
             if track {
+                ensure!(data.len() as u64 <= MAX_TRACKED, "journal group is too big");
                 self.reserve(RESERVE_BLOB, data.len() as u64, &id).await?;
             }
             let journal = &*self;
@@ -190,11 +201,6 @@ impl Journal {
             "unexpected journal generation"
         );
         self.cursor.advance(size)
-    }
-
-    pub async fn recover_and_claim(&mut self, output: &mut impl Write) -> Result<()> {
-        self.recover(output).await?;
-        self.claim().await
     }
 
     pub async fn claim(&mut self) -> Result<()> {
