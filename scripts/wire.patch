@@ -1,0 +1,17 @@
+diff --git a/third_party/fuser/src/mnt/nfs/nfs4/lock.rs b/third_party/fuser/src/mnt/nfs/nfs4/lock.rs
+index b97c5a2..be7f20b 100644
+--- a/third_party/fuser/src/mnt/nfs/nfs4/lock.rs
++++ b/third_party/fuser/src/mnt/nfs/nfs4/lock.rs
+@@ -376,6 +376,12 @@ impl Nfs4 {
+             LockType::Read => self.fuse.set_lock(node, fh, owner, range, false)?,
+             LockType::Write => self.fuse.set_lock(node, fh, owner, range, true)?,
+         }
++        if matches!(lock_type, LockType::Write) {
++            let state = self.state.lock();
++            let name = state.lock_owners.iter().find(|(_, id)| **id == owner);
++            let pid = name.and_then(|(o, _)| o.name.get(4..8));
++            log::debug!("GRANTED {pid:?} owner {owner}");
++        }
+         Ok(())
+     }
+ 

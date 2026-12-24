@@ -12,7 +12,7 @@ jobs:
       matrix:
         os: [macos-26, macos-26-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 20
     env:
       CARGO_PROFILE_RELEASE_LTO: 'off'
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
@@ -27,6 +27,7 @@ jobs:
             target
           key: dev-${{ matrix.os }}-${{ github.sha }}
           restore-keys: dev-${{ matrix.os }}-
+      - run: git apply scripts/wire.patch
       - run: cargo build --release --locked -p append-proxy -p append-fs
       - uses: actions/cache/save@v4
         with:
