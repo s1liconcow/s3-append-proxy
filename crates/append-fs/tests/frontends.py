@@ -337,6 +337,44 @@ def locks(first, second):
                     stream.close()
 
 
+COUNTER = r"""
+import fcntl, os, sys, time
+take = {'posix': fcntl.lockf, 'flock': fcntl.flock}[sys.argv[2]]
+end = time.monotonic() + float(sys.argv[3])
+rounds = 0
+while time.monotonic() < end:
+    # Another file now and then, so that some process always closes the last open of one.
+    file = os.open(f"{sys.argv[1]}/{int(time.monotonic() * 5)}", os.O_RDWR | os.O_CREAT)
+    take(file, fcntl.LOCK_EX)
+    count = int(os.pread(file, 20, 0) or 0)
+    os.pwrite(file, str(count + 1).encode(), 0)
+    if rounds % 2:
+        take(file, fcntl.LOCK_UN)
+    os.close(file)
+    rounds += 1
+print(rounds)
+"""
+
+
+def counters(places, seconds):
+    """Processes that open, lock and close the same files at once: no lock is ignored and none
+    hangs. macOS shares one open of a file among them."""
+    for name, place in places.items():
+        for kind in ("posix", "flock"):
+            files = place / f"counters-{name}-{kind}"
+            files.mkdir()
+            children = [subprocess.Popen(
+                [sys.executable, "-c", COUNTER, str(files), kind, str(seconds)], text=True,
+                stdout=subprocess.PIPE) for _ in range(8)]
+            try:
+                rounds = [int(child.communicate(timeout=seconds + 40)[0]) for child in children]
+            finally:
+                for child in children:
+                    child.kill()
+            counted = sum(int(file.read_text()) for file in files.iterdir())
+            check(counted, sum(rounds), f"rounds counted under {kind} locks over {name}")
+
+
 def crash(rig, first, second):
     """Synced data outlives a gateway, and its locks expire with its lease."""
     data = pattern(3_000_000, "crash")
@@ -397,6 +435,8 @@ def run(proxy_args, env, kernel_nfs, embedded):
             ("programs on a mount and under LD_PRELOAD", lambda: programs(first)),
             ("process features under LD_PRELOAD", lambda: preload(second)),
             ("locks", lambda: locks(first, second)),
+            ("locks of processes that open and close the same files",
+             lambda: counters({"mount": first.mount}, 5)),
         ]
         if MACOS:
             mounts = {"mount": first.mount, "nfs": rig.directory / "first-nfs"}

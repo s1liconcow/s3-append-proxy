@@ -54,6 +54,10 @@ def round_(rig, job, option):
     for k in kids: k.kill()
 with tempfile.TemporaryDirectory() as d:
     rig = Rig(d)
+    import frontends
+    g = rig.gateway("count")
+    try: frontends.counters({"mount": g.mount}, 15); print("RESULT counters ok", [sum(int(x.read_text()) for x in (g.mount / f"counters-mount-{k}").iterdir()) for k in ("posix", "flock")], flush=True)
+    except Exception as e: print("RESULT counters FAILED", repr(e)[:300], flush=True)
     for job, option in [("flock", "filter"), ("posix", "filter"), ("drop", "filter"), ("attributes", "filter"), ("flock", "keep"), ("attributes", "keep")]:
         round_(rig, job, option)
     for c in rig.children: c.kill()
