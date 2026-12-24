@@ -16,6 +16,11 @@ members = [
     "crates/s3-proxy-python",
 ]
 resolver = "2"
+exclude = ["third_party"]
+
+# Builds on Apple silicon too. See its README.
+[patch.crates-io]
+raft-proto = { path = "third_party/raft-proto" }
 
 [workspace.package]
 version = "0.1.0"
