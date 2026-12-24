@@ -602,6 +602,9 @@ impl Nfs4 {
             ) => Err(NFS4ERR_EXIST.into()),
             (Ok((node, mode)), create, _) => {
                 check_regular(mode & S_IFMT)?;
+                if create.is_some() && args.name.is_some() {
+                    return Err(NFS4ERR_EXIST.into());
+                }
                 // Of what a create would have set on a new file, one that is there gets
                 // nothing but the size 0: this is how it is truncated
                 let asked_size = create.as_ref().and_then(|create| create.setattr.attrs.size);
