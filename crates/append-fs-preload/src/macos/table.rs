@@ -75,6 +75,13 @@ table! {
     libc::poll => files::poll;
     macos::real::fdatasync => files::fdatasync;
     macos::dirs::original => macos::dirs::getdirentries64;
+    macos::guarded::original::guarded_open_np => macos::guarded::guarded_open_np;
+    macos::guarded::original::guarded_open_dprotected_np => macos::guarded::guarded_open_dprotected_np;
+    macos::guarded::original::guarded_close_np => macos::guarded::guarded_close_np;
+    macos::guarded::original::guarded_write_np => macos::guarded::guarded_write_np;
+    macos::guarded::original::guarded_pwrite_np => macos::guarded::guarded_pwrite_np;
+    macos::guarded::original::guarded_writev_np => macos::guarded::guarded_writev_np;
+    macos::guarded::original::change_fdguard_np => macos::guarded::change_fdguard_np;
     // Paths.
     libc::stat => paths::stat;
     libc::lstat => paths::lstat;

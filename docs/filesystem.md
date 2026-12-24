@@ -112,7 +112,7 @@ What differs from Linux:
 - **Appends over a mount.** The NFS client chooses the offset of an append itself. Only one host at a time should append to a file over a mount. The preload library, HTTP and the C API append without collisions from any number of hosts.
 - **Relaxed freshness.** The mount caches attributes for whole seconds, so `--max-staleness-ms` below 1000 lets the gateway answer from memory but does not let macOS cache.
 - **Sleep.** A Mac that sleeps for longer than `--lease-seconds` can lose its locks, and files it had open can return `ESTALE`. Raise that limit on laptops.
-- **Extended attributes.** Volumes have none, so Finder and `cp` may store them in files named `._*`.
+- **Extended attributes.** Volumes have none. macOS would put each one in a hidden file of its own, named `._*`, and does so for nearly every file that some apps create. Such files break git repositories and show up on other hosts, so gateways on macOS refuse to create them. Programs that set an attribute get “Operation not supported”. Start the gateway with `--apple-double allow` to keep attributes in those files instead, and give a gateway on Linux `--apple-double refuse` if Macs mount it over NFS.
 - **HTTP errors.** The `errno` in an error reply is the Linux number on every system.
 - Gateways on macOS and Linux can share a volume.
 

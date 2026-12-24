@@ -155,6 +155,10 @@ mod os {
         }
     }
 
+    pub unsafe fn descriptor_flags(fd: c_int) -> c_int {
+        libc::fcntl(fd, libc::F_GETFD)
+    }
+
     pub unsafe fn rename(from: Place, to: Place, flags: c_uint) -> c_int {
         if flags == 0 {
             return libc::renameat(from.0, from.1, to.0, to.1);

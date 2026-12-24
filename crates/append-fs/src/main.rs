@@ -10,7 +10,7 @@ use append_fs::{
 };
 use append_proxy::server::{self, Embedded};
 use axum::serve::ListenerExt;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use s3_proxy_client::append::AppendClient;
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 use tokio::{signal::unix, task::JoinSet};
@@ -80,6 +80,14 @@ enum Command {
     },
 }
 
+#[derive(Clone, Copy, Default, ValueEnum)]
+enum AppleDouble {
+    #[cfg_attr(not(target_os = "macos"), default)]
+    Allow,
+    #[cfg_attr(target_os = "macos", default)]
+    Refuse,
+}
+
 #[derive(Args)]
 struct Serve {
     #[command(flatten)]
@@ -117,6 +125,10 @@ struct Serve {
     /// Give NFS callers with user ID 0 full access.
     #[arg(long, requires = "nfs")]
     nfs_no_root_squash: bool,
+    /// Whether mounts may create files named `._*`. macOS makes them for extended
+    /// attributes, which volumes do not have. The default is `refuse` on macOS.
+    #[arg(long, value_enum, default_value_t)]
+    apple_double: AppleDouble,
     /// Acknowledge writes from memory and publish them on fsync, on close or
     /// within about a second.
     #[arg(long)]
@@ -300,6 +312,7 @@ async fn run(serve: Serve) -> Result<()> {
             probes: serve.grant_probes,
             quiet: Duration::from_millis(serve.grant_quiet_ms),
         },
+        apple_double: matches!(serve.apple_double, AppleDouble::Allow),
         ..Options::default()
     };
     // Bind everything before reporting that the gateway is ready.

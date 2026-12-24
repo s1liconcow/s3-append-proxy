@@ -210,6 +210,16 @@ impl Fs {
         Self { volume }
     }
 
+    /// Whether a mount may create a file of this name. macOS tags most files
+    /// that programs create, and would put each tag in a file of its own. Those
+    /// break git repositories, and show up on all other hosts.
+    pub fn check_new_name(&self, name: &[u8]) -> Res<()> {
+        if name.starts_with(b"._") && !self.volume.options.apple_double {
+            return fail(libc::ENOTSUP);
+        }
+        Ok(())
+    }
+
     pub async fn walk(
         &self,
         cred: &Cred,

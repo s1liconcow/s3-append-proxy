@@ -192,6 +192,9 @@ fn status(error: Errno) -> u32 {
         libc::EDQUOT => 69,
         libc::ESTALE => 70,
         libc::EAGAIN => NOT_SYNC,
+        // The macOS client passes on small numbers, but turns this one into EIO.
+        libc::ENOTSUP if cfg!(target_os = "macos") => libc::ENOTSUP as u32,
+        libc::ENOTSUP => NOTSUPP,
         _ => libc::EIO as u32,
     }
 }
@@ -602,7 +605,10 @@ impl Server {
                     _ => return Err(Garbage),
                 };
                 let permissions = set.mode.take().unwrap_or(0o600);
-                let created = fs.create(cred, ino, name, New::File, permissions).await;
+                let created = match fs.check_new_name(name) {
+                    Ok(()) => fs.create(cred, ino, name, New::File, permissions).await,
+                    Err(code) => Err(code),
+                };
                 let attr = match (created, verifier) {
                     (Ok(attr), None) => {
                         // The creator may set a size whatever the mode allows.

@@ -30,6 +30,7 @@ with tempfile.TemporaryDirectory() as d:
         step("appends", lambda: f.appends([first, second]))
         step("programs", lambda: f.programs(first))
         step("preload", lambda: f.preload(second))
+        step("xattr", lambda: f.attributes({"mount": first.mount, "nfs": rig.directory / "first-nfs"}))
         step("locks", lambda: f.locks(first, second))
         for mounted in [path for path in rig.mounts if path.endswith("-nfs")]:
             unmount(mounted)
@@ -38,11 +39,11 @@ with tempfile.TemporaryDirectory() as d:
         step("relaxed", lambda: f.relaxed(rig))
         step("check", lambda: print(rig.s3afs("check", "--data")))
     finally:
-        print(subprocess.run('tail -n +1 ~/Library/Logs/DiagnosticReports/*.ips | grep -v uuid | head -c 60000', shell=True, capture_output=True, text=True).stdout)
+        print(subprocess.run('ls ~/Library/Logs/DiagnosticReports', shell=True, capture_output=True, text=True).stdout)
         for log in sorted(rig.directory.glob("*.log")):
             print("---", log.name, log.read_text(errors="replace")[-3000:])
         for path in reversed(rig.mounts): unmount(path)
         for c in rig.children: c.kill()
 P
 python3 /tmp/probe.py 2>&1
-perl -e 'alarm 200; exec @ARGV' python3 scripts/macos-lab.py 2>&1
+python3 crates/append-fs/tests/benchmark.py 2>&1 | tail -30

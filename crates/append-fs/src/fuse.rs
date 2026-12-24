@@ -236,7 +236,6 @@ impl Mount {
             MountOption::AutoUnmount,
             // The NFS client counts whole seconds.
             MountOption::CUSTOM(format!("actimeo={}", ttl.as_secs())),
-            MountOption::CUSTOM(std::env::var("S3AFS_DEV").unwrap_or("actimeo=0".into())),
         ]
     }
 
@@ -360,10 +359,7 @@ impl Filesystem for Mount {
         };
         // The gateway orders changes itself, so they may come at the same time.
         #[cfg(target_os = "macos")]
-        let wanted = InitFlags::FUSE_POSIX_LOCKS
-            | InitFlags::FUSE_FLOCK_LOCKS
-            | InitFlags::FUSE_ATOMIC_O_TRUNC
-            | InitFlags::FUSE_NODE_RWLOCK;
+        let wanted = InitFlags::FUSE_POSIX_LOCKS | InitFlags::FUSE_NODE_RWLOCK;
         for flag in wanted.iter() {
             if config.add_capabilities(flag).is_err() {
                 tracing::warn!("the kernel does not support {flag:?}");
@@ -605,6 +601,9 @@ impl Filesystem for Mount {
         let cred = Self::cred(owner.uid, owner.gid);
         let mode = u32::from(mode.bits()) & 0o7777;
         self.run(async move {
+            if let Err(code) = fs.check_new_name(&name) {
+                return reply.error(error(code));
+            }
             let flags = flags.0 | libc::O_CREAT;
             match fs.open_name(&cred, parent.0, &name, flags, mode).await {
                 Ok(handle) => {

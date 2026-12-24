@@ -24,7 +24,8 @@ MACOS = sys.platform == "darwin"
 LIBRARY = ".dylib" if MACOS else ".so"
 # System programs on macOS drop DYLD_INSERT_LIBRARIES, so use Homebrew's.
 BREW = Path("/opt/homebrew/opt" if os.uname().machine == "arm64" else "/usr/local/opt")
-TOOLS = [*map(str, sorted(BREW.glob("*/libexec/gnubin"))), f"{BREW}/bash/bin"] if MACOS else []
+TOOLS = [*map(str, sorted(BREW.glob("*/libexec/gnubin"))), f"{BREW}/bash/bin",
+         f"{BREW}/diffutils/bin"] if MACOS else []
 PREFIX = "/s3afs-test"  # Never exists locally, so a bypass cannot go unnoticed.
 
 

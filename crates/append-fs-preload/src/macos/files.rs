@@ -1,7 +1,7 @@
 //! Calls on open files that differ from those of Linux.
 
 use crate::{files::*, macos::real, next, paths::dir_path, state::*};
-use libc::{c_char, c_int, c_uint, c_ulong, c_void, mode_t, off_t};
+use libc::{c_char, c_int, c_ulong, c_void, mode_t, off_t};
 use s3afs::{protocol::Kind, sys};
 
 const RESOLVE_NO_SYMLINKS: u64 = 4;
@@ -11,7 +11,14 @@ const RESOLVE_BENEATH: u64 = 8;
 const O_RESOLVE_BENEATH: c_int = 0x1000;
 const ENOTCAPABLE: c_int = 107;
 
-unsafe fn open_with(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_int {
+/// `native` opens a path that is not managed.
+pub unsafe fn open_with(
+    dirfd: c_int,
+    path: *const c_char,
+    flags: c_int,
+    mode: mode_t,
+    native: impl FnOnce(c_int, *const c_char) -> c_int,
+) -> c_int {
     let (mut wanted, mut resolve) = (flags, 0);
     if flags & libc::O_SYMLINK != 0 {
         wanted |= sys::O_PATH | libc::O_NOFOLLOW;
@@ -36,7 +43,7 @@ unsafe fn open_with(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_
         Err(Some(_)) if resolve & RESOLVE_BENEATH != 0 => return fail(ENOTCAPABLE),
         Err(redirected) => {
             let (dirfd, path) = native_target(dirfd, path, &redirected);
-            let fd = real::openat(dirfd, path, flags, mode);
+            let fd = native(dirfd, path);
             // The number may have been managed and closed behind our back.
             forget(fd);
             return fd;
@@ -56,11 +63,18 @@ unsafe fn open_with(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_
     fd
 }
 
+unsafe fn open_plain(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_int {
+    open_with(dirfd, path, flags, mode, |dirfd, path| {
+        real::openat(dirfd, path, flags, mode)
+    })
+}
+
 /// The mode is only there if a file may be created.
+#[macro_export]
 macro_rules! mode {
     ($flags:expr, $rest:expr) => {
         if $flags & libc::O_CREAT != 0 {
-            $rest.next_arg::<c_uint>() as mode_t
+            $rest.next_arg::<libc::c_uint>() as libc::mode_t
         } else {
             0
         }
@@ -68,7 +82,7 @@ macro_rules! mode {
 }
 
 pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mut rest: ...) -> c_int {
-    open_with(libc::AT_FDCWD, path, flags, mode!(flags, rest))
+    open_plain(libc::AT_FDCWD, path, flags, mode!(flags, rest))
 }
 
 pub unsafe extern "C" fn openat(
@@ -77,7 +91,7 @@ pub unsafe extern "C" fn openat(
     flags: c_int,
     mut rest: ...
 ) -> c_int {
-    open_with(dirfd, path, flags, mode!(flags, rest))
+    open_plain(dirfd, path, flags, mode!(flags, rest))
 }
 
 pub unsafe extern "C" fn fcntl(fd: c_int, command: c_int, mut rest: ...) -> c_int {

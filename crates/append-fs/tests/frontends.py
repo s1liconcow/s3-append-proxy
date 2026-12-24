@@ -259,6 +259,27 @@ def preload(gateway):
     check(os.path.exists(PREFIX), False, "a managed path reached the local filesystem")
 
 
+def attributes(places):
+    """macOS must not keep extended attributes in `._*` files on a mount."""
+    for name, place in places.items():
+        place = place / f"attributes-{name}"
+        place.mkdir()
+        (place / "file").write_text("text")
+        tag = subprocess.run(["/usr/bin/xattr", "-w", "user.tag", "value", place / "file"],
+                             capture_output=True, text=True)
+        check((tag.returncode != 0, "not supported" in tag.stderr), (True, True),
+              f"extended attribute over {name}: {tag.stderr}")
+        subprocess.run(["/bin/cp", "-p", ROOT / "Cargo.toml", place / "copy"], check=True)
+        subprocess.run(["/usr/bin/git", "init", "-q", place / "git"], check=True)
+        commit = "add -A && {0} -c user.name=test -c user.email=test commit -qm test && {0} fsck"
+        git = f"/usr/bin/git -C {place}/git"
+        subprocess.run(f"touch {place}/git/file && {git} {commit.format(git)}", shell=True,
+                       check=True, capture_output=True)
+        left = [str(path) for path in place.rglob("*") if path.name.startswith("._")]
+        check(left, [], f"files for extended attributes over {name}")
+        shutil.rmtree(place)
+
+
 def locks(first, second):
     """Locks exclude holders on other gateways and end with their process."""
     places = [(first.mount, None), (PREFIX, second.preload_env()), (second.mount, None)]
@@ -349,6 +370,9 @@ def run(proxy_args, env, kernel_nfs, embedded):
             ("process features under LD_PRELOAD", lambda: preload(second)),
             ("locks", lambda: locks(first, second)),
         ]
+        if MACOS:
+            mounts = {"mount": first.mount, "nfs": rig.directory / "first-nfs"}
+            steps.append(("no files for extended attributes", lambda: attributes(mounts)))
         for name, step in steps:
             started = time.monotonic()
             step()
