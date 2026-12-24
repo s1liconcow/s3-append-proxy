@@ -1,54 +1,58 @@
 cat > /tmp/hang.py <<'P'
-import sys, tempfile, time, os, subprocess, re, collections
+import sys, tempfile, time, os, subprocess, re, collections, threading
 sys.path.insert(0, 'crates/append-fs/tests')
-import benchmark as b
 from rig import *
 os.environ["RUST_LOG"] = "info,fuser=debug"
 def sh(c): return subprocess.run(c, shell=True, capture_output=True, text=True).stdout
-def go(root, count):
-    kids = [subprocess.Popen([sys.executable, "-c", b.WORKER, root, "append", str(i), str(count), "100"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for i in range(8)]
+WORK = r"""
+import ctypes, fcntl, os, sys, time
+root, job, seconds = sys.argv[1], sys.argv[2], float(sys.argv[3])
+libc = ctypes.CDLL(None, use_errno=True); end = time.time() + seconds; n = 0; errors = {}
+print('ready', flush=True); sys.stdin.readline()
+while time.time() < end:
+    path = f"{root}/{int(time.time() * 5)}"
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
+        if job == 'attributes':
+            if libc.setxattr(path.encode(), b'user.tag', b'value', 5, 0, 0): errors['set %d' % ctypes.get_errno()] = errors.get('set %d' % ctypes.get_errno(), 0) + 1
+        elif job == 'flock':
+            fcntl.flock(fd, fcntl.LOCK_EX); fcntl.flock(fd, fcntl.LOCK_UN)
+        elif job == 'posix':
+            fcntl.lockf(fd, fcntl.LOCK_EX); fcntl.lockf(fd, fcntl.LOCK_UN)
+        elif job == 'drop':
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        os.write(fd, b'line\n'); os.close(fd)
+    except OSError as e: errors[str(e.errno)] = errors.get(str(e.errno), 0) + 1
+    n += 1
+print(n, errors, flush=True)
+"""
+def round_(rig, job, option):
+    name = f"{job}-{option}"
+    g = rig.gateway(name, "--apple-double", option)
+    log = rig.directory / f"{name}.log"
+    kids = [subprocess.Popen([sys.executable, "-c", WORK, str(g.mount), job, "25"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for i in range(8)]
     for k in kids: k.stdout.readline()
-    t = time.time()
     for k in kids: k.stdin.write("\n"); k.stdin.flush()
-    while time.time() - t < 25:
-        if all(k.poll() is not None for k in kids):
-            return time.time() - t, [k.returncode for k in kids]
-        time.sleep(0.02)
-    return None, kids
+    end = time.time() + 45
+    while time.time() < end and any(k.poll() is None for k in kids): time.sleep(0.1)
+    hung = any(k.poll() is None for k in kids)
+    text = log.read_text(errors="replace").splitlines()
+    kinds = collections.Counter(re.sub(r".*COMPOUND ", "", l) for l in text if "COMPOUND" in l and not l.endswith("status 0"))
+    print("RESULT", name, "HUNG" if hung else "ok", [k.stdout.readline().strip() for k in kids if k.poll() is not None], flush=True)
+    for k, n in kinds.most_common(12): print("   ", n, k)
+    if hung:
+        bad = [i for i, l in enumerate(text) if "status 10025" in l]
+        for i in bad[:2]: print("\n".join(text[max(0, i - 25):i + 12])); print("=====")
+    print("KERNEL", name); print(sh("sudo dmesg | grep -i nfs | cut -c1-200 | sed -E 's/^\\[[^]]*\\]: //; s/0x[0-9a-f]+//g; s/(inode|seqid) [0-9]+//' | sort | uniq -c | sort -rn | head -25"), flush=True)
+    sh("sudo dmesg -c > /dev/null")
+    g.child.kill()
+    for k in kids: k.kill()
 with tempfile.TemporaryDirectory() as d:
     rig = Rig(d)
-    g = rig.gateway("first")
-    log = rig.directory / "first.log"
-    if not log.exists(): print(sh(f"ls -la {rig.directory}"))
-    end = time.time() + 240; rounds = 0; hung = False
-    while time.time() < end and not hung:
-        os.makedirs(f"{g.mount}/r{rounds}")
-        seconds, codes = go(f"{g.mount}/r{rounds}", 100)
-        rounds += 1
-        if seconds is None or any(codes):
-            hung = True
-            print("HANG round", rounds, seconds, "at", time.strftime("%H:%M:%S", time.gmtime()), flush=True)
-            print(sh("nfsstat -m"))
-            print("KERNEL"); print(sh("sudo dmesg | grep -i nfs | tail -80"))
-            text = log.read_text(errors="replace").splitlines()
-            bad = [i for i, l in enumerate(text) if "COMPOUND" in l and "status 0" not in l and "Status(0)" not in l and "status OK" not in l.upper()]
-            print(len(text), "lines,", len(bad), "not ok")
-            kinds = collections.Counter(re.sub(r".*COMPOUND ", "", text[i]) for i in bad)
-            for k, n in kinds.most_common(20): print(n, k)
-            for i in bad[-3:]: print("\n".join(text[max(0, i - 40):i + 40])); print("=====")
-            print("LAST"); print("\n".join(text[-60:]))
-            print(sh(f"sample {g.child.pid} 1 2>/dev/null | head -150"))
-        elif rounds % 20 == 1: print(rounds, round(seconds, 2), flush=True)
-    print("ROUNDS", rounds, "hung", hung, flush=True)
-    print("KERNEL"); print(sh("sudo dmesg | grep -i nfs | tail -30"))
-    if not hung:
-        text = log.read_text(errors="replace").splitlines()
-        kinds = collections.Counter(re.sub(r".*COMPOUND ", "", l) for l in text if "COMPOUND" in l)
-        for k, n in kinds.most_common(40): print(n, k)
-    sys.stdout.flush()
+    for job, option in [("flock", "filter"), ("posix", "filter"), ("drop", "filter"), ("attributes", "filter")]:
+        round_(rig, job, option)
     for c in rig.children: c.kill()
-    os._exit(0)
+    sys.stdout.flush(); os._exit(0)
 P
 sw_vers -productVersion; sysctl hw.ncpu
 python3 /tmp/hang.py 2>&1
