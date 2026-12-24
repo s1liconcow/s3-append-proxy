@@ -20,6 +20,7 @@ exclude = ["third_party"]
 
 # Builds on Apple silicon too. See its README.
 [patch.crates-io]
+fuser = { path = "third_party/fuser" }
 raft-proto = { path = "third_party/raft-proto" }
 
 [workspace.package]
