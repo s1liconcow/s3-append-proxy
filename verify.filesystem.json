@@ -1,0 +1,85 @@
+{
+  "version": 1,
+  "name": "s3-append shared filesystem",
+  "adapter": [
+    "python3",
+    "crates/append-fs/tests/verify_volume.py"
+  ],
+  "identity_files": [
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    "verification/toolchain.json",
+    "target/release/append-proxy",
+    "target/release/s3afs",
+    "target/release/libs3afs.so",
+    "target/release/libs3afs_preload.so",
+    "crates/append-fs/tests/contract.json",
+    "crates/append-fs/tests/verify_volume.py",
+    "crates/append-fs/tests/rig.py",
+    "crates/append-fs/Cargo.toml",
+    "crates/append-fs/src/agent.rs",
+    "crates/append-fs/src/cache.rs",
+    "crates/append-fs/src/catalog.rs",
+    "crates/append-fs/src/check.rs",
+    "crates/append-fs/src/data.rs",
+    "crates/append-fs/src/frame.rs",
+    "crates/append-fs/src/fuse.rs",
+    "crates/append-fs/src/http.rs",
+    "crates/append-fs/src/lib.rs",
+    "crates/append-fs/src/main.rs",
+    "crates/append-fs/src/model.rs",
+    "crates/append-fs/src/nfs.rs",
+    "crates/append-fs/src/ops.rs",
+    "crates/append-fs/src/store.rs",
+    "crates/append-fs/src/vfs.rs",
+    "crates/append-fs/src/volume.rs",
+    "crates/append-fs-client/Cargo.toml",
+    "crates/append-fs-client/src/client.rs",
+    "crates/append-fs-client/src/ffi.rs",
+    "crates/append-fs-client/src/lib.rs",
+    "crates/append-fs-client/src/protocol.rs",
+    "crates/append-fs-preload/Cargo.toml",
+    "crates/append-fs-preload/src/dirs.rs",
+    "crates/append-fs-preload/src/files.rs",
+    "crates/append-fs-preload/src/lib.rs",
+    "crates/append-fs-preload/src/paths.rs",
+    "crates/append-fs-preload/src/process.rs",
+    "crates/append-fs-preload/src/raw.rs",
+    "crates/append-fs-preload/src/state.rs",
+    "crates/append-fs-preload/src/streams.rs",
+    "crates/s3-proxy-client/src/append.rs",
+    "crates/s3-proxy-client/src/lib.rs",
+    "crates/append-core/src/lib.rs"
+  ],
+  "contract_files": [
+    "crates/append-fs/tests/contract.json",
+    "crates/append-fs/tests/verify_volume.py"
+  ],
+  "required_properties": [
+    "volume.visibility",
+    "volume.once",
+    "volume.recovery",
+    "volume.exclusion",
+    "volume.fencing"
+  ],
+  "require_terminal": true,
+  "required_witnesses": [
+    "retry-before",
+    "retry-after",
+    "gateway-killed",
+    "create-raced",
+    "lease-expired"
+  ],
+  "boundary": {
+    "controlled": [
+      "Nine ordered stages per trace, choosing overwrite or truncate, append or rename, and unlink or replace, with small and large writes.",
+      "A journal commit that fails before publication, one whose reply is lost, an abrupt gateway death, and a gateway paused past its lease.",
+      "Two release gateways, the C and HTTP APIs, the preload library and the append proxy run locally. Every stage compares both gateways with a model."
+    ],
+    "uncontrolled": [
+      "FUSE and NFS, which frontends.py covers.",
+      "Interleaving of the two raced creates, OS scheduling, host power failure and live object-store latency. In-memory proxy state survives the gateways."
+    ]
+  }
+}

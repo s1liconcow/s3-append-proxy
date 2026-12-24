@@ -1,0 +1,140 @@
+//! An in-process append service with fault injection.
+#![allow(dead_code)]
+
+use append_fs::{
+    vfs::Fs,
+    volume::{self, Format, Options, Volume},
+};
+use append_proxy::{router, AppendService, Config};
+use axum::{
+    body::Body,
+    extract::{Request, State},
+    http::{Method, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    Router,
+};
+use object_store::memory::InMemory;
+use s3_proxy_client::append::AppendClient;
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::{net::TcpListener, task::JoinHandle};
+
+#[derive(Default)]
+pub struct Faults {
+    /// Out of 100 requests, how many fail before or after they take effect.
+    pub rate: AtomicU64,
+    /// Out of 100 pack reads, how many return a flipped bit.
+    pub corrupt: AtomicU64,
+    pub injected: AtomicU64,
+    seed: AtomicU64,
+}
+
+impl Faults {
+    fn roll(&self) -> u64 {
+        let n = self.seed.fetch_add(1, Ordering::Relaxed);
+        let mut x = n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ x >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        (x ^ x >> 27) % 100
+    }
+
+    fn hit(&self, rate: &AtomicU64) -> bool {
+        let hit = self.roll() < rate.load(Ordering::Relaxed);
+        self.injected.fetch_add(hit.into(), Ordering::Relaxed);
+        hit
+    }
+}
+
+async fn inject(State(faults): State<Arc<Faults>>, request: Request, next: Next) -> Response {
+    let read = request.method() == Method::GET && request.uri().path().contains("pack");
+    let post = request.method() == Method::POST;
+    if faults.hit(&faults.rate) {
+        if post && faults.roll() < 50 {
+            // The append commits, but its reply is lost.
+            let _ = next.run(request).await;
+        }
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let response = next.run(request).await;
+    if read && faults.hit(&faults.corrupt) {
+        let (parts, body) = response.into_parts();
+        let mut bytes = axum::body::to_bytes(body, usize::MAX)
+            .await
+            .unwrap()
+            .to_vec();
+        if let Some(byte) = bytes.last_mut() {
+            *byte ^= 1;
+        }
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+    response
+}
+
+pub struct Service {
+    pub origin: String,
+    pub faults: Arc<Faults>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Service {
+    pub async fn start() -> Self {
+        let service = AppendService::new(Arc::new(InMemory::new()), Config::default()).unwrap();
+        let faults = Arc::new(Faults::default());
+        let app: Router = router(Arc::new(service), None, 512)
+            .layer(middleware::from_fn_with_state(faults.clone(), inject));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let service = Self {
+            origin,
+            faults,
+            task,
+        };
+        let format = Format::new(0, 0, 0o755, 1 << 40, 1_000_000).unwrap();
+        volume::format(service.client(), "test", &format)
+            .await
+            .unwrap();
+        service
+    }
+
+    pub fn client(&self) -> AppendClient {
+        AppendClient::builder(self.origin.parse().unwrap())
+            .allow_http(true)
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap()
+    }
+
+    pub async fn mount(&self, options: Options) -> Fs {
+        Fs::new(Volume::open(self.client(), "test", options).await.unwrap())
+    }
+}
+
+/// Reproducible pseudorandom numbers.
+pub struct Random(pub u64);
+
+impl Random {
+    pub fn below(&mut self, limit: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) % limit
+    }
+
+    pub fn bytes(&mut self, len: usize) -> Vec<u8> {
+        let salt = self.below(251) as usize;
+        (0..len).map(|n| (n * 31 + n / 251 + salt) as u8).collect()
+    }
+}

@@ -1,0 +1,42 @@
+[package]
+name = "append-fs"
+description = "Shared POSIX filesystem on the append service, over HTTP, NFSv3, FUSE and a local agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "s3afs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+append-fs-client = { path = "../append-fs-client" }
+axum.workspace = true
+bytes.workspace = true
+clap.workspace = true
+crc32c = "0.6"
+fuser = { version = "0.23", default-features = false }
+futures.workspace = true
+getrandom = "0.4"
+hashlink = "0.10"
+hex.workspace = true
+http = "1"
+http-body-util.workspace = true
+libc = "0.2"
+minicbor = { version = "2", features = ["alloc", "derive"] }
+parking_lot = "0.12"
+s3-proxy-client = { path = "../s3-proxy-client" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle = "2"
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+append-proxy = { path = "../append-proxy" }
+object_store.workspace = true

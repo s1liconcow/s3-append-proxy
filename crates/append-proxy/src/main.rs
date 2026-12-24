@@ -4,6 +4,7 @@ use append_proxy::{
     wal::{Options as WalOptions, Wal},
     AppendService, Config,
 };
+use axum::serve::ListenerExt;
 use clap::Parser;
 use object_store::{
     aws::{AmazonS3Builder, AmazonS3ConfigKey, S3ConditionalPut},
@@ -214,6 +215,11 @@ async fn main() -> anyhow::Result<()> {
     };
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(address = %listener.local_addr()?, "S3 append proxy listening");
+    // Without this, a response sent in two segments can wait 40 ms for the
+    // client's delayed acknowledgment.
+    let listener = listener.tap_io(|tcp| {
+        let _ = tcp.set_nodelay(true);
+    });
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

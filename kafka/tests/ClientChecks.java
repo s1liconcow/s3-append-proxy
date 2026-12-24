@@ -153,8 +153,13 @@ public class ClientChecks {
             check(admin.describeTopics(List.of(args[1])).allTopicNames().get().get(args[1]).partitions().size() == 2,
                   "topic and partition metadata");
             var tp = new TopicPartition(args[1], 0);
-            check(admin.listOffsets(Map.of(tp, OffsetSpec.latest())).all().get().get(tp).offset() == 4,
-                  "log end includes both transaction markers");
+            // Ending a transaction returns once the coordinator has recorded the
+            // outcome. It writes the marker to the partition afterwards.
+            long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+            long end;
+            while ((end = admin.listOffsets(Map.of(tp, OffsetSpec.latest())).all().get().get(tp).offset()) < 4
+                   && System.nanoTime() < deadline) Thread.sleep(50);
+            check(end == 4, "log end includes both transaction markers: " + end);
             for (var protocol : List.of("classic", "consumer")) checkGroup(args[0], args[1], protocol, recovery);
             checkShareGroup(admin, args[0], args[1] + "-share", recovery);
         }

@@ -107,6 +107,24 @@ jobs:
       - run: python3 scripts/install-verifier.py
       - run: .tools/bin/verify-local run verify.kafka.json --out .verify/kafka --runs 12 --steps 12 --seconds 120 --timeout 8 --seed 37
 
+  filesystem:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the FUSE and NFS clients
+        run: sudo apt-get update -qq && sudo apt-get install -y fuse3 nfs-common
+      - run: >-
+          cargo build --release --locked -p append-proxy -p append-fs
+          -p append-fs-client -p append-fs-preload
+      - name: Compare every access method
+        run: sudo python3 crates/append-fs/tests/frontends.py --kernel-nfs
+      - name: Compare them on RustFS
+        run: sudo python3 crates/append-fs/tests/frontends.py --kernel-nfs --rustfs
+      - run: python3 scripts/install-verifier.py
+      - name: Verify visibility, retries, crash recovery and fencing
+        run: .tools/bin/verify-local run verify.filesystem.json --out .verify/filesystem --runs 12 --steps 10 --seconds 240 --timeout 30 --seed 17
+
   etcd:
     runs-on: ubuntu-latest
     timeout-minutes: 30

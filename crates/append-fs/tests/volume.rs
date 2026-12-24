@@ -1,0 +1,694 @@
+//! The shared core under concurrent gateways, faults and restarts.
+
+mod common;
+
+use append_fs::{
+    data::WriteOptions,
+    model::ROOT,
+    ops::{Cred, Errno, New},
+    vfs::Fs,
+    volume::Options,
+};
+use bytes::Bytes;
+use common::{Random, Service};
+use s3afs::protocol::{Kind, Lock, LockClass, LockKind, SetAttr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::atomic::Ordering,
+    time::Duration,
+};
+
+/// Short epochs, so that every test crosses many checkpoints.
+fn options() -> Options {
+    Options {
+        epoch_batches: 7,
+        cache_bytes: 1 << 20,
+        ..Options::default()
+    }
+}
+
+async fn write(fs: &Fs, ino: u64, at: Option<u64>, data: Vec<u8>) -> Result<(u64, u64), Errno> {
+    let handle = fs.open(&Cred::root(), ino, libc::O_RDWR).await?;
+    handle.write(at, data.into(), None, false).await
+}
+
+#[derive(Clone, Default)]
+struct Model {
+    files: BTreeMap<u64, Vec<u8>>,
+    /// Directory inode to its entries.
+    dirs: BTreeMap<u64, BTreeMap<Vec<u8>, u64>>,
+}
+
+impl Model {
+    fn links(&self, ino: u64) -> usize {
+        self.dirs
+            .values()
+            .flat_map(BTreeMap::values)
+            .filter(|i| **i == ino)
+            .count()
+    }
+
+    fn below(&self, dir: u64, ancestor: u64) -> bool {
+        dir == ancestor
+            || self.dirs[&ancestor]
+                .values()
+                .any(|child| self.dirs.contains_key(child) && self.below(dir, *child))
+    }
+
+    async fn check(&self, fs: &Fs) {
+        for (dir, entries) in &self.dirs {
+            let listed: BTreeMap<_, _> = fs.list(*dir).await.unwrap()[2..]
+                .iter()
+                .map(|entry| (entry.name.clone(), entry.ino))
+                .collect();
+            assert_eq!(listed, *entries);
+            let subdirs = entries
+                .values()
+                .filter(|ino| self.dirs.contains_key(ino))
+                .count();
+            assert_eq!(fs.getattr(*dir).await.unwrap().nlink as usize, 2 + subdirs);
+        }
+        let mut bytes = 0;
+        for (ino, data) in &self.files {
+            let attr = fs.getattr(*ino).await.unwrap();
+            assert_eq!(attr.size, data.len() as u64);
+            assert_eq!(attr.nlink as usize, self.links(*ino));
+            let read = fs.volume.read(*ino, 0, data.len() + 9, None).await.unwrap();
+            assert!(read == data[..], "contents of inode {ino} differ");
+            bytes += attr.size;
+        }
+        assert!(fs.statfs().await.unwrap().used >= bytes);
+    }
+}
+
+/// Apply random operations through alternating gateways and compare every
+/// result with an in-memory tree.
+#[tokio::test(flavor = "multi_thread")]
+async fn gateways_agree_with_a_reference_model_under_faults() {
+    let service = Service::start().await;
+    let mut gateways = Vec::new();
+    for writeback in [false, false, true] {
+        gateways.push(
+            service
+                .mount(Options {
+                    writeback,
+                    ..options()
+                })
+                .await,
+        );
+    }
+    service.faults.rate.store(8, Ordering::Relaxed);
+    let mut random = Random(41);
+    let mut model = Model::default();
+    model.dirs.insert(ROOT, BTreeMap::new());
+    let cred = Cred::root();
+    for step in 0..700 {
+        let fs = &gateways[random.below(3) as usize];
+        let dirs: Vec<u64> = model.dirs.keys().copied().collect();
+        let dir = dirs[random.below(dirs.len() as u64) as usize];
+        let other = dirs[random.below(dirs.len() as u64) as usize];
+        let name = |n: u64| format!("n{n}").into_bytes();
+        let (a, b) = (name(random.below(6)), name(random.below(6)));
+        let files: Vec<u64> = model.files.keys().copied().collect();
+        let file = (!files.is_empty()).then(|| files[random.below(files.len() as u64) as usize]);
+        let found = model.dirs[&dir].get(&a).copied();
+        match (random.below(14), file) {
+            (0 | 1, _) => {
+                let result = fs.create(&cred, dir, &a, New::File, 0o644).await;
+                match found {
+                    Some(_) => assert_eq!(result, Err(Errno(libc::EEXIST))),
+                    None => {
+                        let ino = result.unwrap().ino;
+                        model.files.insert(ino, vec![]);
+                        model.dirs.get_mut(&dir).unwrap().insert(a, ino);
+                    }
+                }
+            }
+            (2, _) => {
+                let result = fs.create(&cred, dir, &a, New::Dir, 0o755).await;
+                match found {
+                    Some(_) => assert_eq!(result, Err(Errno(libc::EEXIST))),
+                    None => {
+                        let ino = result.unwrap().ino;
+                        model.dirs.insert(ino, BTreeMap::new());
+                        model.dirs.get_mut(&dir).unwrap().insert(a, ino);
+                    }
+                }
+            }
+            (3, _) => {
+                let is_dir = found.is_some_and(|ino| model.dirs.contains_key(&ino));
+                let result = fs.unlink(&cred, dir, &a, is_dir).await;
+                match found {
+                    None => assert_eq!(result, Err(Errno(libc::ENOENT))),
+                    Some(ino) if is_dir && !model.dirs[&ino].is_empty() => {
+                        assert_eq!(result, Err(Errno(libc::ENOTEMPTY)))
+                    }
+                    Some(ino) => {
+                        result.unwrap();
+                        model.dirs.get_mut(&dir).unwrap().remove(&a);
+                        model.dirs.remove(&ino);
+                        if model.links(ino) == 0 {
+                            model.files.remove(&ino);
+                        }
+                    }
+                }
+            }
+            (4 | 5, _) => {
+                let result = fs.rename(&cred, (dir, &a), (other, &b), false).await;
+                let target = model.dirs[&other].get(&b).copied();
+                let is_dir = |ino: Option<u64>| ino.map(|ino| model.dirs.contains_key(&ino));
+                let expected = match (found, target) {
+                    (None, _) => Err(libc::ENOENT),
+                    (Some(x), Some(y)) if x == y => Ok(false),
+                    (Some(x), _) if is_dir(found) == Some(true) && model.below(other, x) => {
+                        Err(libc::EINVAL)
+                    }
+                    _ => match (is_dir(found), is_dir(target)) {
+                        (Some(true), Some(false)) => Err(libc::ENOTDIR),
+                        (Some(false), Some(true)) => Err(libc::EISDIR),
+                        (_, Some(true)) if !model.dirs[&target.unwrap()].is_empty() => {
+                            Err(libc::ENOTEMPTY)
+                        }
+                        _ => Ok(true),
+                    },
+                };
+                assert_eq!(result, expected.map(|_| ()).map_err(Errno), "step {step}");
+                if expected == Ok(true) {
+                    model.dirs.get_mut(&dir).unwrap().remove(&a);
+                    model
+                        .dirs
+                        .get_mut(&other)
+                        .unwrap()
+                        .insert(b, found.unwrap());
+                    if let Some(victim) = target {
+                        model.dirs.remove(&victim);
+                        if model.links(victim) == 0 {
+                            model.files.remove(&victim);
+                        }
+                    }
+                }
+            }
+            (6, Some(ino)) => {
+                let result = fs.link(&cred, ino, dir, &a).await;
+                match found {
+                    Some(_) => assert_eq!(result, Err(Errno(libc::EEXIST))),
+                    None => {
+                        result.unwrap();
+                        model.dirs.get_mut(&dir).unwrap().insert(a, ino);
+                    }
+                }
+            }
+            (7, Some(ino)) => {
+                let size = random.below(120_000);
+                let set = SetAttr {
+                    size: Some(size),
+                    ..SetAttr::default()
+                };
+                fs.setattr(&cred, ino, set, false, None).await.unwrap();
+                model.files.get_mut(&ino).unwrap().resize(size as usize, 0);
+            }
+            (8..=12, Some(ino)) => {
+                let limit = [600, 20_000, 150_000][random.below(3) as usize];
+                let length = 1 + random.below(limit) as usize;
+                let data = random.bytes(length);
+                let contents = model.files.get_mut(&ino).unwrap();
+                let at =
+                    (random.below(3) > 0).then(|| random.below(contents.len() as u64 + 70_000));
+                let (start, count) = write(fs, ino, at, data.clone()).await.unwrap();
+                assert_eq!(
+                    (start, count),
+                    (at.unwrap_or(contents.len() as u64), length as u64)
+                );
+                let (start, end) = (start as usize, start as usize + length);
+                contents.resize(contents.len().max(end), 0);
+                contents[start..end].copy_from_slice(&data);
+                // Buffered writes are visible here at once and elsewhere after a flush.
+                let size = contents.len() as u64;
+                assert_eq!(fs.getattr(ino).await.unwrap().size, size);
+            }
+            (_, Some(ino)) => {
+                let data = &model.files[&ino];
+                let start = random.below(data.len() as u64 + 10) as usize;
+                let length = random.below(200_000) as usize;
+                let read = fs
+                    .volume
+                    .read(ino, start as u64, length, None)
+                    .await
+                    .unwrap();
+                let end = data.len().min(start + length);
+                assert!(read == data[start.min(end)..end], "step {step}");
+            }
+            _ => {}
+        }
+        if step % 140 == 139 {
+            for fs in &gateways {
+                model.check(fs).await;
+            }
+        }
+    }
+    assert!(service.faults.injected.load(Ordering::Relaxed) > 100);
+    service.faults.rate.store(0, Ordering::Relaxed);
+    drop(gateways);
+    // A gateway that replays only the last epoch finds the same tree.
+    let fresh = service.mount(options()).await;
+    model.check(&fresh).await;
+    let inodes: Vec<u64> = model.files.keys().copied().collect();
+    for ino in inodes {
+        fresh.volume.repack(ino).await.unwrap();
+    }
+    model.check(&fresh).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_appends_commit_exactly_once_despite_lost_replies() {
+    let service = Service::start().await;
+    let mut gateways = Vec::new();
+    for _ in 0..3 {
+        gateways.push(service.mount(options()).await);
+    }
+    let ino = gateways[0]
+        .create(&Cred::root(), ROOT, b"log", New::File, 0o644)
+        .await
+        .unwrap()
+        .ino;
+    service.faults.rate.store(10, Ordering::Relaxed);
+    const RECORD: usize = 100;
+    let mut writers = Vec::new();
+    for writer in 0..12 {
+        let fs = gateways[writer % 3].clone();
+        writers.push(tokio::spawn(async move {
+            let mut starts = Vec::new();
+            for record in 0..30 {
+                let text = format!("{:0>1$}\n", writer * 1000 + record, RECORD - 1);
+                let data = text.into_bytes();
+                starts.push((write(&fs, ino, None, data.clone()).await.unwrap().0, data));
+            }
+            starts
+        }));
+    }
+    let mut placed = BTreeMap::new();
+    for writer in writers {
+        for (start, data) in writer.await.unwrap() {
+            assert!(
+                placed.insert(start, data).is_none(),
+                "offsets must be unique"
+            );
+        }
+    }
+    service.faults.rate.store(0, Ordering::Relaxed);
+    let expected: Vec<u8> = placed.into_values().flatten().collect();
+    assert_eq!(expected.len(), 12 * 30 * RECORD);
+    for fs in &gateways {
+        assert!(fs.volume.read(ino, 0, 1 << 20, None).await.unwrap() == expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn racing_exclusive_creates_have_one_winner() {
+    let service = Service::start().await;
+    let (a, b) = (
+        service.mount(options()).await,
+        service.mount(options()).await,
+    );
+    for round in 0..20 {
+        let name = format!("lock{round}").into_bytes();
+        let cred = Cred::root();
+        let (x, y) = tokio::join!(
+            a.create(&cred, ROOT, &name, New::Dir, 0o700),
+            b.create(&cred, ROOT, &name, New::Dir, 0o700)
+        );
+        assert_eq!(usize::from(x.is_ok()) + usize::from(y.is_ok()), 1);
+        assert_eq!(x.err().or(y.err()), Some(Errno(libc::EEXIST)));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retried_append_returns_its_original_offset_through_any_gateway() {
+    let service = Service::start().await;
+    let (a, b) = (
+        service.mount(options()).await,
+        service.mount(options()).await,
+    );
+    let cred = Cred::root();
+    let ino = a
+        .create(&cred, ROOT, b"log", New::File, 0o600)
+        .await
+        .unwrap()
+        .ino;
+    let append = |fs: Fs, data: &'static [u8], key: &str| {
+        let key = Some(key.to_owned());
+        async move {
+            let handle = fs.open(&Cred::root(), ino, libc::O_WRONLY).await?;
+            handle
+                .write(None, Bytes::from_static(data), key, false)
+                .await
+        }
+    };
+    assert_eq!(append(a.clone(), b"one", "1").await, Ok((0, 3)));
+    assert_eq!(append(b.clone(), b"two", "2").await, Ok((3, 3)));
+    for n in 0..20u32 {
+        write(&a, ino, None, n.to_be_bytes().to_vec())
+            .await
+            .unwrap();
+    }
+    assert_eq!(append(b.clone(), b"one", "1").await, Ok((0, 3)));
+    assert_eq!(
+        append(b.clone(), b"other", "1").await,
+        Err(Errno(libc::EEXIST))
+    );
+    assert_eq!(a.getattr(ino).await.unwrap().size, 86);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unlinked_files_stay_readable_until_closed_then_free_their_space() {
+    let service = Service::start().await;
+    let options = Options {
+        lease: Duration::from_millis(600),
+        ..options()
+    };
+    let (a, b) = (
+        service.mount(options.clone()).await,
+        service.mount(options).await,
+    );
+    let cred = Cred::root();
+    let handle = a
+        .open_name(&cred, ROOT, b"f", libc::O_RDWR | libc::O_CREAT, 0o600)
+        .await
+        .unwrap();
+    handle
+        .write(Some(0), vec![7; 50_000].into(), None, false)
+        .await
+        .unwrap();
+    b.unlink(&cred, ROOT, b"f", false).await.unwrap();
+    // Several lease periods pass, in which both gateways try to reap.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(handle.read(49_999, 10).await.unwrap(), vec![7]);
+    assert_eq!(b.statfs().await.unwrap().used, 50_000);
+    assert_eq!(
+        b.open(&cred, handle.ino, 0).await.err(),
+        Some(Errno(libc::ENOENT))
+    );
+    let ino = handle.ino;
+    drop(handle);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let usage = b.statfs().await.unwrap();
+    assert_eq!((usage.used, usage.inodes), (0, 1));
+    assert_eq!(a.getattr(ino).await, Err(Errno(libc::ESTALE)));
+}
+
+fn exclusive(owner: u64) -> Lock {
+    Lock {
+        class: LockClass::Posix,
+        kind: LockKind::Exclusive,
+        owner,
+        start: 10,
+        end: 20,
+        pid: 5,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn locks_exclude_other_gateways_and_a_dead_gateway_loses_them() {
+    let service = Service::start().await;
+    let options = Options {
+        lease: Duration::from_millis(600),
+        ..options()
+    };
+    let a = service.mount(options.clone()).await;
+    let b = service.mount(options.clone()).await;
+    let cred = Cred::root();
+    let ino = a
+        .create(&cred, ROOT, b"f", New::File, 0o600)
+        .await
+        .unwrap()
+        .ino;
+    a.lock(ino, exclusive(1), false, 0).await.unwrap();
+    assert_eq!(
+        b.lock(ino, exclusive(1), false, 0).await,
+        Err(Errno(libc::EAGAIN))
+    );
+    assert_eq!(b.get_lock(ino, &exclusive(1)).await, Ok(Some(exclusive(1))));
+    let waiter = tokio::spawn({
+        let b = b.clone();
+        async move { b.lock(ino, exclusive(1), true, 0).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiter.is_finished());
+    a.unlock(ino, LockClass::Posix, 1, 0).await;
+    waiter.await.unwrap().unwrap();
+
+    // Dropping the volume stops its renewals without releasing anything.
+    drop(b);
+    let waited = tokio::time::timeout(Duration::from_secs(5), a.lock(ino, exclusive(1), true, 0));
+    waited.await.expect("the lease must expire").unwrap();
+    assert_eq!(a.volume.lease(), 0, "a live gateway keeps its lease");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fenced_gateway_cannot_use_old_handles() {
+    let service = Service::start().await;
+    let quick = Options {
+        lease: Duration::from_millis(400),
+        ..options()
+    };
+    // This gateway renews far too slowly for its peer.
+    let slow = service.mount(options()).await;
+    let cred = Cred::root();
+    let flags = libc::O_RDWR | libc::O_CREAT;
+    let handle = slow
+        .open_name(&cred, ROOT, b"f", flags, 0o600)
+        .await
+        .unwrap();
+    handle
+        .write(Some(0), Bytes::from_static(b"kept"), None, false)
+        .await
+        .unwrap();
+    let peer = service.mount(quick).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let late = handle
+        .write(Some(0), Bytes::from_static(b"lost"), None, false)
+        .await;
+    assert_eq!(late, Err(Errno(libc::ESTALE)));
+    assert_eq!(handle.read(0, 4).await, Err(Errno(libc::ESTALE)));
+    let again = slow
+        .open_name(&cred, ROOT, b"f", flags, 0o600)
+        .await
+        .unwrap();
+    assert_eq!(again.read(0, 9).await.unwrap(), "kept");
+    again
+        .write(None, Bytes::from_static(b"!"), None, false)
+        .await
+        .unwrap();
+    assert_eq!(peer.getattr(again.ino).await.unwrap().size, 5);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn damaged_reads_are_retried_and_never_returned() {
+    let service = Service::start().await;
+    let writer = service.mount(options()).await;
+    let cred = Cred::root();
+    let ino = writer
+        .create(&cred, ROOT, b"f", New::File, 0o600)
+        .await
+        .unwrap()
+        .ino;
+    let data = Random(3).bytes(3_000_000);
+    write(&writer, ino, Some(0), data.clone()).await.unwrap();
+    let reader = service.mount(options()).await;
+    service.faults.corrupt.store(30, Ordering::Relaxed);
+    let mut failures = 0;
+    for start in (0..data.len()).step_by(100_000) {
+        match reader.volume.read(ino, start as u64, 100_000, None).await {
+            Ok(bytes) => assert!(bytes == data[start..(start + 100_000).min(data.len())]),
+            Err(error) => {
+                assert_eq!(error, Errno(libc::EIO));
+                failures += 1;
+            }
+        }
+    }
+    assert!(failures < 10);
+    service.faults.corrupt.store(100, Ordering::Relaxed);
+    let other = service.mount(options()).await;
+    assert_eq!(
+        other.volume.read(ino, 0, 10, None).await,
+        Err(Errno(libc::EIO))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_small_appends_are_repacked_into_few_extents() {
+    let service = Service::start().await;
+    let fs = service.mount(Options::default()).await;
+    let cred = Cred::root();
+    let ino = fs
+        .create(&cred, ROOT, b"f", New::File, 0o600)
+        .await
+        .unwrap()
+        .ino;
+    let mut expected = Vec::new();
+    for n in 0..400usize {
+        let data = vec![n as u8; 1000 + n];
+        write(&fs, ino, None, data.clone()).await.unwrap();
+        expected.extend(data);
+    }
+    fs.volume.repack(ino).await.unwrap();
+    assert!(fs.volume.stats.repacked.load(Ordering::Relaxed) > 100_000);
+    let fresh = service.mount(Options::default()).await;
+    assert!(
+        fresh
+            .volume
+            .read(ino, 0, expected.len(), None)
+            .await
+            .unwrap()
+            == expected
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn write_back_commits_in_order_and_reports_failures_once() {
+    let service = Service::start().await;
+    let lazy = Options {
+        writeback: true,
+        ..options()
+    };
+    let (writer, reader) = (service.mount(lazy).await, service.mount(options()).await);
+    let cred = Cred::root();
+    let flags = libc::O_RDWR | libc::O_CREAT;
+    let handle = writer
+        .open_name(&cred, ROOT, b"f", flags, 0o600)
+        .await
+        .unwrap();
+    let data = Random(5).bytes(11_000_000);
+    for (index, part) in data.chunks(300_000).enumerate() {
+        let at = index as u64 * 300_000;
+        handle
+            .write(Some(at), part.to_vec().into(), None, false)
+            .await
+            .unwrap();
+    }
+    handle.sync().await.unwrap();
+    assert!(
+        reader
+            .volume
+            .read(handle.ino, 0, data.len(), None)
+            .await
+            .unwrap()
+            == data
+    );
+    // A buffered write that is never synced still reaches other gateways.
+    handle
+        .write(Some(0), Bytes::from_static(b"late"), None, false)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(
+        reader.volume.read(handle.ino, 0, 4, None).await.unwrap(),
+        "late"
+    );
+
+    handle
+        .write(Some(0), Bytes::from_static(b"gone"), None, false)
+        .await
+        .unwrap();
+    let options = WriteOptions {
+        at: Some(0),
+        behind: true,
+        lease: 99,
+        clear_ids: false,
+        key: None,
+    };
+    writer
+        .volume
+        .write(handle.ino, Bytes::from_static(b"bad"), options)
+        .await
+        .unwrap();
+    assert_eq!(writer.getattr(handle.ino).await.unwrap().size, 11_000_000);
+    assert_eq!(handle.sync().await, Err(Errno(libc::ESTALE)));
+    assert_eq!(handle.sync().await, Ok(()));
+    assert_eq!(
+        reader.volume.read(handle.ino, 0, 4, None).await.unwrap(),
+        "gone"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn permissions_follow_the_callers_identity() {
+    let service = Service::start().await;
+    let fs = service.mount(options()).await;
+    let root = Cred::root();
+    let (alice, bob) = (
+        Cred::new(100, 100, [7].into()),
+        Cred::new(200, 200, [].into()),
+    );
+    let tmp = fs
+        .create(&root, ROOT, b"tmp", New::Dir, 0o1777)
+        .await
+        .unwrap()
+        .ino;
+    let shared = fs
+        .create(&root, ROOT, b"shared", New::Dir, 0o2770)
+        .await
+        .unwrap()
+        .ino;
+    let group = SetAttr {
+        gid: Some(7),
+        ..SetAttr::default()
+    };
+    fs.setattr(&root, shared, group, false, None).await.unwrap();
+    let denied = Err(Errno(libc::EACCES));
+    assert_eq!(fs.create(&bob, ROOT, b"x", New::File, 0o600).await, denied);
+    assert_eq!(
+        fs.create(&bob, shared, b"x", New::File, 0o600).await,
+        denied
+    );
+    let file = fs
+        .create(&alice, shared, b"x", New::File, 0o640)
+        .await
+        .unwrap();
+    assert_eq!((file.uid, file.gid), (100, 7));
+    assert_eq!(fs.lookup(&bob, shared, b"x").await, denied);
+
+    let file = fs
+        .create(&alice, tmp, b"mine", New::File, 0o644)
+        .await
+        .unwrap();
+    let not_owner = Err(Errno(libc::EPERM));
+    assert_eq!(fs.unlink(&bob, tmp, b"mine", false).await, not_owner);
+    assert_eq!(
+        fs.rename(&bob, (tmp, b"mine"), (tmp, b"m"), false).await,
+        not_owner
+    );
+    assert!(fs.open(&bob, file.ino, libc::O_RDONLY).await.is_ok());
+    assert_eq!(
+        fs.open(&bob, file.ino, libc::O_RDWR).await.err(),
+        Some(Errno(libc::EACCES))
+    );
+    let open = fs.open(&alice, file.ino, libc::O_RDWR).await.unwrap();
+    let mode = |mode| SetAttr {
+        mode: Some(mode),
+        ..SetAttr::default()
+    };
+    assert!(fs
+        .setattr(&bob, file.ino, mode(0o777), false, None)
+        .await
+        .is_err());
+    fs.setattr(&alice, file.ino, mode(0), false, None)
+        .await
+        .unwrap();
+    open.write(None, Bytes::from_static(b"still open"), None, true)
+        .await
+        .unwrap();
+    assert!(fs.open(&alice, file.ino, libc::O_RDONLY).await.is_err());
+    let names: BTreeSet<_> = fs
+        .list(tmp)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(
+        names,
+        [b".".to_vec(), b"..".to_vec(), b"mine".to_vec()].into()
+    );
+    assert_eq!(fs.getattr(tmp).await.unwrap().kind, Kind::Dir);
+}
