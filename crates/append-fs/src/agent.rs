@@ -3,7 +3,7 @@
 use crate::{
     model::ROOT,
     ops::{fail, Cred, Errno, New, Res},
-    vfs::{Fs, Handle, Place, Walk},
+    vfs::{Fs, Handle, Place, Scope, Walk},
 };
 use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
@@ -254,6 +254,22 @@ impl Agent {
     }
 
     async fn walk(&self, peer: &Peer, at: &At, follow: bool) -> Res<Reach> {
+        self.resolve(peer, at, follow, 0).await
+    }
+
+    /// `rules` are the `RESOLVE_` flags of `openat2`.
+    async fn resolve(&self, peer: &Peer, at: &At, follow: bool, rules: u64) -> Res<Reach> {
+        // A volume has no magic links or mount points to refuse.
+        let harmless = libc::RESOLVE_NO_MAGICLINKS | libc::RESOLVE_NO_XDEV;
+        let known = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | harmless;
+        if rules & !known != 0 {
+            return fail(libc::EINVAL);
+        }
+        let scope = Scope {
+            linux: peer.linux_paths,
+            beneath: rules & libc::RESOLVE_BENEATH != 0,
+            no_symlinks: rules & libc::RESOLVE_NO_SYMLINKS != 0,
+        };
         let base = match at.dir {
             Some(id) => {
                 let dir = self.handle(peer, id)?;
@@ -266,10 +282,11 @@ impl Agent {
         };
         let walk = self
             .fs
-            .walk(&peer.cred, base, &at.path, follow, peer.linux_paths)
+            .walk(&peer.cred, base, &at.path, follow, scope)
             .await?;
         Ok(match walk {
             Walk::Found(place) => Reach::At(place),
+            Walk::Outside(_) if rules & libc::RESOLVE_NO_XDEV != 0 => return fail(libc::EXDEV),
             Walk::Outside(path) => Reach::Outside(path),
         })
     }
@@ -280,6 +297,7 @@ impl Agent {
         at: &At,
         flags: i32,
         mode: u32,
+        rules: u64,
     ) -> Res<Result<Arc<Handle>, Vec<u8>>> {
         let create = flags & libc::O_CREAT != 0;
         let exclusive = create && flags & libc::O_EXCL != 0;
@@ -288,7 +306,7 @@ impl Agent {
         }
         let follow = !exclusive && flags & libc::O_NOFOLLOW == 0;
         for _ in 0..16 {
-            let place = match self.walk(peer, at, follow).await? {
+            let place = match self.resolve(peer, at, follow, rules).await? {
                 Reach::At(place) => place,
                 Reach::Outside(path) => return Ok(Err(path)),
             };
@@ -337,8 +355,9 @@ impl Agent {
                 flags,
                 mode,
                 anchor,
+                resolve,
             } => {
-                let handle = match self.open(peer, &at, flags, mode).await? {
+                let handle = match self.open(peer, &at, flags, mode, resolve).await? {
                     Ok(handle) => handle,
                     Err(path) => return Ok((Response::Redirect(path), Bytes::new(), None)),
                 };

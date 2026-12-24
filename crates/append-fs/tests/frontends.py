@@ -17,7 +17,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from rig import PREFIX, ROOT, CApi, Http, LibNfs, Posix, Rig, storage
+from rig import PREFIX, ROOT, CApi, Http, LibNfs, Posix, Rig, lock, storage
 
 LEASE = 4
 
@@ -203,6 +203,22 @@ raw = ctypes.CDLL(None, use_errno=True).syscall
 buffer = ctypes.create_string_buffer(10)
 assert raw(ctypes.c_long(0), descriptor, buffer, 10) == -1 and ctypes.get_errno() == errno.EAGAIN
 assert raw(ctypes.c_long(1), descriptor, buffer, 10) == -1 and ctypes.get_errno() == errno.EBADF
+# openat2 confines a path below its directory. GNU tar relies on this.
+def beneath(path, resolve=8):
+    how = (ctypes.c_uint64 * 3)(os.O_RDONLY, 0, resolve)
+    result = raw(ctypes.c_long(437), here, path, how, ctypes.c_size_t(24))
+    if result < 0:
+        return errno.errorcode[ctypes.get_errno()]
+    os.close(result)
+    return 'opened'
+os.mkdir('sub'); os.symlink('../text', 'sub/up'); os.symlink('text', 'sub/same')
+os.symlink('/etc/passwd', 'sub/out')
+with open('sub/text', 'w'): pass
+here = os.open('sub', os.O_RDONLY)
+paths = b'text', b'same', b'../sub/text', b'up', b'out', b'/etc/passwd'
+assert [beneath(path) for path in paths] == ['opened'] * 2 + ['EXDEV'] * 4
+assert beneath(b'same', 4) == 'ELOOP' and beneath(b'up', 0) == beneath(b'out', 0) == 'opened'
+os.close(here)
 copy = os.dup(descriptor); os.close(descriptor)
 assert os.read(copy, 4) == b'line'
 os.lseek(copy, 0, os.SEEK_SET); os.close(copy)
@@ -219,23 +235,6 @@ def preload(gateway):
     result = subprocess.run(["touch", f"{PREFIX}/lost"], env=env, capture_output=True)
     check(result.returncode != 0, True, "an unreachable gateway must not mean a local write")
     check(os.path.exists(PREFIX), False, "a managed path reached the local filesystem")
-
-
-HOLDER = r"""
-import fcntl, sys, time
-file = open(sys.argv[1], 'a')
-take = {'posix': fcntl.lockf, 'flock': fcntl.flock}[sys.argv[2]]
-take(file, fcntl.LOCK_EX | (fcntl.LOCK_NB if sys.argv[3] == 'try' else 0))
-print('held', flush=True)
-sys.stdin.read()
-"""
-
-
-def lock(root, kind, how, env=None):
-    child = subprocess.Popen([sys.executable, "-c", HOLDER, f"{root}/lock", kind, how], env=env,
-                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, text=True)
-    return child
 
 
 def locks(first, second):

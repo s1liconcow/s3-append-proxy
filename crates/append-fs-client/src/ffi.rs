@@ -112,6 +112,7 @@ pub unsafe extern "C" fn s3afs_open(
         flags,
         mode,
         anchor: false,
+        resolve: 0,
     };
     match client.call(&request, &[], &mut []) {
         Ok(reply) => match reply.response {

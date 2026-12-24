@@ -30,6 +30,18 @@ pub enum Walk {
     Outside(Vec<u8>),
 }
 
+/// Where a walk may go.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Scope {
+    /// Answer `Outside` for a path that leaves the volume, and do not restart
+    /// at the volume root.
+    pub linux: bool,
+    /// Refuse to leave the starting directory, like `RESOLVE_BENEATH`.
+    pub beneath: bool,
+    /// Refuse to follow symlinks, like `RESOLVE_NO_SYMLINKS`.
+    pub no_symlinks: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Place {
     pub parent: u64,
@@ -76,13 +88,16 @@ fn walk(
     base: u64,
     path: &[u8],
     follow: bool,
-    linux: bool,
+    scope: Scope,
 ) -> Res<Walk> {
     if path.is_empty() {
         return fail(libc::ENOENT);
     }
     if path.len() > MAX_PATH {
         return fail(libc::ENAMETOOLONG);
+    }
+    if scope.beneath && path[0] == b'/' {
+        return fail(libc::EXDEV);
     }
     let split = |path: &[u8]| -> VecDeque<Vec<u8>> {
         path.split(|byte| *byte == b'/')
@@ -124,7 +139,10 @@ fn walk(
             continue;
         }
         if name == b".." {
-            if current == ROOT && linux {
+            if scope.beneath && current == base {
+                return fail(libc::EXDEV);
+            }
+            if current == ROOT && scope.linux {
                 let rest = pending.make_contiguous().join(&b'/');
                 return Ok(Walk::Outside(if rest.is_empty() {
                     b".".to_vec()
@@ -142,14 +160,17 @@ fn walk(
         if let Some((ino, Kind::Symlink)) = node {
             if !pending.is_empty() || follow || dir {
                 links += 1;
-                if links > MAX_LINKS {
+                if links > MAX_LINKS || scope.no_symlinks {
                     return fail(libc::ELOOP);
                 }
                 let value = catalog.get(&inode_key(ino)).ok_or(Errno(libc::EIO))?;
                 let target = decode::<Inode>(value)?.symlink;
                 dir |= pending.is_empty() && target.ends_with(b"/");
                 if target[0] == b'/' {
-                    if linux {
+                    if scope.beneath {
+                        return fail(libc::EXDEV);
+                    }
+                    if scope.linux {
                         let mut path = target;
                         for name in &pending {
                             path.push(b'/');
@@ -195,7 +216,7 @@ impl Fs {
         base: u64,
         path: &[u8],
         follow: bool,
-        linux: bool,
+        scope: Scope,
     ) -> Res<Walk> {
         self.volume.refresh().await?;
         walk(
@@ -204,7 +225,7 @@ impl Fs {
             base,
             path,
             follow,
-            linux,
+            scope,
         )
     }
 

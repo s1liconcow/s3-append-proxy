@@ -197,6 +197,9 @@ pub enum Request {
         mode: u32,
         #[n(3)]
         anchor: bool,
+        /// `RESOLVE_` flags as for `openat2`.
+        #[n(4)]
+        resolve: u64,
     },
     /// Look up a handle inherited across `exec`.
     #[n(2)]
@@ -440,6 +443,7 @@ mod tests {
             flags: libc::O_RDWR | libc::O_CREAT,
             mode: 0o640,
             anchor: true,
+            resolve: 0,
         };
         let frame = head(&request, 12);
         let (length, data) = lengths(frame[..8].try_into().unwrap()).unwrap();

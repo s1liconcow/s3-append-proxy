@@ -57,10 +57,10 @@ class Rig:
         self.wait(lambda: self.healthy(port), "the proxy to start")
         self.s3afs("format")
 
-    def spawn(self, name, command):
+    def spawn(self, name, command, **env):
         log = open(self.directory / f"{name}.log", "ab")
         child = subprocess.Popen([str(part) for part in command], stdout=log, stderr=log,
-                                 env=self.env)
+                                 env={**self.env, **env})
         self.children.append(child)
         return child
 
@@ -88,8 +88,8 @@ class Rig:
             raise RuntimeError(f"s3afs {args[0]} failed: {result.stderr}{result.stdout}")
         return result.stdout
 
-    def gateway(self, name, *options):
-        return Gateway(self, name, options)
+    def gateway(self, name, *options, mount=True, proxy=None):
+        return Gateway(self, name, options, mount, proxy or self.origin)
 
     def __enter__(self):
         return self
@@ -111,7 +111,7 @@ class Rig:
 
 
 class Gateway:
-    def __init__(self, rig, name, options):
+    def __init__(self, rig, name, options, mount, proxy):
         self.rig = rig
         self.mount = rig.directory / name
         self.mount.mkdir(exist_ok=True)
@@ -119,11 +119,13 @@ class Gateway:
         self.http, self.nfs = free_port(), free_port()
         log = rig.directory / f"{name}.log"
         before = log.stat().st_size if log.exists() else 0
-        rig.mounts.append(str(self.mount))
+        if mount:
+            rig.mounts.append(str(self.mount))
+            options = ("--mount", self.mount, *options)
         self.child = rig.spawn(name, [
-            BIN / "s3afs", "serve", "--mount", self.mount, "--socket", self.socket,
+            BIN / "s3afs", "serve", "--socket", self.socket,
             "--http", f"127.0.0.1:{self.http}", "--nfs", f"127.0.0.1:{self.nfs}",
-            "--nfs-no-root-squash", *options])
+            "--nfs-no-root-squash", *options], S3AFS_PROXY=proxy)
         rig.wait(lambda: "\nready" in log.read_text(errors="replace")[before:]
                  or self.child.poll() is not None, f"gateway {name}")
         if self.child.poll() is not None:
@@ -132,7 +134,8 @@ class Gateway:
     def crash(self):
         self.child.kill()
         self.child.wait()
-        subprocess.run(["umount", "-l", str(self.mount)], check=False)
+        if str(self.mount) in self.rig.mounts:
+            subprocess.run(["umount", "-l", str(self.mount)], check=False)
 
     def preload_env(self):
         return {**os.environ, "LD_PRELOAD": str(BIN / "libs3afs_preload.so"),
@@ -286,6 +289,23 @@ class Http:
 
     def close(self):
         self.connection.close()
+
+
+LOCK_HOLDER = r"""
+import fcntl, sys
+file = open(sys.argv[1], 'a')
+take = {'posix': fcntl.lockf, 'flock': fcntl.flock}[sys.argv[2]]
+take(file, fcntl.LOCK_EX | (fcntl.LOCK_NB if sys.argv[3] == 'try' else 0))
+print('held', flush=True)
+sys.stdin.read()
+"""
+
+
+def lock(root, kind, how, env=None):
+    """A process that prints `held` once it has `/lock`, and keeps it until its input ends."""
+    return subprocess.Popen(
+        [sys.executable, "-c", LOCK_HOLDER, f"{root}/lock", kind, how], env=env, text=True,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
 def checked(result):

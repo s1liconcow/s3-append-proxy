@@ -3,7 +3,7 @@
 use crate::{
     agent::{Agent, Peer},
     ops::{fail, Cred, Errno, New, Res},
-    vfs::{Fs, Handle, Place, Walk},
+    vfs::{Fs, Handle, Place, Scope, Walk},
     volume::Stats,
 };
 use axum::{
@@ -170,7 +170,7 @@ impl App {
     async fn walk(&self, path: &str, follow: bool) -> Res<Place> {
         match self
             .fs
-            .walk(&self.cred, 1, path.as_bytes(), follow, false)
+            .walk(&self.cred, 1, path.as_bytes(), follow, Scope::default())
             .await?
         {
             Walk::Found(place) => Ok(place),

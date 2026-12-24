@@ -1,0 +1,9 @@
+{
+  "properties": {
+    "volume.visibility": "After each acknowledged change, the C API, HTTP and preloaded programs list the same names and read the same bytes through both gateways.",
+    "volume.once": "An append whose journal commit fails before publication, or loses its reply after publication, takes effect exactly once and returns the offset it occupies.",
+    "volume.recovery": "A gateway killed without warning loses no acknowledged change. Its replacement reads the whole tree from the append service.",
+    "volume.exclusion": "Of two exclusive creates of one name, raced through different gateways, exactly one succeeds.",
+    "volume.fencing": "Once a paused gateway's lease expires, another gateway can take its lock. The paused gateway's open handle then cannot write."
+  }
+}

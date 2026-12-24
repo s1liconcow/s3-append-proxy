@@ -15,12 +15,24 @@ pub unsafe fn open_managed(
     flags: c_int,
     mode: mode_t,
 ) -> Result<Result<c_int, c_int>, Option<Vec<u8>>> {
+    open_resolved(dirfd, path, flags, mode, 0)
+}
+
+/// Like `open_managed`, with the `RESOLVE_` flags of `openat2`.
+pub unsafe fn open_resolved(
+    dirfd: c_int,
+    path: *const c_char,
+    flags: c_int,
+    mode: mode_t,
+    resolve: u64,
+) -> Result<Result<c_int, c_int>, Option<Vec<u8>>> {
     let temporary = flags & libc::O_TMPFILE == libc::O_TMPFILE;
     let outcome = request(dirfd, path, |at| Request::Open {
         at,
         flags,
         mode: mode & !umask_value(),
         anchor: true,
+        resolve,
     });
     match outcome {
         Outcome::Native(path) => Err(path),

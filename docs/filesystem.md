@@ -116,6 +116,9 @@ File data of more than 16 KiB goes to immutable objects of up to 4 MiB, uploaded
 cargo test --locked -p append-fs -p append-fs-client
 sudo python3 crates/append-fs/tests/frontends.py            # Add --rustfs for an S3 server in Docker.
 python3 crates/append-fs/tests/benchmark.py
+python3 scripts/install-verifier.py
+.tools/bin/verify-local run verify.filesystem.json --out .verify/filesystem \
+  --runs 12 --steps 10 --seconds 240 --timeout 30 --seed 17
 ```
 
-The Rust tests compare several gateways with a reference model while requests fail or lose their replies. `frontends.py` makes every change through each access method and checks it through all the others on a second gateway. It also runs concurrent appends, unmodified programs, locks and a gateway crash, and ends with a full volume check.
+The Rust tests compare several gateways with a reference model while requests fail or lose their replies. `frontends.py` makes every change through each access method and checks it through all the others on a second gateway. It also runs concurrent appends, unmodified programs, locks and a gateway crash, and ends with a full volume check. The verify-local campaign replays seeded sequences of changes with a failed commit, a lost reply, a killed gateway and a gateway paused past its lease. `verify.filesystem-mutant.json` runs it against a store that ignores append offsets, and must fail.

@@ -1,7 +1,7 @@
-//! `syscall(2)`, which some programs use for calls that libc does not wrap.
+//! `openat2(2)`, which programs call by name or through `syscall(2)`.
 
-use crate::state::*;
-use libc::{c_char, c_int, c_long, size_t};
+use crate::{files::open_resolved, state::*};
+use libc::{c_char, c_int, c_long, mode_t, size_t};
 use std::arch::naked_asm;
 
 #[no_mangle]
@@ -28,7 +28,7 @@ unsafe extern "C" fn syscall() {
         "mov edi, eax",
         "jmp {error}",
         openat2 = const libc::SYS_openat2,
-        handler = sym openat2,
+        handler = sym from_syscall,
         error = sym failed,
     )
 }
@@ -54,7 +54,7 @@ unsafe extern "C" fn syscall() {
         "2: neg w0, w0",
         "b {error}",
         openat2 = const libc::SYS_openat2,
-        handler = sym openat2,
+        handler = sym from_syscall,
         error = sym failed,
     )
 }
@@ -63,24 +63,59 @@ extern "C" fn failed(code: c_int) -> c_long {
     fail(code)
 }
 
-/// Report `openat2` as missing for managed paths, because the gateway does not
-/// implement its restrictions on path resolution. Callers have a fallback.
-unsafe extern "C" fn openat2(
-    number: c_long,
+unsafe extern "C" fn from_syscall(
+    _number: c_long,
     dirfd: c_long,
     path: *const c_char,
-    how: *const u8,
+    how: *const libc::open_how,
     size: size_t,
 ) -> c_long {
-    if file(dirfd as c_int).is_some() || matches!(route(dirfd as c_int, path), Route::Managed(_)) {
-        return fail(libc::ENOSYS);
+    openat2(dirfd as c_int, path, how, size).into()
+}
+
+#[no_mangle]
+unsafe extern "C" fn openat2(
+    dirfd: c_int,
+    path: *const c_char,
+    how: *const libc::open_how,
+    size: size_t,
+) -> c_int {
+    if matches!(route(dirfd, path), Route::Native) {
+        return native(dirfd, path, how, size);
     }
-    let result;
+    if how.is_null() || size != size_of::<libc::open_how>() {
+        return fail(libc::EINVAL);
+    }
+    let wanted = &*how;
+    let (Ok(flags), Ok(mode)) = (c_int::try_from(wanted.flags), mode_t::try_from(wanted.mode))
+    else {
+        return fail(libc::EINVAL);
+    };
+    if *path == b'/' as c_char && wanted.resolve & libc::RESOLVE_BENEATH != 0 {
+        return fail(libc::EXDEV);
+    }
+    match open_resolved(dirfd, path, flags, mode, wanted.resolve) {
+        Ok(Ok(fd)) => fd,
+        Ok(Err(code)) => fail(code),
+        Err(redirected) => {
+            let (dirfd, path) = native_target(dirfd, path, &redirected);
+            native(dirfd, path, how, size)
+        }
+    }
+}
+
+unsafe fn native(
+    dirfd: c_int,
+    path: *const c_char,
+    how: *const libc::open_how,
+    size: size_t,
+) -> c_int {
+    let result: c_long;
     #[cfg(target_arch = "x86_64")]
     std::arch::asm!(
         "syscall",
-        inlateout("rax") number => result,
-        in("rdi") dirfd,
+        inlateout("rax") libc::SYS_openat2 => result,
+        in("rdi") c_long::from(dirfd),
         in("rsi") path,
         in("rdx") how,
         in("r10") size,
@@ -90,8 +125,8 @@ unsafe extern "C" fn openat2(
     #[cfg(target_arch = "aarch64")]
     std::arch::asm!(
         "svc #0",
-        in("x8") number,
-        inlateout("x0") dirfd => result,
+        in("x8") libc::SYS_openat2,
+        inlateout("x0") c_long::from(dirfd) => result,
         in("x1") path,
         in("x2") how,
         in("x3") size,
@@ -100,7 +135,7 @@ unsafe extern "C" fn openat2(
         error @ -4095..0 => fail(-error as c_int),
         fd => {
             forget(fd as c_int);
-            fd
+            fd as c_int
         }
     }
 }
