@@ -129,7 +129,8 @@ def check_cluster(work, env, origins):
         members = clients[0].call("member", "list")["members"]
         ids = [next(m["ID"] for m in members if m["name"] == f"node{i}") for i in range(len(clients))]
         def leader(i):
-            return clients[i].call("endpoint", "status")[0]["Status"]["leader"]
+            # etcdctl omits a zero field, which means that an election is underway.
+            return clients[i].call("endpoint", "status")[0]["Status"].get("leader", 0)
         initial = ids.index(leader(0))
         target = (initial + 1) % len(clients)
         clients[target].call("put", "/before", "one")
