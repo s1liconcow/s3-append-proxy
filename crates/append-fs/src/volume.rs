@@ -24,14 +24,17 @@ use s3_proxy_client::append::AppendClient;
 use s3afs::protocol::Kind;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    future::Future,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, Weak,
     },
+    task::{self, Waker},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    sync::{mpsc, oneshot, watch, Notify},
+    runtime,
+    sync::{oneshot, watch, Notify},
     time::Instant,
 };
 
@@ -261,7 +264,79 @@ struct Pending {
     done: oneshot::Sender<Res<Out>>,
 }
 
+/// Mutations that wait for their commit.
+#[derive(Default)]
+struct Queue {
+    waiting: VecDeque<Pending>,
+    /// Whether some `Commits` will take them.
+    running: bool,
+}
+
+impl Queue {
+    fn next(&mut self) -> Vec<Pending> {
+        let (mut count, mut weight) = (0, 0);
+        for request in &self.waiting {
+            weight += request.op.weight();
+            if count > 0 && (count == MAX_BATCH_OPS || weight > MAX_BATCH_BYTES) {
+                break;
+            }
+            count += 1;
+        }
+        self.waiting.drain(..count).collect()
+    }
+}
+
+/// Commits what is queued. At most one of these exists for a volume.
+struct Commits(Arc<Volume>);
+
+impl Commits {
+    async fn run(self) {
+        let volume = &self.0;
+        let mut first = true;
+        loop {
+            let batch = {
+                let mut queue = volume.queue.lock();
+                if queue.waiting.is_empty() {
+                    queue.running = false;
+                    return;
+                }
+                queue.next()
+            };
+            if !std::mem::take(&mut first) {
+                // Whoever started this waits only for the first batch.
+                tokio::task::yield_now().await;
+            }
+            volume.commit(batch).await;
+            let full = {
+                let state = volume.state.read();
+                state.batches >= volume.options.epoch_batches
+                    || state.tail >= volume.options.epoch_bytes
+            };
+            if full {
+                tokio::task::yield_now().await;
+                if let Err(error) = volume.rotate().await {
+                    tracing::warn!("could not rotate the journal: {error:#}");
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Commits {
+    /// After a panic, nothing is known about the replica. Fail all callers.
+    fn drop(&mut self) {
+        let mut queue = self.0.queue.lock();
+        if queue.running && std::thread::panicking() {
+            self.0.damaged.store(true, Ordering::Relaxed);
+            queue.waiting.clear();
+        }
+    }
+}
+
 pub struct Volume {
+    this: Weak<Self>,
+    /// Runs commits that have to wait.
+    runtime: runtime::Handle,
     pub name: String,
     pub format: Format,
     pub options: Options,
@@ -279,7 +354,7 @@ pub struct Volume {
     /// Signals that this gateway's grant was recorded or revoked.
     grant: Arc<Notify>,
     lent: Lent,
-    queue: mpsc::UnboundedSender<Pending>,
+    queue: Mutex<Queue>,
     pub(crate) revisions: watch::Sender<u64>,
     opens: Mutex<HashMap<u64, u32>>,
     /// Increments when another gateway revokes this session.
@@ -450,8 +525,9 @@ impl Volume {
         let state = Self::recover(&store, &format).await?;
         let mut session = [0; 8];
         getrandom::fill(&mut session)?;
-        let (queue, requests) = mpsc::unbounded_channel();
-        let volume = Arc::new(Self {
+        let volume = Arc::new_cyclic(|this| Self {
+            this: this.clone(),
+            runtime: runtime::Handle::current(),
             name: name.to_owned(),
             format,
             session: u64::from_be_bytes(session).max(1),
@@ -466,7 +542,7 @@ impl Volume {
             grants: Grants::new(options.grant),
             grant: Arc::default(),
             lent: Lent::default(),
-            queue,
+            queue: Mutex::default(),
             opens: Mutex::default(),
             lease: AtomicU64::new(0),
             joined: AtomicBool::new(false),
@@ -480,7 +556,6 @@ impl Volume {
             options,
         });
         volume.catch_up().await?;
-        tokio::spawn(Self::commit_loop(Arc::downgrade(&volume), requests));
         volume.submit(Op::Renew).await?;
         volume.joined.store(true, Ordering::SeqCst);
         tokio::spawn(Self::lease_loop(Arc::downgrade(&volume)));
@@ -859,64 +934,53 @@ impl Volume {
 
     /// Queue a mutation and wait until it commits or fails.
     pub async fn submit(&self, op: Op) -> Res<Out> {
-        self.enqueue(op, self.lease())?
-            .await
-            .map_err(|_| Errno(libc::EIO))?
+        self.submit_as(op, self.lease()).await
+    }
+
+    /// Submit for a handle that was opened under this lease.
+    pub async fn submit_as(&self, op: Op, lease: u64) -> Res<Out> {
+        let (outcome, commits) = self.queue(op, lease)?;
+        if let Some(commits) = commits {
+            // A commit that never has to wait costs less here than the
+            // handover to another thread.
+            let mut commits = Box::pin(commits.run());
+            let _entered = self.runtime.enter();
+            // Nothing needs to wake this poll. The new task polls again at once.
+            let mut context = task::Context::from_waker(Waker::noop());
+            if commits.as_mut().poll(&mut context).is_pending() {
+                self.runtime.spawn(commits);
+            }
+        }
+        outcome.await.map_err(|_| Errno(libc::EIO))?
     }
 
     /// Queue a mutation now. Operations commit in the order they are queued.
     pub fn enqueue(&self, op: Op, lease: u64) -> Res<oneshot::Receiver<Res<Out>>> {
+        let (outcome, commits) = self.queue(op, lease)?;
+        if let Some(commits) = commits {
+            self.runtime.spawn(commits.run());
+        }
+        Ok(outcome)
+    }
+
+    /// The caller must run what this returns, or nothing commits.
+    fn queue(&self, op: Op, lease: u64) -> Res<(oneshot::Receiver<Res<Out>>, Option<Commits>)> {
         self.healthy()?;
-        let (done, result) = oneshot::channel();
-        self.queue
-            .send(Pending { op, lease, done })
-            .map_err(|_| Errno(libc::EIO))?;
-        Ok(result)
+        let (done, outcome) = oneshot::channel();
+        let mut queue = self.queue.lock();
+        queue.waiting.push_back(Pending { op, lease, done });
+        let commits = if queue.running {
+            None
+        } else {
+            self.this.upgrade().map(Commits)
+        };
+        queue.running = true;
+        Ok((outcome, commits))
     }
 
     /// The current lease term. Handles opened in an earlier term are stale.
     pub fn lease(&self) -> u64 {
         self.lease.load(Ordering::SeqCst)
-    }
-
-    async fn commit_loop(
-        volume: std::sync::Weak<Self>,
-        mut requests: mpsc::UnboundedReceiver<Pending>,
-    ) {
-        let mut waiting = VecDeque::new();
-        loop {
-            if waiting.is_empty() {
-                match requests.recv().await {
-                    Some(request) => waiting.push_back(request),
-                    None => return,
-                }
-            }
-            while let Ok(request) = requests.try_recv() {
-                waiting.push_back(request);
-            }
-            let (mut count, mut weight) = (0, 0);
-            for request in &waiting {
-                weight += request.op.weight();
-                if count > 0 && (count == MAX_BATCH_OPS || weight > MAX_BATCH_BYTES) {
-                    break;
-                }
-                count += 1;
-            }
-            let batch: Vec<_> = waiting.drain(..count).collect();
-            let Some(volume) = volume.upgrade() else {
-                return;
-            };
-            volume.commit(batch).await;
-            let (batches, tail) = {
-                let state = volume.state.read();
-                (state.batches, state.tail)
-            };
-            if batches >= volume.options.epoch_batches || tail >= volume.options.epoch_bytes {
-                if let Err(error) = volume.rotate().await {
-                    tracing::warn!("could not rotate the journal: {error:#}");
-                }
-            }
-        }
     }
 
     async fn commit(&self, batch: Vec<Pending>) {
@@ -1203,7 +1267,7 @@ impl Volume {
         }
     }
 
-    async fn lease_loop(volume: std::sync::Weak<Self>) {
+    async fn lease_loop(volume: Weak<Self>) {
         let Some(period) = volume.upgrade().map(|v| v.options.lease / 3) else {
             return;
         };
@@ -1252,7 +1316,7 @@ impl Volume {
 
     /// Look after this gateway's grant: keep the replica confirmed while the
     /// kernel relies on it, and give the grant up when it is idle or revoked.
-    async fn grant_loop(volume: std::sync::Weak<Self>) {
+    async fn grant_loop(volume: Weak<Self>) {
         loop {
             let Some(this) = volume.upgrade() else {
                 return;

@@ -4,6 +4,7 @@ use crate::{
     lend::Recall,
     model::BLOCK,
     ops::{self, Cred, New, Res},
+    readers::Readers,
     vfs::{Fs, Handle},
 };
 use bytes::Bytes;
@@ -44,6 +45,7 @@ const MAX_WRITE: u32 = 1024 * 1024;
 pub struct Mount {
     fs: Fs,
     runtime: runtime::Handle,
+    readers: Arc<Readers>,
     handles: Arc<Mutex<HashMap<u64, Arc<Handle>>>>,
     next: Arc<AtomicU64>,
     /// Lock requests that a signal can cancel.
@@ -185,12 +187,15 @@ impl Mount {
         if allow_other {
             config.acl = SessionACL::All;
         }
-        config.n_threads = Some(std::thread::available_parallelism()?.get().clamp(2, 8));
+        let threads = std::thread::available_parallelism()?.get().clamp(2, 8);
+        config.n_threads = Some(threads);
+        let readers = Arc::new(Readers::new(threads));
         config.clone_fd = true;
         let mount = Self {
             ttl: fs.volume.options.max_staleness,
             fs,
             runtime: runtime::Handle::current(),
+            readers: readers.clone(),
             handles: Arc::default(),
             next: Arc::new(AtomicU64::new(1)),
             waiting: Arc::default(),
@@ -198,6 +203,7 @@ impl Mount {
         };
         let volume = mount.fs.volume.clone();
         let session = Session::new(mount, path, &config)?;
+        readers.watch(session.as_fd().try_clone_to_owned()?);
         if recalls_replies() {
             volume.connect_kernel(Some(recall(session.as_fd().try_clone_to_owned()?)));
         }
@@ -228,6 +234,7 @@ impl Mount {
     /// and cached reads do not, and handing them over would cost more than
     /// the work itself.
     fn run(&self, task: impl Future<Output = ()> + Send + 'static) {
+        let _handling = self.readers.begin();
         let mut task = Box::pin(task);
         let _entered = self.runtime.enter();
         // Nothing needs to wake this poll. The new task polls again at once.

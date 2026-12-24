@@ -321,6 +321,38 @@ async fn concurrent_appends_commit_exactly_once_despite_lost_replies() {
     }
 }
 
+/// One caller commits for all that wait, and must not stop when it gives up.
+#[tokio::test(flavor = "multi_thread")]
+async fn callers_that_give_up_do_not_stop_the_others() {
+    let service = Service::start().await;
+    let fs = service.mount(options()).await;
+    let root = Cred::root();
+    let attr = fs.create(&root, ROOT, b"log", New::File, 0o644).await;
+    let ino = attr.unwrap().ino;
+    let mut tasks = tokio::task::JoinSet::new();
+    for caller in 0..4 {
+        let fs = fs.clone();
+        tasks.spawn(async move {
+            let mut random = Random(caller + 1);
+            let mut landed = 0;
+            for _ in 0..150 {
+                let patience = Duration::from_micros(random.below(1500));
+                let append = write(&fs, ino, None, vec![b'x']);
+                if let Ok(result) = tokio::time::timeout(patience, append).await {
+                    result.unwrap();
+                    landed += 1;
+                }
+            }
+            landed
+        });
+    }
+    let landed: u64 = tasks.join_all().await.into_iter().sum();
+    let last = write(&fs, ino, None, vec![b'x']);
+    let last = tokio::time::timeout(Duration::from_secs(10), last).await;
+    let (offset, _) = last.expect("commits have stopped").unwrap();
+    assert!((landed..=600).contains(&offset), "{landed} but {offset}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn racing_exclusive_creates_have_one_winner() {
     let service = Service::start().await;

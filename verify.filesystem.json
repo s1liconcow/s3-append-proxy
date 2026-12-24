@@ -33,6 +33,7 @@
     "crates/append-fs/src/model.rs",
     "crates/append-fs/src/nfs.rs",
     "crates/append-fs/src/ops.rs",
+    "crates/append-fs/src/readers.rs",
     "crates/append-fs/src/store.rs",
     "crates/append-fs/src/vfs.rs",
     "crates/append-fs/src/volume.rs",

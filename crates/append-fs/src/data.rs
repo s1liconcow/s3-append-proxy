@@ -192,8 +192,7 @@ impl Volume {
             receipt,
             clear_ids: options.clear_ids,
         };
-        let outcome = self.enqueue(op, options.lease)?;
-        match outcome.await.map_err(|_| Errno(libc::EIO))?? {
+        match self.submit_as(op, options.lease).await? {
             Out::Wrote { start, count } => {
                 if small {
                     self.count_small(ino, 1);

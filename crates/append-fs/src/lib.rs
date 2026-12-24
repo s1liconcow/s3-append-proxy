@@ -17,6 +17,7 @@ mod lend;
 pub mod model;
 pub mod nfs;
 pub mod ops;
+mod readers;
 mod store;
 pub mod vfs;
 pub mod volume;

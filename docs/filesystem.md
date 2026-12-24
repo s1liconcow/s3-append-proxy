@@ -121,9 +121,11 @@ NFS and HTTP are not in the tables, and nothing has been measured over a network
 
 ## How it works
 
-Each gateway replays one append-only journal per volume into memory. To commit, it evaluates the waiting operations against its replica and appends the resulting changes at the exact offset it has replayed up to. If another gateway appended first, the append is refused, and the gateway replays the new entries and evaluates again. Operations that wait together share a commit.
+Each gateway replays one append-only journal per volume into memory. To commit, it evaluates the waiting operations against its replica and appends the resulting changes at the exact offset it has replayed up to. If another gateway appended first, the append is refused, and the gateway replays the new entries and evaluates again. Operations that wait together share a commit. The thread that received an operation also commits it unless another commit is in progress, since a handover to another thread costs more than a small commit.
 
 File data of more than 16 KiB goes to immutable objects of up to 4 MiB, uploaded in parallel before the commit that refers to them. Smaller writes travel inside the journal entry. The journal moves to a new object after 512 commits or 64 MiB. A checkpoint of the catalog starts the new one, and shares unchanged pages with its predecessor.
+
+A FUSE mount has up to eight threads. One of them serves while each request waits for the answer to the last, as with a single program, and all of them serve once requests overlap. The kernel would otherwise pass the requests of one program from CPU to CPU.
 
 ### Read grants
 
