@@ -30,7 +30,7 @@ def stacks(name):
     print("STACKS", name); print(sh(f"sudo spindump {name} 1 10 -noBinary -stdout 2>/dev/null | grep -E '^ *[*]? *[0-9]+ ' | cut -c1-130 | head -60"), flush=True)
 def round_(rig, job, option):
     name = f"{job}-{option}"
-    g = rig.gateway(name, "--apple-double", option)
+    g = rig.gateway(name, "--apple-double", option[:-1])
     log = rig.directory / f"{name}.log"
     kids = [subprocess.Popen([sys.executable, "-c", WORK, str(g.mount), job, "25"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for i in range(8)]
     for k in kids: k.stdout.readline()
@@ -60,11 +60,19 @@ def round_(rig, job, option):
 with tempfile.TemporaryDirectory() as d:
     rig = Rig(d)
     import frontends
-    g = rig.gateway("count")
-    try: frontends.counters({"mount": g.mount}, 15); print("RESULT counters ok", [sum(int(x.read_text()) for x in (g.mount / f"counters-mount-{k}").iterdir()) for k in ("posix", "flock")], flush=True)
-    except Exception as e: print("RESULT counters FAILED", repr(e)[:300], flush=True)
-    for job, option in [("flock", "filter"), ("posix", "filter"), ("drop", "filter"), ("attributes", "filter"), ("flock", "keep"), ("attributes", "keep")]:
-        round_(rig, job, option)
+    for turn in range(2):
+        g = rig.gateway(f"count{turn}")
+        try: frontends.counters({f"mount{turn}": g.mount}, 15); print("RESULT counters ok", [sum(int(x.read_text()) for x in (g.mount / f"counters-mount{turn}-{k}").iterdir()) for k in ("posix", "flock")], flush=True)
+        except Exception as e: print("RESULT counters FAILED", repr(e)[:300], flush=True)
+        for job, option in [("drop", "filter"), ("posix", "filter"), ("attributes", "filter"), ("attributes", "keep")]:
+            round_(rig, f"{job}", option + str(turn))
+    slow = []
+    for i in range(30):
+        g = rig.gateway(f"cycle{i}"); (g.mount / "file").write_text("x"); before = time.time()
+        try: subprocess.run(["umount", str(g.mount)], capture_output=True, timeout=15)
+        except subprocess.TimeoutExpired: print("UMOUNT HUNG", i, flush=True)
+        slow.append(round(time.time() - before, 2)); g.child.kill()
+    print("RESULT umounts", max(slow), slow, flush=True)
     for c in rig.children: c.kill()
     sys.stdout.flush(); os._exit(0)
 P

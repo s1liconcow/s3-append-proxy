@@ -26,6 +26,7 @@ use super::super::test::test_user;
 use super::super::test::wait_until;
 use super::super::xdr::Reader;
 use super::super::xdr::Writer;
+use super::Error;
 use super::NOBODY;
 use super::Nfs4;
 use super::lock::LockType;
@@ -3722,7 +3723,6 @@ fn an_open_and_its_locks_are_named_with_their_file_current() {
 fn an_open_truncates_only_once_it_has_opened() {
     let mut harness = start(false);
     let clientid = harness.start_session();
-    let root = handle_of(ROOT);
     // A file with data that its owner may write, but not read
     let file = harness.make_file("write-only", 0o200);
     let write = io_args(&ANONYMOUS_STATEID, 0, |out| {
@@ -3730,7 +3730,7 @@ fn an_open_truncates_only_once_it_has_opened() {
         out.put_opaque(b"data");
     });
     harness.ok(&[putfh(&file), (OP_WRITE, write)]);
-    // open(2) with O_CREAT and O_TRUNC: an UNCHECKED4 create with a size of 0
+    // An UNCHECKED4 create of the current file, with a size of 0
     let truncating = |access: u32| {
         args(|out| {
             out.put_u32(0);
@@ -3742,15 +3742,14 @@ fn an_open_truncates_only_once_it_has_opened() {
             out.put_u32(0);
             out.extend_from_slice(&bitmap_of(&[FATTR4_SIZE]));
             out.put_opaque(&0u64.to_be_bytes());
-            out.put_u32(0);
-            out.put_opaque(b"write-only");
+            out.put_u32(4);
         })
     };
     // To read and write, it is refused: the file keeps its data
-    assert_eq!(harness.open(&root, truncating(3)).0, ACCESS);
+    assert_eq!(harness.open(&file, truncating(3)).0, ACCESS);
     assert_eq!(harness.attrs(&file, &[FATTR4_SIZE]), 4u64.to_be_bytes());
     // To write, it is opened, and then truncated through the open's handle
-    let stateid = harness.opened(&root, truncating(2));
+    let stateid = harness.opened(&file, truncating(2));
     assert_eq!(harness.attrs(&file, &[FATTR4_SIZE]), 0u64.to_be_bytes());
     assert_eq!(
         harness
@@ -3764,7 +3763,7 @@ fn an_open_truncates_only_once_it_has_opened() {
 }
 
 #[test]
-fn a_create_opens_a_file_made_since_it_was_looked_up() {
+fn a_create_leaves_a_file_made_since_it_was_looked_up() {
     let mut harness = start(false);
     let clientid = harness.start_session();
     let root = handle_of(ROOT);
@@ -3794,15 +3793,17 @@ fn a_create_opens_a_file_made_since_it_was_looked_up() {
         let opened = harness.open(&root, open);
         (opened, harness.attrs(&file, &[FATTR4_SIZE]))
     };
-    // GUARDED4 takes no file that is there
-    let ((status, _), size) = racing(1);
-    assert_eq!(status, EXIST);
-    assert_eq!(size, 4u64.to_be_bytes());
-    // UNCHECKED4 does: it opens the one someone else made, and truncates it
-    let ((status, stateid), size) = racing(0);
-    assert_eq!(status, 0);
-    assert_eq!(size, 0u64.to_be_bytes());
-    harness.close(&file, &stateid);
+    // Neither GUARDED4 nor UNCHECKED4 takes a file that is there: for the latter, macOS's
+    // client looks the name up again
+    for how in [1, 0] {
+        let ((status, _), size) = racing(how);
+        assert_eq!(status, EXIST);
+        assert_eq!(size, 4u64.to_be_bytes());
+    }
+    // Nor one that was found at first
+    let open = open_args(clientid, b"owner", 3, Some((0, 0o644)), Some(b"file"));
+    assert_eq!(harness.open(&root, open).0, EXIST);
+    assert!(harness.nfs.state.lock().opens.is_empty());
     harness.finish();
 }
 
@@ -3950,9 +3951,7 @@ fn a_close_ends_its_open_though_a_flush_fails() {
     let close = [putfh(&file), (OP_CLOSE, close_args(&stateid))];
     harness.ok(&close);
     assert_eq!(flushes(&harness), flushes_before + 2);
-    // Closing it once more is no error, which a client would answer by recovering its state
-    harness.ok(&close);
-    assert_eq!(flushes(&harness), flushes_before + 2);
+    assert_eq!(harness.status(&close), BAD_STATEID);
     // Both handles are released, which finish() checks
     harness.finish();
 }
@@ -4022,13 +4021,12 @@ fn a_lock_taken_as_its_open_closes_is_dropped() {
         // A second LOCK has found where its lock goes, as another request closes the file:
         // which drops the lock-owner's locks, and forgets its stateid
         let target = harness.nfs.lock_target(id, node, LockType::Write).unwrap();
-        let target = target.unwrap();
         harness.close(&file, &stateid);
         let unlocks = harness.counters.unlocked.lock().len();
         // The lock it then takes has nothing left to drop it by: it is dropped again
         let range = byte_range(50, 1).unwrap();
         let taken = harness.nfs.change_lock(id, &target, range, LockType::Write);
-        assert!(matches!(taken, Ok(None)));
+        assert!(matches!(taken, Err(Error::Status(status)) if status.0 == BAD_STATEID));
         drop(target);
         if filesystem_locks {
             assert_eq!(harness.counters.unlocked.lock().len(), unlocks + 1);
@@ -4198,9 +4196,12 @@ fn opens_and_locks() {
     assert_eq!(harness.status(&[putfh(&file), (OP_LOCK, lock)]), BAD_RANGE);
 
     harness.close(&file, &stateid);
-    // Once closed, it reads as without an open
+    // NFS4ERR_BAD_STATEID once closed
     let read = io_args(&stateid, 0, |out| out.put_u32(1));
-    harness.ok(&[putfh(&file), (OP_READ, read)]);
+    assert_eq!(
+        harness.status(&[putfh(&file), (OP_READ, read)]),
+        BAD_STATEID
+    );
     // An open of the current file (CLAIM_FH), read and closed through the current stateid
     let open = open_args(clientid, b"owner", 1, None, None);
     let read = io_args(&CURRENT_STATEID, 0, |out| out.put_u32(3));
@@ -4456,120 +4457,8 @@ fn a_lock_that_fails_leaves_no_stateid() {
     assert_eq!(lock(&mut harness, b"second", 50, 10), DENIED);
     assert_eq!(kept(&harness), (2, 2));
     harness.close(&file, &stateid);
-    // Two lock-owners are remembered, for the lock stateids that ended
-    assert_eq!(kept(&harness), (0, 2));
+    assert_eq!(kept(&harness), (0, 0));
     harness.finish();
-}
-
-/// macOS's client may close a file, or free a lock stateid, while another process is about to
-/// lock it, and names what has ended all the same. It is told of no NFS4ERR_BAD_STATEID, which
-/// would have it recover the state of the whole mount, and may never end
-#[test]
-fn what_has_ended_can_be_named() {
-    for filesystem_locks in [false, true] {
-        let mut harness = start(false);
-        let clientid = harness.start_session();
-        harness
-            .counters
-            .setlk
-            .store(filesystem_locks, Ordering::SeqCst);
-        let file = harness.make_file("file", 0o600);
-        let stateid = harness.opened(&file, open_args(clientid, b"owner", 2, None, None));
-        let lock_new = |owner: &[u8]| {
-            let lock = lock_args(&stateid, clientid, owner, 0, 100);
-            [putfh(&file), (OP_LOCK, lock)]
-        };
-        let known = |lock_stateid: &[u8]| {
-            let lock = args(|out| {
-                // WRITE_LT, not a reclaim, by a lock-owner that has a stateid
-                out.put_u32(2);
-                out.put_bool(false);
-                out.put_u64(0);
-                out.put_u64(100);
-                out.put_bool(false);
-                out.put_fixed(lock_stateid);
-                out.put_u32(0);
-            });
-            [putfh(&file), (OP_LOCK, lock)]
-        };
-        let unlock = |lock_stateid: &[u8]| {
-            let unlock = args(|out| {
-                out.put_u32(2);
-                out.put_u32(0);
-                out.put_fixed(lock_stateid);
-                out.put_u64(0);
-                out.put_u64(u64::MAX);
-            });
-            [putfh(&file), (OP_LOCKU, unlock)]
-        };
-        let kept = |harness: &Harness| {
-            let state = harness.nfs.state.lock();
-            (state.opens.len(), state.locks.len())
-        };
-        let held = |harness: &mut Harness| {
-            if filesystem_locks {
-                harness.nfs.state.lock().locks.len() == 1
-            } else {
-                harness.status(&lockt_ops(&file, clientid, b"other")) == DENIED
-            }
-        };
-        // A lock stateid that was freed: unlocked, and locked, which gives a new one
-        let first = harness.ok(&lock_new(b"first"))[..16].to_vec();
-        harness.ok(&unlock(&first));
-        harness.ok(&[(OP_FREE_STATEID, first.clone())]);
-        assert_eq!(kept(&harness), (1, 0));
-        harness.ok(&unlock(&first));
-        harness.ok(&unlock(&ANONYMOUS_STATEID));
-        let again = harness.ok(&known(&first))[..16].to_vec();
-        assert_ne!(again[4..], first[4..]);
-        assert!(held(&mut harness));
-        // The lock-owner is the same as before: its own lock is not in its way
-        assert_eq!(harness.ok(&lock_new(b"first"))[4..16], again[4..]);
-        assert_eq!(kept(&harness), (1, 1));
-        // Its open, closed: another lock-owner's first lock, through that open or none, and a
-        // lock with a stateid that has ended, or with none
-        harness.close(&file, &stateid);
-        assert_eq!(kept(&harness), (0, 0));
-        harness.ok(&unlock(&first));
-        let anonymous = lock_args(&ANONYMOUS_STATEID, clientid, b"second", 0, 100);
-        for lock in [
-            lock_new(b"second"),
-            [putfh(&file), (OP_LOCK, anonymous)],
-            known(&first),
-            known(&ANONYMOUS_STATEID),
-        ] {
-            let taken = harness.ok(&lock)[..16].to_vec();
-            assert!(held(&mut harness));
-            assert_eq!(kept(&harness), (1, 1));
-            // Closing the open that has ended does not drop it
-            harness.close(&file, &stateid);
-            assert!(held(&mut harness));
-            // The open made for it ends with it
-            harness.ok(&unlock(&taken));
-            assert_eq!(kept(&harness), (0, 0));
-        }
-        // Or with its stateid
-        let taken = harness.ok(&lock_new(b"second"))[..16].to_vec();
-        assert_eq!(kept(&harness), (1, 1));
-        if filesystem_locks {
-            harness.ok(&[(OP_FREE_STATEID, taken)]);
-            assert_eq!(kept(&harness), (0, 0));
-        } else {
-            // Or with the last part of what is locked
-            for (offset, left) in [(0, (1, 1)), (50, (0, 0))] {
-                let unlock = args(|out| {
-                    out.put_u32(2);
-                    out.put_u32(0);
-                    out.put_fixed(&taken);
-                    out.put_u64(offset);
-                    out.put_u64(50);
-                });
-                harness.ok(&[putfh(&file), (OP_LOCKU, unlock)]);
-                assert_eq!(kept(&harness), left);
-            }
-        }
-        harness.finish();
-    }
 }
 
 /// As a file is closed, the macOS client frees the stateid it has for each lock-owner that
@@ -4623,7 +4512,7 @@ fn a_stateid_that_names_no_state_is_freed_without_an_error() {
             harness.ok(&free(&lock_stateid));
         }
         let state = harness.nfs.state.lock();
-        assert_eq!((state.locks.len(), state.ended_locks.len()), (0, 1));
+        assert_eq!((state.locks.len(), state.lock_owners.len()), (0, 0));
         drop(state);
         // Freed once more, it names nothing
         harness.ok(&free(&lock_stateid));
@@ -4680,9 +4569,9 @@ fn a_lock_the_filesystem_refuses_is_denied_only_where_another_is_in_its_way() {
     harness.finish();
 }
 
-/// OPEN's arguments for open(2) with O_CREAT of `name`, by `owner`, to write: an UNCHECKED4
-/// create, with the size that O_TRUNC, or a client that wants a file of some size, asks for
-fn create_with_size_args(clientid: u64, owner: &[u8], name: &[u8], size: u64) -> Vec<u8> {
+/// OPEN's arguments for an UNCHECKED4 create by `owner`, to write, that names the current file,
+/// with the size that O_TRUNC, or a client that wants a file of some size, asks for
+fn create_with_size_args(clientid: u64, owner: &[u8], size: u64) -> Vec<u8> {
     args(|out| {
         // seqid, OPEN4_SHARE_ACCESS_WRITE, OPEN4_SHARE_DENY_NONE, open_owner4
         out.put_u32(0);
@@ -4695,9 +4584,8 @@ fn create_with_size_args(clientid: u64, owner: &[u8], name: &[u8], size: u64) ->
         out.put_u32(0);
         out.extend_from_slice(&bitmap_of(&[FATTR4_SIZE]));
         out.put_opaque(&size.to_be_bytes());
-        // CLAIM_NULL
-        out.put_u32(0);
-        out.put_opaque(name);
+        // CLAIM_FH
+        out.put_u32(4);
     })
 }
 
@@ -4705,7 +4593,6 @@ fn create_with_size_args(clientid: u64, owner: &[u8], name: &[u8], size: u64) ->
 fn a_create_of_a_file_that_is_there_sets_no_size_but_none() {
     let mut harness = start(false);
     let clientid = harness.start_session();
-    let root = handle_of(ROOT);
     let file = harness.make_file("file", 0o600);
     let write = io_args(&ANONYMOUS_STATEID, 0, |out| {
         out.put_u32(2);
@@ -4715,8 +4602,8 @@ fn a_create_of_a_file_that_is_there_sets_no_size_but_none() {
     // What an OPEN answers after the stateid, the change_info4 and the result flags: the
     // attributes it set, and then no delegation
     let create = |harness: &mut Harness, size: u64| {
-        let open = create_with_size_args(clientid, b"owner", b"file", size);
-        let (status, body) = harness.compound(&[putfh(&root), (OP_OPEN, open)]);
+        let open = create_with_size_args(clientid, b"owner", size);
+        let (status, body) = harness.compound(&[putfh(&file), (OP_OPEN, open)]);
         assert_eq!(status, 0);
         (body[..16].to_vec(), body[40..].to_vec())
     };
@@ -4739,19 +4626,18 @@ fn a_create_of_a_file_that_is_there_sets_no_size_but_none() {
 fn an_open_whose_truncate_fails_ends_unless_its_owner_had_it() {
     let mut harness = start(false);
     let clientid = harness.start_session();
-    let root = handle_of(ROOT);
     let file = harness.make_file("file", 0o600);
     let opens = |harness: &Harness| harness.nfs.state.lock().opens.len();
-    let truncating = create_with_size_args(clientid, b"owner", b"file", 0);
+    let truncating = create_with_size_args(clientid, b"owner", 0);
     // The filesystem refuses the new size. The OPEN fails, and its client learns of no open:
     // none is left
     harness.counters.failing_setattrs.store(1, Ordering::SeqCst);
-    assert_eq!(harness.open(&root, truncating.clone()).0, PERM);
+    assert_eq!(harness.open(&file, truncating.clone()).0, PERM);
     assert_eq!(opens(&harness), 0);
     // Unless its owner had the file open already, which it still has
     let stateid = harness.opened(&file, open_args(clientid, b"owner", 2, None, None));
     harness.counters.failing_setattrs.store(1, Ordering::SeqCst);
-    assert_eq!(harness.open(&root, truncating).0, PERM);
+    assert_eq!(harness.open(&file, truncating).0, PERM);
     assert_eq!(opens(&harness), 1);
     harness.close(&file, &stateid);
     harness.finish();

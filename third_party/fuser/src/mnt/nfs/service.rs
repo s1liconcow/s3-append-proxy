@@ -4,7 +4,10 @@
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::thread;
 use std::thread::JoinHandle;
+use std::time::Duration;
+use std::time::Instant;
 
 use log::error;
 use parking_lot::Mutex;
@@ -106,6 +109,19 @@ impl Service {
     pub(crate) fn stop(&self) {
         self.nfs.shutdown();
         self.stop_handle.stop();
+    }
+
+    /// Waits for the client of a filesystem that was unmounted to disconnect, but no longer than
+    /// `limit`.
+    ///
+    /// The mount is gone from the mount table before the client ends its session with the
+    /// server. Were the server stopped by then, unmount(2) would wait for its answer, until the
+    /// client gives the server up as dead
+    pub(crate) fn await_disconnect(&self, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        while self.stop_handle.has_connections() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Waits for a stopped server to take no more connections. Those it had are ended, and the

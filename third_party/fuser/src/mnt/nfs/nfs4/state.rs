@@ -3,8 +3,6 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::collections::VecDeque;
-use std::time::Instant;
 
 use super::super::xdr::Reader;
 use super::Context;
@@ -12,7 +10,6 @@ use super::Error;
 use super::Result;
 use super::lock::LockState;
 use super::open::Open;
-use super::proto::NFS4ERR_BAD_STATEID;
 use super::session::Client;
 use super::session::OPAQUE_LIMIT;
 use super::session::Session;
@@ -20,10 +17,6 @@ use super::session::Session;
 /// How many files are remembered to have had their cached data dropped: see
 /// `State::drop_cached_data`
 const CACHE_DROPS_MAX: usize = 1 << 16;
-
-/// How many lock stateids that ended are remembered: a client may only name those that ended
-/// while it was about to
-const ENDED_LOCKS_MAX: usize = 256;
 
 /// Who opens or locks: an open-owner or a lock-owner, as its client names it
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -56,8 +49,6 @@ pub(super) struct State {
     /// `Nfs4::shutdown` has closed every open, and none is made from then on
     pub(super) shut_down: bool,
     pub(super) locks: HashMap<u64, LockState>,
-    /// The last lock stateids that ended, the latest last: see `Nfs4::lock_stateid`
-    pub(super) ended_locks: VecDeque<EndedLock>,
     /// The ids FUSE locks carry for lock-owners
     pub(super) lock_owners: HashMap<Owner, u64>,
     /// The files opened so that what clients cached of their data no longer holds, each with
@@ -69,14 +60,6 @@ pub(super) struct State {
     all_cache_drop: u64,
     /// The last id given to a client, a stateid or a lock-owner
     last_id: u64,
-}
-
-/// A lock stateid that has ended
-#[derive(Debug)]
-pub(super) struct EndedLock {
-    pub(super) id: u64,
-    pub(super) lock: LockState,
-    pub(super) ended: Instant,
 }
 
 /// An open that has ended, and the lock-owners whose locks through it are to be dropped
@@ -103,56 +86,23 @@ impl State {
         id
     }
 
-    /// The open that a stateid names, its own or that of a lock-owner's through it, which must
-    /// be of `node`. None if it has ended: see `Nfs4::open_to_lock`
-    pub(super) fn open_of(&self, id: u64, node: u64) -> Result<Option<u64>> {
-        let id = self.locks.get(&id).map_or(id, |lock| lock.open);
-        match self.opens.get(&id) {
-            Some(open) if open.node == node => Ok(Some(id)),
-            // Never given out
-            None if id <= self.last_id => Ok(None),
-            _ => Err(NFS4ERR_BAD_STATEID.into()),
-        }
-    }
-
     /// Forgets an open, and the lock stateids of those who locked through it
     pub(super) fn end_open(&mut self, id: u64) -> Option<EndedOpen> {
         let open = self.opens.remove(&id)?;
-        let ended: Vec<u64> = self
+        let lock_owners = self
             .locks
-            .iter()
-            .filter(|(_, lock)| lock.open == id)
-            .map(|(id, _)| *id)
+            .values()
+            .filter(|lock| lock.open == id)
+            .map(|lock| lock.owner)
             .collect();
-        let lock_owners = ended.iter().map(|id| self.locks[id].owner).collect();
-        for id in ended {
-            self.end_lock(id);
-        }
+        self.locks.retain(|_, lock| lock.open != id);
         self.remove_unused_lock_owners();
         Some(EndedOpen { open, lock_owners })
     }
 
-    /// Forgets a lock stateid, but for who had it: see `Nfs4::lock_stateid`
-    pub(super) fn end_lock(&mut self, id: u64) {
-        let Some(lock) = self.locks.remove(&id) else {
-            return;
-        };
-        if self.ended_locks.len() == ENDED_LOCKS_MAX {
-            self.ended_locks.pop_front();
-        }
-        let ended = Instant::now();
-        self.ended_locks.push_back(EndedLock { id, lock, ended });
-    }
-
     /// Forgets the lock-owners no lock stateid is for any more
     pub(super) fn remove_unused_lock_owners(&mut self) {
-        let ended = self.ended_locks.iter().map(|ended| &ended.lock);
-        let used: HashSet<u64> = self
-            .locks
-            .values()
-            .chain(ended)
-            .map(|lock| lock.owner)
-            .collect();
+        let used: HashSet<u64> = self.locks.values().map(|lock| lock.owner).collect();
         self.lock_owners.retain(|_, id| used.contains(id));
     }
 

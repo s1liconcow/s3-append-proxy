@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use log::debug;
 use log::warn;
 
 use super::super::fuse::Fuse;
@@ -120,8 +119,6 @@ pub(super) struct Open {
     handles: Vec<Arc<Handle>>,
     pub(super) owner: Owner,
     seqid: u32,
-    /// Made in place of one that ended, for the locks through it: see `Nfs4::open_to_lock`
-    pub(super) is_substitute: bool,
 }
 
 impl Open {
@@ -270,7 +267,7 @@ fn try_grant_open(
     let existing = state
         .opens
         .iter_mut()
-        .find(|(_, open)| open.node == node && open.owner == *owner && !open.is_substitute);
+        .find(|(_, open)| open.node == node && open.owner == *owner);
     let Some((id, open)) = existing else {
         let handle = take_handle()?;
         let keeps_cache = handle.file.keeps_cache();
@@ -280,7 +277,6 @@ fn try_grant_open(
             handles: vec![handle],
             owner: owner.clone(),
             seqid: 1,
-            is_substitute: false,
         };
         state.opens.insert(id, open);
         if !keeps_cache {
@@ -375,12 +371,8 @@ impl Nfs4 {
         let node = context.file()?;
         let written_through: Vec<Arc<Handle>> = {
             let mut state = self.state.lock();
-            let open = state.open_of(id, node)?;
-            let Some(open) = open.and_then(|id| state.opens.get_mut(&id)) else {
-                // Not refused, though it has ended: see `open_to_lock`
-                put_stateid(out, 1, id);
-                return Ok(());
-            };
+            let open = state.opens.get_mut(&id).filter(|open| open.node == node);
+            let open = open.ok_or(NFS4ERR_BAD_STATEID)?;
             open.seqid = next_seqid(open.seqid);
             put_stateid(out, open.seqid, id);
             let writable = open.handles().filter(|handle| handle.file.writable());
@@ -419,16 +411,14 @@ impl Nfs4 {
         let ended = {
             let mut state = self.state.lock();
             // The open of the current file
-            state.open_of(id, node)?;
+            if state.opens.get(&id).is_none_or(|open| open.node != node) {
+                return Err(NFS4ERR_BAD_STATEID.into());
+            }
             state.end_open(id)
         };
-        context.stateid = None;
-        let Some(EndedOpen { open, lock_owners }) = ended else {
-            // Not refused, as nothing is left to close: see `open_to_lock`
-            put_stateid(out, u32::MAX, 0);
-            return Ok(());
-        };
+        let EndedOpen { open, lock_owners } = ended.ok_or(NFS4ERR_BAD_STATEID)?;
         self.unlock_all(&open, &lock_owners);
+        context.stateid = None;
         // Answered once the filesystem has flushed the file through each handle that wrote
         // it. Every handle is released once the COMPOUND is done, or once a call still using
         // it is done
@@ -453,8 +443,7 @@ impl Nfs4 {
     /// its own or that of a lock-owner's through it, which must be of `node`: see
     /// [`Open::handle_for`]. None for the special stateids, which name no open, and where the
     /// open has no such handle: what is asked is then done as without an open, rather than
-    /// refused, as macOS's client names its user's open whatever that open's access. So it is
-    /// where the open has ended: see `open_to_lock`
+    /// refused, as macOS's client names its user's open whatever that open's access
     pub(super) fn open_handle(
         &self,
         id: Option<u64>,
@@ -465,60 +454,13 @@ impl Nfs4 {
             return Ok(None);
         };
         let state = self.state.lock();
-        let open = state.open_of(id, node)?;
-        let open = open.and_then(|id| state.opens.get(&id));
-        Ok(open.and_then(|open| open.handle_for(write).cloned()))
-    }
-
-    /// The open that a LOCK of `node` goes through: the one it names, or if that has ended, one
-    /// that is made in its place, which all such locks of the file's share.
-    ///
-    /// macOS's client shares one open of a file among all processes of a user. Where one of them
-    /// closes the file while another is about to lock it, the client may end the open and the
-    /// lock stateids of all, and then name them all the same, or name none, by the anonymous
-    /// stateid. Told NFS4ERR_BAD_STATEID, it recovers the state of the whole mount, which may
-    /// wait for the very operation that asked for it, and never ends. So that error is not
-    /// answered: what ended already is no error to end, reading and writing are done as without
-    /// an open, and a lock is taken through an open that lasts as long as such locks do, as no
-    /// CLOSE can be counted on: see `unlocked`
-    pub(super) fn open_to_lock(&self, named: u64, node: u64, context: &Context) -> Result<u64> {
-        let clientid = context.client(0);
-        let mut handle = None;
-        loop {
-            let mut state = self.state.lock();
-            if state.shut_down {
-                return Err(Error::Errno(libc::ENOTCONN));
-            }
-            if let Some(id) = state.open_of(named, node)? {
-                return Ok(id);
-            }
-            let substitute = state.opens.iter().find(|(_, open)| {
-                open.is_substitute && open.node == node && open.owner.clientid == clientid
-            });
-            if let Some((id, _)) = substitute {
-                return Ok(*id);
-            }
-            let Some(handle) = handle.take() else {
-                drop(state);
-                let file = self.fuse.open_file(node, libc::O_RDONLY)?;
-                handle = Some(Handle::new(&self.fuse, node, file));
-                continue;
-            };
-            debug!("NFSv4 LOCK: open {named} of node {node} had ended");
-            let id = state.next_id();
-            let open = Open {
-                node,
-                handles: vec![handle],
-                owner: Owner {
-                    clientid,
-                    name: Vec::new(),
-                },
-                seqid: 1,
-                is_substitute: true,
-            };
-            state.opens.insert(id, open);
-            return Ok(id);
-        }
+        let open = state.locks.get(&id).map_or(id, |lock| lock.open);
+        let open = state
+            .opens
+            .get(&open)
+            .filter(|open| open.node == node)
+            .ok_or(NFS4ERR_BAD_STATEID)?;
+        Ok(open.handle_for(write).cloned())
     }
 
     /// The handles a file is open for writing through: any of them may hold what was written
@@ -560,26 +502,16 @@ impl Nfs4 {
     }
 
     /// Finds the file an OPEN names, or makes it, if it is not there and the OPEN creates
+    ///
+    /// A create by name of a file that is there fails, though UNCHECKED4 asks to open it.
+    /// macOS's client creates only a name that it did not find: someone else has made the file
+    /// since. For an UNCHECKED4 create too it then looks the name up again, and opens the file
+    /// without creating it. If it were answered with the open instead, and had the file open
+    /// already, it would not count that open: in `nfs4_open_rpc_internal`, it adds the access
+    /// with the delegation it wants, which none of its counters is for. As one of its users
+    /// closes the file, it then closes it for all, drops the locks of the others, and may
+    /// wait forever for a lock, or to recover the stateids it has given up itself
     fn resolve_target(&self, current: u64, args: &OpenArgs<'_>) -> Result<OpenTarget> {
-        let unchecked = matches!(
-            args.create,
-            Some(CreateArgs {
-                exclusive: false,
-                ..
-            })
-        );
-        match self.find_or_create(current, args) {
-            // Someone else made the file after it was looked up, which under FUSE the kernel
-            // keeps from happening: it locks the directory before it looks, and `Fuse` only
-            // to make the file. A create that takes a file that is there opens theirs, found
-            // by looking again
-            Err(Error::Errno(libc::EEXIST)) if unchecked => self.find_or_create(current, args),
-            target => target,
-        }
-    }
-
-    /// Looks the file an OPEN names up, and makes it if it is not there and the OPEN creates
-    fn find_or_create(&self, current: u64, args: &OpenArgs<'_>) -> Result<OpenTarget> {
         let found = match args.name {
             Some(name) => self
                 .fuse
@@ -600,11 +532,12 @@ impl Nfs4 {
                 }),
                 _,
             ) => Err(NFS4ERR_EXIST.into()),
+            (Ok((_, mode)), Some(_), Some(_)) => {
+                check_regular(mode & S_IFMT)?;
+                Err(NFS4ERR_EXIST.into())
+            }
             (Ok((node, mode)), create, _) => {
                 check_regular(mode & S_IFMT)?;
-                if create.is_some() && args.name.is_some() {
-                    return Err(NFS4ERR_EXIST.into());
-                }
                 // Of what a create would have set on a new file, one that is there gets
                 // nothing but the size 0: this is how it is truncated
                 let asked_size = create.as_ref().and_then(|create| create.setattr.attrs.size);

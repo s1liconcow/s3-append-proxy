@@ -34,6 +34,10 @@ use crate::mnt::mount_table::Presence;
 const MOUNT_NFS: &str = "/sbin/mount_nfs";
 /// How often the mount table is checked for an unmount by someone else
 const WATCH_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long the client may take to disconnect once the filesystem was unmounted. One that was
+/// unmounted by force may not end its session
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long `Mount::new` waits to see whether `mount_nfs` fails before the session could
 /// answer it
 const EARLY_FAILURE_WAIT: Duration = Duration::from_secs(10);
@@ -324,6 +328,7 @@ fn mount_and_watch(shared: &Shared, mut command: Command) {
                     drop(state);
                     shared.changed.notify_all();
                     info!("{:?} was unmounted", shared.mountpoint);
+                    shared.service.await_disconnect(DISCONNECT_TIMEOUT);
                     shared.service.stop();
                     return;
                 }

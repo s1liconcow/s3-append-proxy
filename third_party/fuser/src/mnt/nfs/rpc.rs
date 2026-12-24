@@ -566,6 +566,11 @@ pub(crate) struct StopHandle {
 }
 
 impl StopHandle {
+    /// Whether a client is connected
+    pub(crate) fn has_connections(&self) -> bool {
+        !self.connections.open.lock().is_empty()
+    }
+
     /// Stops taking connections and ends those open. A call being answered is finished,
     /// though its reply has nowhere to go
     pub(crate) fn stop(&self) {
