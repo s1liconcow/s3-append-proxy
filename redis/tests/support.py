@@ -80,6 +80,28 @@ class Client:
         self.close()
 
 
+def info(client):
+    lines = client.call("INFO", "persistence").decode().splitlines()
+    return dict(line.split(":", 1) for line in lines if ":" in line)
+
+
+def wait_for(probe, what, seconds=20):
+    deadline = time.monotonic() + seconds
+    while not (result := probe()):
+        if time.monotonic() > deadline:
+            raise TimeoutError(what)
+        time.sleep(.02)
+    return result
+
+
+def checkpoint(client):
+    """Publish a checkpoint of the current dataset."""
+    reply = client.call("BGREWRITEAOF")
+    assert reply == "Background append only file rewriting started", reply
+    wait_for(lambda: info(client)["aof_rewrite_in_progress"] == "0", "checkpoint did not finish")
+    assert info(client)["aof_last_bgrewrite_status"] == "ok"
+
+
 def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))

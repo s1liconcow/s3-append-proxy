@@ -102,7 +102,7 @@ The collector validates all roots under `objects/` and their complete snapshot t
 
 ### Permanent object retirement
 
-The Kafka collector uses the authenticated append route `DELETE /v1/objects/{key}`. Enable it during maintenance with `--allow-retire`. An exact `If-Match` validator retires an existing version. `If-None-Match: *` reserves an unused key against a delayed uploader. GET, HEAD and future appends to a retired name return HTTP 410. Use retirement only after an application has durably replaced the object and its receipts. Each tier keeps a small marker for that name. [Kafka checkpoint and collection procedure](../kafka/README.md#checkpoint-and-collect-a-node-journal)
+The Kafka collector and the Redis server use the authenticated append route `DELETE /v1/objects/{key}`. Enable it with `--allow-retire`, during maintenance for Kafka or permanently for Redis. An exact `If-Match` validator retires an existing version. `If-None-Match: *` reserves an unused key against a delayed uploader. GET, HEAD and future appends to a retired name return HTTP 410. Use retirement only after an application has durably replaced the object and its receipts. Each tier keeps a small marker for that name. [Kafka checkpoint and collection procedure](../kafka/README.md#checkpoint-and-collect-a-node-journal) · [Redis checkpoints and cleanup](../redis/README.md#checkpoints-and-cleanup)
 
 ## Verification scope
 

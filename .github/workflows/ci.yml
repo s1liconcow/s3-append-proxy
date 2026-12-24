@@ -81,6 +81,7 @@ jobs:
       - run: cargo build --release --locked -p append-proxy
       - run: python3 redis/tests/compatibility.py
       - run: python3 redis/tests/barriers.py
+      - run: python3 redis/tests/checkpoints.py
       - run: python3 redis/tests/recovery.py
       - run: python3 redis/tests/recovery.py --rustfs
       - run: python3 scripts/install-verifier.py
