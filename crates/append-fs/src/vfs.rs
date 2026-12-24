@@ -290,7 +290,8 @@ impl Fs {
             _ => match find(&state.catalog, parent, name)? {
                 Some((ino, _)) => ino,
                 None => {
-                    let tag = self.find_tag(parent, name).ok_or(Errno(libc::ENOENT))?;
+                    let tag = self.find_tag(&state.catalog, parent, name);
+                    let tag = tag.ok_or(Errno(libc::ENOENT))?;
                     return Ok(Found::Attr(tag, Duration::ZERO));
                 }
             },
@@ -485,6 +486,7 @@ impl Fs {
     ) -> Res<()> {
         let tag = self.forget_tag(from.0, from.1);
         self.forget_tag(to.0, to.1);
+        self.note_move(from.0, from.1);
         let op = Op::Rename {
             cred: cred.clone(),
             from: (from.0, from.1.to_vec()),

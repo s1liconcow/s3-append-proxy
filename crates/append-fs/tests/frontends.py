@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from rig import MACOS, PREFIX, ROOT, CApi, Http, LibNfs, Posix, Rig, lock, storage, unmount
 
@@ -279,12 +280,13 @@ def attributes(places):
         with tempfile.TemporaryDirectory() as local:
             download = Path(local, "download")
             download.write_text("text")
-            mark = "0081;00000000;test;"
+            mark = "0081;00000000;test-download;"
             call("/usr/bin/xattr", "-w", "com.apple.quarantine", mark, download)
             call("/bin/cp", "-p", download, place)
             check((place / "download").read_text(), "text", f"downloaded file over {name}")
             kept = call("/usr/bin/xattr", "-p", "com.apple.quarantine", place / "download")
-            check(kept.split(";")[0], mark.split(";")[0], f"mark of a download over {name}")
+            # The system adds flags of its own.
+            check(kept.split(";")[2], mark.split(";")[2], f"mark of a download over {name}")
         for left in ("file", "download"):
             (place / left).unlink()
         check(names(place), [], f"attributes of removed files over {name}")

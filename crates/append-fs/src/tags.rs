@@ -9,6 +9,7 @@
 //! volume as soon as it holds anything else.
 
 use crate::{
+    catalog::Catalog,
     model::*,
     ops::{fail, Cred, Errno, New, Op, Res, EXEC, WRITE},
     vfs::{attr, find, Fs},
@@ -18,7 +19,10 @@ use bytes::Bytes;
 use hashlink::LruCache;
 use parking_lot::Mutex;
 use s3afs::protocol::{Attr, Kind, SetAttr, SetTime};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 /// Inode numbers from here on belong to files in memory.
 const FIRST: u64 = 1 << 62;
@@ -28,6 +32,8 @@ const TAG: &[u8] = b"com.apple.provenance\0";
 const FILES: usize = 4096;
 /// The system makes these files 4 KiB large.
 const LARGEST: usize = 64 * 1024;
+/// After a rename, macOS first tags the file under its old name.
+const LATE: Duration = Duration::from_secs(60);
 
 struct Tag {
     parent: u64,
@@ -42,6 +48,8 @@ struct Files {
     created: u64,
     by_ino: LruCache<u64, Tag>,
     by_name: HashMap<(u64, Vec<u8>), u64>,
+    /// The old names of renamed files.
+    moved: LruCache<(u64, Vec<u8>), Instant>,
 }
 
 impl Default for Files {
@@ -51,6 +59,7 @@ impl Default for Files {
             // Removing old files also has to remove their names.
             by_ino: LruCache::new_unbounded(),
             by_name: HashMap::new(),
+            moved: LruCache::new(1024),
         }
     }
 }
@@ -185,23 +194,36 @@ impl Fs {
         self.tags()?.set(cred, ino, set, writable)
     }
 
-    /// Whether macOS would keep the attributes of an existing file under a name.
-    fn describes(&self, parent: u64, name: &[u8]) -> bool {
-        match name.strip_prefix(PREFIX) {
-            None | Some(b"") => false,
-            Some(b".") => true,
-            Some(of) => matches!(find(&self.volume.state().catalog, parent, of), Ok(Some(_))),
+    /// Whether macOS would keep the attributes of a known file under a name.
+    fn describes(&self, catalog: &Catalog, parent: u64, name: &[u8]) -> bool {
+        let of = match name.strip_prefix(PREFIX) {
+            None | Some(b"") => return false,
+            Some(b".") => return true,
+            Some(of) => of,
+        };
+        let moved = || {
+            let files = &self.tags.as_ref()?.files;
+            let since = *files.lock().moved.get(&(parent, of.to_vec()))?;
+            Some(since.elapsed() < LATE)
+        };
+        matches!(find(catalog, parent, of), Ok(Some(_))) || moved().unwrap_or(false)
+    }
+
+    pub(crate) fn note_move(&self, parent: u64, name: &[u8]) {
+        if let Some(tags) = &self.tags {
+            let old = (parent, name.to_vec());
+            tags.files.lock().moved.insert(old, Instant::now());
         }
     }
 
     /// Look up a name that the volume does not have.
-    pub(crate) fn find_tag(&self, parent: u64, name: &[u8]) -> Option<Attr> {
+    pub(crate) fn find_tag(&self, catalog: &Catalog, parent: u64, name: &[u8]) -> Option<Attr> {
         let tags = self.tags.as_ref()?;
         if !name.starts_with(PREFIX) {
             return None;
         }
         let ino = *tags.files.lock().by_name.get(&(parent, name.to_vec()))?;
-        if !self.describes(parent, name) {
+        if !self.describes(catalog, parent, name) {
             self.forget_tag(parent, name);
             return None;
         }
@@ -231,12 +253,12 @@ impl Fs {
         self.volume.refresh_for(&[parent]).await?;
         let state = self.volume.state();
         if name.len() > MAX_NAME
-            || !self.describes(parent, name)
+            || !self.describes(&state.catalog, parent, name)
             || find(&state.catalog, parent, name)?.is_some()
         {
             return Ok(None);
         }
-        if let Some(attr) = self.find_tag(parent, name) {
+        if let Some(attr) = self.find_tag(&state.catalog, parent, name) {
             return if exclusive {
                 fail(libc::EEXIST)
             } else {
