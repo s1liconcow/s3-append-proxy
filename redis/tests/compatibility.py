@@ -8,7 +8,7 @@ import shlex
 import tempfile
 import time
 
-from support import Client, Error, RELEASE, proxy, server
+from support import Client, Error, RELEASE, info as persistence, proxy, server, wait_for
 
 
 def equivalent(args, reference, candidate):
@@ -100,6 +100,11 @@ def compare(reference_path, candidate_path):
             check("SET", "watched", "stale")
             assert check("EXEC") is None
         assert check("GET", "watched") == b"updated"
+
+        # Both servers refuse to start this while a BGSAVE child is running.
+        for client in (ref, app):
+            wait_for(lambda: persistence(client)["rdb_bgsave_in_progress"] == "0", "BGSAVE did not finish")
+        check("BGREWRITEAOF")
 
         # Compare real error responses too. These do not increase command coverage.
         for args in [("HGET", "watched", "f"), ("INCR", "watched"), ("SET",),

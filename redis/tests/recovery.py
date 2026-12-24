@@ -3,11 +3,12 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from pathlib import Path
 import sys
 import tempfile
 import time
 
-from support import Client, ROOT, encode, proxy, server
+from support import Client, ROOT, checkpoint, encode, proxy, server
 
 sys.path.insert(0, str(ROOT / "scripts"))
 from rustfs_service import ACCESS_KEY, BUCKET, REGION, SECRET_KEY, rustfs  # noqa: E402
@@ -15,8 +16,8 @@ from rustfs_service import ACCESS_KEY, BUCKET, REGION, SECRET_KEY, rustfs  # noq
 
 def backend(directory, s3_endpoint):
     if s3_endpoint is None:
-        return proxy(directory)
-    return proxy(directory, extra=["--endpoint", s3_endpoint, "--allow-http", "--bucket", BUCKET,
+        return proxy(directory, extra=["--ssd-dir", str(Path(directory) / "ssd"), "--allow-retire"])
+    return proxy(directory, extra=["--allow-retire", "--endpoint", s3_endpoint, "--allow-http", "--bucket", BUCKET,
                                     "--prefix", "redis-integration", "--region", REGION],
                  env={"AWS_ACCESS_KEY_ID": ACCESS_KEY, "AWS_SECRET_ACCESS_KEY": SECRET_KEY})
 
@@ -26,12 +27,12 @@ def kill(child):
     child.wait(timeout=5)
 
 
-def exercise(s3_endpoint):
+def exercise(s3_endpoint, name, checkpoints):
     # Cross both the inline boundary and multiple 1 MiB staging chunks.
     large = bytes(range(256)) * 9000
     with tempfile.TemporaryDirectory() as directory:
         with backend(directory, s3_endpoint) as (endpoint, storage):
-            with server(endpoint=endpoint) as (path, engine), Client(path) as c:
+            with server(endpoint=endpoint, name=name) as (path, engine), Client(path) as c:
                 assert c.call("SET", b"\0large\xff", large) == "OK"
                 assert c.call("SELECT", 3) == "OK"
                 assert c.call("FUNCTION", "LOAD", "#!lua name=checks\nredis.register_function('answer', function() return 42 end)") == b"checks"
@@ -51,6 +52,9 @@ def exercise(s3_endpoint):
                 for i in range(135):
                     assert c.call("INCR", "rotation") == i + 1
 
+                if checkpoints:
+                    checkpoint(c)
+
                 def pipeline(_):
                     with Client(path) as conn:
                         conn.socket.sendall(encode("INCR", "concurrent") * 128)
@@ -62,10 +66,14 @@ def exercise(s3_endpoint):
                 expiry = int(time.time() * 1000) + 60_000
                 assert c.call("SET", "ttl", "live", "PXAT", expiry) == "OK"
                 assert c.call("SET", "expired", "old", "PX", 10) == "OK"
+                if checkpoints:
+                    # Leave a tail in another database than the one the checkpoint ends with.
+                    checkpoint(c)
+                    assert c.call("SET", "tail", "after") == "OK"
                 kill(engine)
             kill(storage)
         with backend(directory, s3_endpoint) as (endpoint, _):
-            with server(endpoint=endpoint) as (path, _), Client(path) as c:
+            with server(endpoint=endpoint, name=name) as (path, _), Client(path) as c:
                 assert c.call("GET", b"\0large\xff") == large
                 assert c.call("GET", "concurrent") == b"1536"
                 assert c.call("SELECT", 3) == "OK"
@@ -79,6 +87,7 @@ def exercise(s3_endpoint):
                 assert c.call("MGET", "atomic1", "atomic2") == [large, b"done"]
                 assert c.call("PEXPIRETIME", "ttl") == expiry
                 assert c.call("GET", "expired") is None
+                assert c.call("GET", "tail") == (b"after" if checkpoints else None)
                 assert c.call("INCR", "rotation") == 136
 
 
@@ -87,6 +96,7 @@ if __name__ == "__main__":
     parser.add_argument("--rustfs", action="store_true", help="use a fresh Docker RustFS bucket")
     args = parser.parse_args()
     with (rustfs() if args.rustfs else nullcontext(None)) as origin:
-        exercise(origin)
-    print("Cold recovery and concurrent pipeline checks passed on " +
+        exercise(origin, "history", False)
+        exercise(origin, "checkpoints", True)
+    print("Cold recovery, checkpoint and concurrent pipeline checks passed on " +
           ("direct S3 via RustFS." if args.rustfs else "the SSD append tier."))

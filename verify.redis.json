@@ -10,8 +10,10 @@
     "Cargo.toml",
     "crates/redis-journal/Cargo.toml",
     "crates/redis-journal/src/lib.rs",
+    "crates/redis-journal/src/checkpoints.rs",
     "crates/append-journal/Cargo.toml",
     "crates/append-journal/src/lib.rs",
+    "crates/append-journal/src/checkpoint.rs",
     "crates/s3-proxy-client/src/append.rs",
     "redis/build.sh",
     "redis/engine.patch",
@@ -40,12 +42,14 @@
     "lost-receipt",
     "commit-then-kill",
     "refused-before-commit",
-    "takeover"
+    "takeover",
+    "checkpoint"
   ],
   "boundary": {
     "controlled": [
       "increment and transaction requests",
       "native process restarts",
+      "checkpoint requests",
       "offset fencing and HTTP faults before publication and after commit",
       "in-memory append service"
     ],
