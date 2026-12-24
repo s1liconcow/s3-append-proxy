@@ -262,6 +262,7 @@ dependencies = [
  "append-proxy",
  "async-trait",
  "axum",
+ "bincode",
  "bytes",
  "clap",
  "futures",
