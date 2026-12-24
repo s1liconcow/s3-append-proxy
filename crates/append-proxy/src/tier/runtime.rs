@@ -23,6 +23,7 @@ use futures::StreamExt;
 use protobuf::Message as _;
 use raft::prelude::{Message, MessageType};
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     fs::{self, OpenOptions},
     path::PathBuf,
@@ -99,25 +100,36 @@ impl Event {
     }
 }
 
+thread_local! {
+    static PATIENT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Let requests of this thread wait for the disk on it, and not only for a
+/// thread that does. Nothing else may depend on this thread in the meantime.
+pub fn wait_here() {
+    PATIENT.set(true);
+}
+
 struct Group {
     events: mpsc::Sender<Event>,
     /// Events sent to the group's thread and not yet handled.
     queued: Arc<AtomicUsize>,
-    /// Set if the shard is in memory, and nothing it does waits for a disk.
-    direct: Option<Arc<Mutex<Option<Shard>>>>,
+    shard: Arc<Mutex<Option<Shard>>>,
+    /// Nothing the shard does waits for a disk.
+    in_memory: bool,
     leader: Arc<AtomicU64>,
 }
 
 impl Group {
     /// Handle an event here if the shard is free, or else on its thread.
     fn submit(&self, event: Event) -> Result<(), ProxyError> {
-        if let Some(direct) = self.direct.as_ref().filter(|_| event.brief()) {
-            // Events that already wait go first.
-            if self.queued.load(Ordering::SeqCst) == 0 {
-                if let Ok(mut shard) = direct.try_lock() {
-                    advance(&mut shard, [event]);
-                    return Ok(());
-                }
+        // Events that already wait go first.
+        if (PATIENT.get() || self.in_memory && event.brief())
+            && self.queued.load(Ordering::SeqCst) == 0
+        {
+            if let Ok(mut shard) = self.shard.try_lock() {
+                advance(&mut shard, [event]);
+                return Ok(());
             }
         }
         self.queued.fetch_add(1, Ordering::SeqCst);
@@ -338,14 +350,15 @@ impl Tier {
                         }
                     };
                     let shard = Arc::new(Mutex::new(Some(shard)));
-                    let _ = started.send(Ok(in_memory.then(|| shard.clone())));
+                    let _ = started.send(Ok(shard.clone()));
                     run_group(&shard, queue, &waiting);
                 })?;
-            let direct = wait.await??;
+            let shard = wait.await??;
             groups.push(Arc::new(Group {
                 events,
                 queued,
-                direct,
+                shard,
+                in_memory,
                 leader,
             }));
         }

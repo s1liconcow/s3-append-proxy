@@ -11,6 +11,7 @@
     "crates/redis-journal/Cargo.toml",
     "crates/redis-journal/src/lib.rs",
     "crates/redis-journal/src/checkpoints.rs",
+    "crates/redis-journal/src/service.rs",
     "crates/append-journal/Cargo.toml",
     "crates/append-journal/src/lib.rs",
     "crates/append-journal/src/checkpoint.rs",

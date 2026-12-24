@@ -159,16 +159,21 @@ def proxy(directory, *, extra=None, env=None):
 
 
 @contextlib.contextmanager
-def server(executable=ENGINE, *, endpoint=None, name="integration", port=0, extra=()):
+def server(executable=ENGINE, *, endpoint=None, name="integration", port=0, extra=(), service=(), env=None):
+    # `service` holds append-proxy options, and runs one in the server's process.
     # Fresh directory on every launch; recovering a cache or old dump is impossible.
     with tempfile.TemporaryDirectory(prefix="s3-redis-") as directory:
         path = Path(directory) / "redis.sock"
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("S3_REDIS_", "APPEND_"))}
+        child_env = {k: v for k, v in os.environ.items() if not k.startswith(("S3_REDIS_", "APPEND_"))}
+        child_env.update(env or {})
         if endpoint is not None:
-            env.update(S3_REDIS_ENDPOINT=endpoint, S3_REDIS_NAME=name, APPEND_BEARER_TOKEN=TOKEN)
+            child_env.update(S3_REDIS_ENDPOINT=endpoint, S3_REDIS_NAME=name, APPEND_BEARER_TOKEN=TOKEN)
+        if service:
+            child_env.update(S3_REDIS_NAME=name, APPEND_BEARER_TOKEN=TOKEN)
+            extra = [*extra, "--", *service]
         argv = [executable, "--bind", "127.0.0.1", "--port", str(port),
                 "--unixsocket", path, "--save", "", *extra]
-        with process(argv, directory, env) as child:
+        with process(argv, directory, child_env) as child:
             def ready():
                 with Client(path) as client:
                     return client.call("PING") == "PONG"

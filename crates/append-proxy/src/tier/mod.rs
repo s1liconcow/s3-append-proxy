@@ -8,7 +8,7 @@ mod store;
 pub mod verification;
 
 pub(crate) use manifests::Record;
-pub use runtime::{Tier, TierConfig};
+pub use runtime::{wait_here, Tier, TierConfig};
 
 use crate::{AppendReply, Config, ProxyError};
 use append_core::{Manifest, Receipt};

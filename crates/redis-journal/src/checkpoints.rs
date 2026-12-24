@@ -5,11 +5,14 @@ use append_journal::{Checkpoint, Journal, Reservation};
 use s3_proxy_client::append::Error;
 use std::{
     fs::File,
-    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
+    sync::{
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
+        Arc,
+    },
     thread,
     time::Duration,
 };
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::Runtime;
 
 /// Replaying a part costs a few requests even if its commits were tiny. Allow at
 /// least this many, and more when the checkpoint itself takes longer to read.
@@ -43,11 +46,14 @@ fn extent(checkpoint: &Checkpoint) -> (u64, u64) {
 impl Worker {
     /// `latest` is the restored checkpoint. An earlier process may have stopped
     /// before it finished collecting the history that this one covers.
-    pub fn spawn(journal: Journal, latest: Option<Checkpoint>) -> Result<Self> {
+    pub fn spawn(
+        runtime: Arc<Runtime>,
+        journal: Journal,
+        latest: Option<Checkpoint>,
+    ) -> Result<Self> {
         let (jobs, inbox) = mpsc::channel();
         let (outbox, outcomes) = mpsc::channel();
         let (first_part, bytes) = latest.as_ref().map_or((0, 0), extent);
-        let runtime = Builder::new_current_thread().enable_all().build()?;
         thread::Builder::new()
             .name("s3-checkpoint".into())
             .spawn(move || run(&runtime, journal, latest, &inbox, &outbox))?;
