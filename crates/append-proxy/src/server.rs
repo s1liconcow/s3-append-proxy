@@ -1,6 +1,6 @@
 //! The append service of the `append-proxy` binary, for processes that run it themselves.
 use crate::{
-    router_with_retirement, s3,
+    prepare, router_with_retirement, s3,
     tier::{Tier, TierConfig},
     turns::{self, Side, Turns},
     wal::{Options as WalOptions, Wal},
@@ -19,6 +19,7 @@ use clap::Parser;
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt};
 use object_store::{
     aws::{AmazonS3Builder, AmazonS3ConfigKey, S3ConditionalPut},
+    gcp::GoogleCloudStorageBuilder,
     ClientOptions, ObjectStore, RetryConfig,
 };
 use s3_proxy_client::append::{self, AppendClient, LocalFuture, LocalService};
@@ -144,6 +145,7 @@ pub struct Args {
         conflicts_with = "ssd_dir"
     )]
     wal_retain_records: usize,
+    /// S3 bucket name, or gs://NAME for Google Cloud Storage.
     #[arg(long, env = "APPEND_S3_BUCKET")]
     bucket: Option<String>,
     #[arg(long, env = "APPEND_S3_ENDPOINT")]
@@ -174,6 +176,10 @@ pub struct Args {
     /// Delete the reported segments. Stop all readers, writers and drains for the prefix first.
     #[arg(long, requires = "collect_segments")]
     apply_offline: bool,
+    /// Check the bucket's conditional writes, bind --ssd-dir to this node and prefix, then exit.
+    /// Fails if the node ran before with another disk. Use before each start of a deployed node.
+    #[arg(long, requires = "bucket", conflicts_with_all = ["memory", "s3_api_upstream", "collect_segments"])]
+    prepare: bool,
     #[arg(long, default_value_t = 4)]
     prefetch: usize,
     #[arg(long, default_value_t = 16)]
@@ -197,6 +203,21 @@ pub async fn run(
             "{}",
             serde_json::to_string(&archive.collect_offline(args.apply_offline).await?)?
         );
+        return Ok(());
+    }
+    if args.prepare {
+        let config = append_config(&args);
+        let (archive, _) = open_archive(&args, &config)?.expect("clap requires a bucket");
+        prepare::probe(&archive).await?;
+        if let Some(directory) = &args.ssd_dir {
+            let node = prepare::Node {
+                directory,
+                id: args.node_id,
+                peers: &peers(&args.raft_peers)?,
+                shards: args.raft_shards,
+            };
+            prepare::claim(&archive, node).await?;
+        }
         return Ok(());
     }
     let listen = args.listen;
@@ -346,8 +367,11 @@ impl Embedded {
     /// the client in this process.
     pub async fn open(args: Args, timeout: Duration) -> anyhow::Result<Self> {
         anyhow::ensure!(
-            args.s3_api_upstream.is_none() && !args.raft_only && !args.collect_segments,
-            "--s3-api-upstream, --raft-only and --collect-segments need a separate append-proxy"
+            args.s3_api_upstream.is_none()
+                && !args.raft_only
+                && !args.collect_segments
+                && !args.prepare,
+            "--s3-api-upstream, --raft-only, --collect-segments and --prepare need a separate append-proxy"
         );
         let listener = TcpListener::bind(args.listen)
             .await
@@ -431,16 +455,7 @@ async fn append_router(args: Args) -> anyhow::Result<(Backend, Router)> {
         None
     };
     if tiered {
-        let mut peers = BTreeMap::new();
-        for peer in &args.raft_peers {
-            let (id, endpoint) = peer
-                .split_once('=')
-                .ok_or_else(|| anyhow::anyhow!("use ID=ORIGIN for each Raft peer"))?;
-            anyhow::ensure!(
-                peers.insert(id.parse()?, endpoint.to_owned()).is_none(),
-                "duplicate Raft voter ID"
-            );
-        }
+        let peers = peers(&args.raft_peers)?;
         let tier = Tier::open_with_wal(
             config,
             TierConfig {
@@ -483,6 +498,20 @@ async fn append_router(args: Args) -> anyhow::Result<(Backend, Router)> {
     }
 }
 
+fn peers(arguments: &[String]) -> anyhow::Result<BTreeMap<u64, String>> {
+    let mut peers = BTreeMap::new();
+    for peer in arguments {
+        let (id, endpoint) = peer
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("use ID=ORIGIN for each Raft peer"))?;
+        anyhow::ensure!(
+            peers.insert(id.parse()?, endpoint.to_owned()).is_none(),
+            "duplicate Raft voter ID"
+        );
+    }
+    Ok(peers)
+}
+
 fn append_config(args: &Args) -> Config {
     Config {
         prefix: args.prefix.clone(),
@@ -497,24 +526,40 @@ fn open_archive(
     args: &Args,
     config: &Config,
 ) -> anyhow::Result<Option<(Arc<AppendService>, String)>> {
-    args.bucket
-        .as_deref()
-        .map(|bucket| -> anyhow::Result<_> {
+    let Some(bucket) = args.bucket.as_deref() else {
+        return Ok(None);
+    };
+    let client = ClientOptions::new()
+        .with_allow_http(args.allow_http)
+        .with_timeout(Duration::from_secs(10))
+        .with_connect_timeout(Duration::from_secs(5));
+    let retry = RetryConfig {
+        max_retries: 1,
+        retry_timeout: Duration::from_secs(10),
+        ..Default::default()
+    };
+    let (store, target): (Arc<dyn ObjectStore>, String) =
+        if let Some(bucket) = bucket.strip_prefix("gs://") {
+            // The XML API that serves S3 clients only accepts conditions on
+            // generations for writes, so this needs the native client.
+            anyhow::ensure!(
+                args.endpoint.is_none(),
+                "--endpoint applies to S3 buckets, not to gs:// buckets"
+            );
+            let store = GoogleCloudStorageBuilder::from_env()
+                .with_bucket_name(bucket)
+                .with_client_options(client)
+                .with_retry(retry)
+                .build()?;
+            let target = serde_json::to_string(&("gs", bucket, &args.prefix))?;
+            (Arc::new(store), target)
+        } else {
             let mut builder = AmazonS3Builder::from_env()
                 .with_bucket_name(bucket)
                 .with_region(&args.region)
                 .with_conditional_put(S3ConditionalPut::ETagMatch)
-                .with_client_options(
-                    ClientOptions::new()
-                        .with_allow_http(args.allow_http)
-                        .with_timeout(Duration::from_secs(10))
-                        .with_connect_timeout(Duration::from_secs(5)),
-                )
-                .with_retry(RetryConfig {
-                    max_retries: 1,
-                    retry_timeout: Duration::from_secs(10),
-                    ..Default::default()
-                });
+                .with_client_options(client)
+                .with_retry(retry);
             if let Some(endpoint) = &args.endpoint {
                 builder = builder
                     .with_endpoint(endpoint)
@@ -527,14 +572,9 @@ fn open_archive(
                 builder.get_config_value(&AmazonS3ConfigKey::VirtualHostedStyleRequest),
                 &args.prefix,
             ))?;
-            let store: Arc<dyn ObjectStore> = Arc::new(builder.build()?);
-            Ok((
-                Arc::new(
-                    AppendService::new(store, config.clone())?
-                        .with_flat_manifests(args.flat_manifests),
-                ),
-                target,
-            ))
-        })
-        .transpose()
+            (Arc::new(builder.build()?), target)
+        };
+    let service =
+        AppendService::new(store, config.clone())?.with_flat_manifests(args.flat_manifests);
+    Ok(Some((Arc::new(service), target)))
 }

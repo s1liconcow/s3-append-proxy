@@ -1,0 +1,65 @@
+# Deployed by deploy.sh, which adds the app's name, the region and the bucket.
+[env]
+  APPEND_PREFIX = "v1"
+  APPEND_S3_ENDPOINT = "https://fly.storage.tigris.dev"
+  AWS_REGION = "auto"
+  HTTP_PORT = "8080"
+  TLS_DIR = "/etc/append/tls"
+
+# Each voter is its own process group, which gives it a volume and a name of
+# its own: voterN.process.APP.internal. The argument is its node ID.
+[processes]
+  voter1 = "1"
+  voter2 = "2"
+  voter3 = "3"
+
+[[mounts]]
+  source = "data1"
+  destination = "/data"
+  processes = ["voter1"]
+
+[[mounts]]
+  source = "data2"
+  destination = "/data"
+  processes = ["voter2"]
+
+[[mounts]]
+  source = "data3"
+  destination = "/data"
+  processes = ["voter3"]
+
+[[files]]
+  guest_path = "/etc/append/tls/ca.crt"
+  secret_name = "TLS_CA"
+
+[[files]]
+  guest_path = "/etc/append/tls/node.crt"
+  secret_name = "TLS_CERT"
+
+[[files]]
+  guest_path = "/etc/append/tls/node.key"
+  secret_name = "TLS_KEY"
+
+# Replace one voter at a time, so that the other two keep serving.
+[deploy]
+  strategy = "rolling"
+  max_unavailable = 1
+
+[http_service]
+  processes = ["voter1", "voter2", "voter3"]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 3
+
+  [[http_service.checks]]
+    path = "/healthz"
+    interval = "10s"
+    timeout = "3s"
+    grace_period = "15s"
+
+[[vm]]
+  processes = ["voter1", "voter2", "voter3"]
+  size = "shared-cpu-2x"
+  memory = "2gb"

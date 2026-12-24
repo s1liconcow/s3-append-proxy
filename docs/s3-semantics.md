@@ -67,7 +67,7 @@ A compatible backend must provide strongly consistent manifest reads and atomic 
 | ETags have differing checksum semantics across upload and encryption modes. Preserve them as opaque conditional-write tokens and use a separate payload SHA-256. | [Object integrity and ETags](https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html) |
 | Native append applies to S3 Express One Zone directory-bucket objects, uses a matching write offset, and has a 10,000-part limit. | [Directory-bucket append](https://docs.aws.amazon.com/AmazonS3/latest/userguide/directory-buckets-objects-append.html) |
 
-The production S3 driver uses `object_store` with ETag-match conditional writes. The service has no correctness-critical local lock or mutable manifest cache. Separate proxy processes serialize through the backend's single-key CAS. The in-memory mode is ephemeral and intended for the local demonstration.
+The production S3 driver uses `object_store` with ETag-match conditional writes. A bucket named `gs://NAME` uses Google Cloud Storage's native client, which conditions writes on object generations. Google documents ETag conditions for reads only, so its S3-compatible API is unsupported. Run `append-proxy --prepare` with the options of a service to check that its bucket honors conditional writes. The service has no correctness-critical local lock or mutable manifest cache. Separate proxy processes serialize through the backend's single-key CAS. The in-memory mode is ephemeral and intended for the local demonstration.
 
 ## Operation cost and bounds
 

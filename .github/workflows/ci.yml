@@ -129,6 +129,30 @@ jobs:
       - name: Verify visibility, retries, crash recovery and fencing
         run: .tools/bin/verify-local run verify.filesystem.json --out .verify/filesystem --runs 12 --steps 10 --seconds 240 --timeout 30 --seed 17
 
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+      - run: shellcheck $(git ls-files 'deploy/*.sh')
+      - run: terraform fmt -check -recursive deploy
+      - name: Plan every configuration against mock providers
+        run: |
+          for cloud in aws gcp hetzner; do
+            (cd deploy/$cloud && terraform init -input=false && terraform test)
+          done
+      - run: docker build -f deploy/image/Dockerfile -t append-proxy:test .
+      - run: python3 -m pip install pyyaml==6.0.3
+      - name: Run three voters from the image, stop one and erase another
+        run: python3 deploy/tests/cluster.py
+
   etcd:
     runs-on: ubuntu-latest
     timeout-minutes: 30
