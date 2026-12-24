@@ -177,8 +177,9 @@ jobs:
         run: .tools/bin/verify-local run verify.etcd.json --out .verify/etcd --runs 8 --steps 6 --seconds 150 --timeout 12 --seed 17
 
   macos:
-    runs-on: macos-26
-    timeout-minutes: 60
+    # GitHub often has no free Apple silicon machine and then cancels the job after 15 minutes.
+    runs-on: macos-26-intel
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - run: cargo clippy --all-targets --locked -p append-fs -p append-fs-client -p append-fs-preload -- -D warnings
