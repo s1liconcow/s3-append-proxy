@@ -16,13 +16,14 @@ pub(crate) struct Record {
     encoded: Vec<u8>,
     etag: OnceLock<String>,
     validated: bool,
-    unsaved: bool,
+    /// Set while the database holds this version.
+    saved: OnceLock<()>,
 }
 
 impl Record {
     pub fn new(manifest: Manifest) -> serde_json::Result<Self> {
         Ok(Self {
-            unsaved: false,
+            saved: OnceLock::new(),
             encoded: serde_json::to_vec(&manifest)?,
             manifest,
             etag: OnceLock::new(),
@@ -33,7 +34,7 @@ impl Record {
     pub fn decode(encoded: Vec<u8>) -> serde_json::Result<Self> {
         let manifest: Manifest = serde_json::from_slice(&encoded)?;
         Ok(Self {
-            unsaved: false,
+            saved: OnceLock::from(()),
             manifest,
             encoded,
             etag: OnceLock::new(),
@@ -45,13 +46,9 @@ impl Record {
         &self.encoded
     }
 
-    /// Whether it changed since the database last held it.
-    pub fn unsaved(&self) -> bool {
-        self.unsaved
-    }
-
-    pub fn saved(&mut self) {
-        self.unsaved = false;
+    /// Note that the database holds it now, and return whether that is new.
+    pub fn save(&self) -> bool {
+        self.saved.set(()).is_ok()
     }
 
     pub fn etag(&self) -> &str {
@@ -77,7 +74,7 @@ impl Record {
         self.manifest.entries.push(entry);
         self.etag = OnceLock::new();
         self.validated = true;
-        self.unsaved = true;
+        self.saved = OnceLock::new();
         if self.encoded.starts_with(old.as_bytes()) && self.encoded.ends_with(b"]}") {
             // Only the header and the end of the list change.
             self.encoded.truncate(self.encoded.len() - 2);

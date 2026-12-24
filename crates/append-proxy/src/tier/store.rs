@@ -27,7 +27,7 @@ pub(super) struct Store {
     /// Whether the database can outlive this process or feed a follower. If
     /// not, it holds only what a request can still ask for, and committed
     /// manifests may be newer in the cache. A failure ends such a shard, so
-    /// there is nothing to roll back either.
+    /// it needs no transactions either.
     durable: bool,
     voters: Vec<u64>,
     limits: Limits,
@@ -41,7 +41,11 @@ fn lock<T>(part: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The row of the same name, and the log entries that wait to be applied.
 /// Raft asks for these several times a round.
-#[derive(Clone, Default)]
+///
+/// A durable shard syncs only the log in most rounds. The tables, and with
+/// them `applied` and `size` in the row, then follow in one go. The log keeps
+/// the entries in between, and a restart applies them again.
+#[derive(Default)]
 struct Meta {
     hard: HardState,
     applied: u64,
@@ -50,6 +54,16 @@ struct Meta {
     size: u64,
     last: u64,
     unapplied: VecDeque<Entry>,
+    /// `applied` and `size` as the tables have them.
+    stored: (u64, u64),
+    /// Applied payloads that the table does not hold yet. The manifests of
+    /// these keys are in the cache, unless they had to leave it.
+    fresh: Vec<(String, u64, Bytes)>,
+    fresh_bytes: usize,
+    /// The tables changed, so the rest has to follow in this transaction.
+    due: bool,
+    /// An error left the state in memory ahead of the database.
+    failed: bool,
 }
 
 impl Meta {
@@ -65,6 +79,7 @@ impl Meta {
                     base_term: row.get(3)?,
                     size: row.get(4)?,
                     last: row.get(5)?,
+                    stored: (row.get(1)?, row.get(4)?),
                     ..Self::default()
                 };
                 Ok((row.get::<_, Vec<u8>>(0)?, meta))
@@ -74,22 +89,51 @@ impl Meta {
         Ok(meta)
     }
 
-    fn row(&self) -> (&HardState, u64, u64, u64, u64) {
-        (
-            &self.hard,
-            self.applied,
-            self.base,
-            self.base_term,
-            self.size,
-        )
-    }
-
     fn save(&self, db: &Connection) -> Result<()> {
-        let (hard, applied, base, base_term, size) = self.row();
+        let (applied, size) = self.stored;
         db.run(
             "UPDATE meta SET hard = ?1, applied = ?2, base = ?3, base_term = ?4, size = ?5",
-            params![hard.write_to_bytes()?, applied, base, base_term, size],
+            params![
+                self.hard.write_to_bytes()?,
+                applied,
+                self.base,
+                self.base_term,
+                size
+            ],
         )?;
+        Ok(())
+    }
+
+    /// Bring the tables up to the last applied command.
+    fn spill(&mut self, db: &Connection, cache: &mut Cache) -> Result<()> {
+        for (key, generation, payload) in self.fresh.drain(..) {
+            if let Some(record) = cache.get(&key) {
+                save(db, &key, record)?;
+            }
+            db.run(
+                "INSERT INTO pending VALUES (?1, ?2, ?3)",
+                params![key, generation, payload.as_ref()],
+            )?;
+        }
+        self.fresh_bytes = 0;
+        self.due = true;
+        Ok(())
+    }
+
+    /// Bring the tables and the row up to `applied`, and shorten the log.
+    fn flush(&mut self, db: &Connection, cache: &mut Cache) -> Result<()> {
+        self.spill(db, cache)?;
+        self.due = false;
+        self.stored = (self.applied, self.size);
+        if self.applied >= self.base + LOG_TAIL * 2 {
+            let keep_from = self.applied - LOG_TAIL;
+            self.base_term =
+                db.fetch("SELECT term FROM log WHERE idx = ?1", [keep_from], |row| {
+                    row.get(0)
+                })?;
+            db.run("DELETE FROM log WHERE idx <= ?1", [keep_from])?;
+            self.base = keep_from;
+        }
         Ok(())
     }
 }
@@ -104,7 +148,10 @@ struct SnapshotData {
     size: u64,
 }
 
-const LOG_TAIL: u64 = 16;
+pub(super) const LOG_TAIL: u64 = 16;
+/// How far the tables may fall behind the log.
+pub(super) const FRESH_ENTRIES: u64 = 64;
+const FRESH_BYTES: usize = 256 * 1024;
 /// Room for every statement that a request, a Raft round or a drain runs.
 const STATEMENTS: usize = 48;
 
@@ -144,14 +191,23 @@ impl Store {
             saved == identity,
             "replica data belongs to a different node or cluster configuration"
         );
-        Ok(Self {
+        let store = Self {
             meta: Arc::new(Mutex::new(Meta::load(&db)?)),
             db: Arc::new(Mutex::new(db)),
             cache: Arc::new(Mutex::new(Cache::new(limits.state))),
             durable: path.is_some() || voters.len() > 1,
             voters,
             limits,
-        })
+        };
+        let (applied, commit) = {
+            let meta = lock(&store.meta);
+            (meta.applied, meta.hard.commit)
+        };
+        if commit > applied {
+            let context = GetEntriesContext::empty(false);
+            store.apply(store.entries(applied + 1, commit + 1, None, context)?)?;
+        }
+        Ok(store)
     }
 
     fn conf(&self) -> ConfState {
@@ -162,31 +218,47 @@ impl Store {
         lock(&self.meta).applied
     }
 
+    /// How many commands a restart now would repeat.
+    pub(super) fn behind(&self) -> u64 {
+        let meta = lock(&self.meta);
+        meta.applied - meta.stored.0
+    }
+
     /// Run `work` in one transaction, or as part of the current one. Nothing
-    /// of it may be told to anyone before this returns.
+    /// of it may be told to anyone before this returns. After an error the
+    /// store has to be opened again.
     pub(super) fn atomically<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
         if !self.durable || !lock(&self.db).is_autocommit() {
             return work();
         }
-        let before = lock(&self.meta).clone();
+        let (hard, stored) = {
+            let meta = lock(&self.meta);
+            ensure!(!meta.failed, "an earlier round failed");
+            (meta.hard.clone(), meta.stored)
+        };
         lock(&self.db).run("BEGIN", [])?;
         let result = work().and_then(|value| {
             let db = lock(&self.db);
-            let meta = lock(&self.meta);
+            let mut meta = lock(&self.meta);
+            if meta.due
+                || meta.applied >= meta.stored.0 + FRESH_ENTRIES
+                || meta.fresh_bytes >= FRESH_BYTES
+            {
+                meta.flush(&db, &mut lock(&self.cache))?;
+            }
             // A round of reads writes nothing, and so needs no sync.
-            if meta.row() != before.row() {
+            if (&meta.hard, meta.stored) != (&hard, stored) {
                 meta.save(&db)?;
             }
             db.run("COMMIT", [])?;
             Ok(value)
         });
         if result.is_err() {
+            lock(&self.meta).failed = true;
             let db = lock(&self.db);
             if !db.is_autocommit() {
                 db.run("ROLLBACK", [])?;
             }
-            lock(&self.cache).clear();
-            *lock(&self.meta) = before;
         }
         result
     }
@@ -240,6 +312,10 @@ impl Store {
             state.last = meta.index;
             state.size = data.size;
             state.unapplied.clear();
+            state.stored = (state.applied, state.size);
+            state.fresh.clear();
+            state.fresh_bytes = 0;
+            state.due = false;
         }
         if let (Some(first), Some(last)) = (entries.first(), entries.last()) {
             if first.index <= state.last {
@@ -290,12 +366,17 @@ impl Store {
                 entry.get_entry_type() == EntryType::EntryNormal,
                 "unexpected membership change"
             );
+            // A restart repeats only what was committed.
+            ensure!(
+                !self.durable || entry.index <= meta.hard.commit,
+                "applying an entry before its commit is stored"
+            );
             if !entry.get_data().is_empty() {
                 let command = bincode::deserialize(entry.get_data())?;
                 replies.push((
                     entry.index,
                     entry.term,
-                    self.apply_command(&db, &mut cache, &mut meta.size, command)?,
+                    self.apply_command(&db, &mut cache, &mut meta, command)?,
                 ));
             }
             meta.applied = entry.index;
@@ -305,14 +386,6 @@ impl Store {
         }
         if !self.durable {
             (meta.base, meta.base_term) = (meta.applied, last_term);
-        } else if meta.applied >= meta.base + LOG_TAIL * 2 {
-            let keep_from = meta.applied - LOG_TAIL;
-            meta.base_term =
-                db.fetch("SELECT term FROM log WHERE idx = ?1", [keep_from], |row| {
-                    row.get(0)
-                })?;
-            db.run("DELETE FROM log WHERE idx <= ?1", [keep_from])?;
-            meta.base = keep_from;
         }
         Ok(replies)
     }
@@ -321,9 +394,12 @@ impl Store {
         &self,
         tx: &Connection,
         cache: &mut Cache,
-        used: &mut u64,
+        meta: &mut Meta,
         command: Command,
     ) -> Result<Applied> {
+        if !matches!(command, Command::Append { .. }) {
+            meta.spill(tx, cache)?;
+        }
         match command {
             Command::Append {
                 key,
@@ -337,7 +413,7 @@ impl Store {
                 if let Err(error) = append_core::validate_object_key(&key) {
                     return Ok(Err(core_error(error)));
                 }
-                let old = record(tx, cache, &key)?;
+                let old = record(tx, cache, meta, &key)?;
                 if old.as_ref().is_some_and(|old| old.manifest.generation == 0) {
                     return Ok(Err(ProxyError::Retired));
                 }
@@ -368,7 +444,7 @@ impl Store {
                 next.push(LogEntry::from_commit(&input, &receipt))?;
                 let encoded = next.encoded();
                 let extra_object = if new_object { record_cost(&key, 0) } else { 0 };
-                let next_size = *used - old_size as u64
+                let next_size = meta.size - old_size as u64
                     + encoded.len() as u64
                     + record_cost(&key, payload.len())
                     + extra_object;
@@ -376,33 +452,35 @@ impl Store {
                     if !new_object {
                         // The cache may have had the only current version.
                         next.pop()?;
-                        remember(tx, cache, &key, Arc::new(next))?;
+                        remember(tx, cache, meta, &key, Arc::new(next))?;
                     }
                     return Ok(Err(ProxyError::Full));
                 }
-                if new_object || self.durable {
+                if self.durable {
+                    let row = (key.clone(), receipt.generation, payload);
+                    meta.fresh_bytes += row.2.len();
+                    meta.fresh.push(row);
+                } else {
+                    if new_object {
+                        save(tx, &key, &next)?;
+                    }
                     tx.run(
-                        "INSERT INTO objects VALUES (?1, ?2, 0) ON CONFLICT(key) DO UPDATE SET manifest=excluded.manifest",
-                        params![key, encoded],
+                        "INSERT INTO pending VALUES (?1, ?2, ?3)",
+                        params![key, receipt.generation, payload.as_ref()],
                     )?;
-                    next.saved();
                 }
-                tx.run(
-                    "INSERT INTO pending VALUES (?1, ?2, ?3)",
-                    params![key, receipt.generation, payload.as_ref()],
-                )?;
-                *used = next_size;
-                remember(tx, cache, &key, Arc::new(next))?;
+                meta.size = next_size;
+                remember(tx, cache, meta, &key, Arc::new(next))?;
                 Ok(Ok(Some(AppendReply {
                     receipt,
                     replayed: false,
                 })))
             }
             Command::Archived { key, generation } => {
-                Self::confirm_archive(tx, used, &key, generation, generation)
+                Self::confirm_archive(tx, &mut meta.size, &key, generation, generation)
             }
             Command::ArchivedBatch { key, first, last } => {
-                Self::confirm_archive(tx, used, &key, first, last)
+                Self::confirm_archive(tx, &mut meta.size, &key, first, last)
             }
             Command::Retire {
                 key,
@@ -410,19 +488,19 @@ impl Store {
                 require_archived,
             } => {
                 let marker = serde_json::to_vec(&Manifest::default())?;
-                let Some(record) = record(tx, cache, &key)? else {
+                let Some(record) = record(tx, cache, meta, &key)? else {
                     if etag.is_some() {
                         return Ok(Err(ProxyError::Precondition));
                     }
                     let cost = record_cost(&key, marker.len());
-                    if *used + cost > self.limits.state as u64 {
+                    if meta.size + cost > self.limits.state as u64 {
                         return Ok(Err(ProxyError::Full));
                     }
                     tx.run(
                         "INSERT INTO objects VALUES (?1, ?2, 0)",
                         params![key, marker],
                     )?;
-                    *used += cost;
+                    meta.size += cost;
                     return Ok(Ok(None));
                 };
                 if record.manifest.generation == 0 {
@@ -445,7 +523,7 @@ impl Store {
                     "UPDATE objects SET manifest = ?2, archived = 0 WHERE key = ?1",
                     params![key, marker],
                 )?;
-                *used -= freed;
+                meta.size -= freed;
                 Ok(Ok(None))
             }
             Command::ImportArchive { key, manifest } => {
@@ -457,29 +535,38 @@ impl Store {
                 manifest.validate()?;
                 let encoded = serde_json::to_vec(&manifest)?;
                 let cost = record_cost(&key, encoded.len());
-                if encoded.len() > self.limits.manifest || *used + cost > self.limits.state as u64 {
+                if encoded.len() > self.limits.manifest
+                    || meta.size + cost > self.limits.state as u64
+                {
                     return Ok(Err(ProxyError::Full));
                 }
                 tx.run(
                     "INSERT INTO objects VALUES (?1, ?2, ?3)",
                     params![key, encoded, manifest.generation],
                 )?;
-                *used += cost;
+                meta.size += cost;
                 Ok(Ok(None))
             }
         }
     }
 
     pub(super) fn contains(&self, key: &str) -> Result<bool> {
-        Ok(lock(&self.db).fetch(
-            "SELECT EXISTS(SELECT 1 FROM objects WHERE key = ?1)",
-            [key],
-            |row| row.get(0),
-        )?)
+        Ok(lock(&self.cache).get(key).is_some()
+            || lock(&self.db).fetch(
+                "SELECT EXISTS(SELECT 1 FROM objects WHERE key = ?1)",
+                [key],
+                |row| row.get(0),
+            )?)
     }
 
     pub(super) fn record(&self, key: &str) -> Result<Option<Arc<Record>>> {
-        record(&lock(&self.db), &mut lock(&self.cache), key)
+        if let Some(record) = lock(&self.cache).get(key) {
+            return Ok(Some(record.clone()));
+        }
+        self.atomically(|| {
+            let (db, mut cache) = (lock(&self.db), lock(&self.cache));
+            record(&db, &mut cache, &mut lock(&self.meta), key)
+        })
     }
 
     pub(super) fn manifest(&self, key: &str) -> Result<Option<Manifest>> {
@@ -487,10 +574,19 @@ impl Store {
     }
 
     pub(super) fn local_state(&self, key: &str) -> Result<Option<(Manifest, u64)>> {
-        Ok(self.manifest(key)?.zip(archived(&lock(&self.db), key)?))
+        let Some(manifest) = self.manifest(key)? else {
+            return Ok(None);
+        };
+        let archived = archived(&lock(&self.db), key)?.unwrap_or(0);
+        Ok(Some((manifest, archived)))
     }
 
     pub(super) fn pending(&self, key: &str, generation: u64) -> Result<Option<Bytes>> {
+        for (name, number, payload) in &lock(&self.meta).fresh {
+            if *number == generation && name == key {
+                return Ok(Some(payload.clone()));
+            }
+        }
         let db = lock(&self.db);
         Ok(db
             .fetch(
@@ -515,20 +611,27 @@ impl Store {
         max_bytes: usize,
         max_records: usize,
     ) -> Result<Option<Vec<DrainRecord>>> {
-        let db = lock(&self.db);
-        let row = db
-            .fetch(
-                "SELECT o.key, o.archived
-             FROM pending p JOIN objects o ON o.key = p.key AND p.generation = o.archived + 1
-             WHERE p.key > ?1 ORDER BY p.key LIMIT 1",
-                [after],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?)),
-            )
-            .optional()?;
+        let find = || {
+            lock(&self.db)
+                .fetch(
+                    "SELECT o.key, o.archived
+                     FROM pending p JOIN objects o ON o.key = p.key AND p.generation = o.archived + 1
+                     WHERE p.key > ?1 ORDER BY p.key LIMIT 1",
+                    [after],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?)),
+                )
+                .optional()
+        };
+        let mut row = find()?;
+        if row.is_none() && !lock(&self.meta).fresh.is_empty() {
+            self.flush()?;
+            row = find()?;
+        }
         let Some((key, archived)) = row else {
             return Ok(None);
         };
-        let record = record(&db, &mut lock(&self.cache), &key)?
+        let db = lock(&self.db);
+        let record = record(&db, &mut lock(&self.cache), &mut lock(&self.meta), &key)?
             .context("pending payload without a manifest")?;
         let manifest = &record.manifest;
         let mut query = db.prepare_cached(
@@ -536,14 +639,22 @@ impl Store {
              WHERE key = ?1 AND generation > ?2 ORDER BY generation LIMIT ?3",
         )?;
         let mut rows = query.query(params![key, archived, max_records])?;
+        let meta = lock(&self.meta);
+        // These follow the rows of the table without a gap.
+        let mut fresh = meta.fresh.iter().filter(|(name, ..)| *name == key);
         let mut bytes = 0;
         let mut batch = Vec::new();
-        while let Some(row) = rows.next()? {
-            let length: usize = row.get(1)?;
+        while batch.len() < max_records {
+            let row = rows.next()?;
+            let new = if row.is_none() { fresh.next() } else { None };
+            let (generation, length) = match (row, new) {
+                (Some(row), _) => (row.get::<_, u64>(0)?, row.get::<_, usize>(1)?),
+                (None, Some((_, generation, payload))) => (*generation, payload.len()),
+                (None, None) => break,
+            };
             if !batch.is_empty() && bytes + length > max_bytes {
                 break;
             }
-            let generation: u64 = row.get(0)?;
             ensure!(
                 generation == archived + batch.len() as u64 + 1,
                 "noncontiguous pending payloads"
@@ -558,7 +669,10 @@ impl Store {
                 receipt: manifest.receipt(index),
                 expected_offset: entry.expected_offset,
                 sha256: entry.sha256.clone(),
-                payload: Bytes::from(row.get::<_, Vec<u8>>(2)?),
+                payload: match (row, new) {
+                    (Some(row), _) => Bytes::from(row.get::<_, Vec<u8>>(2)?),
+                    (None, new) => new.map_or_else(Bytes::new, |new| new.2.clone()),
+                },
             });
             bytes += length;
         }
@@ -602,7 +716,19 @@ impl Store {
         Ok(Ok(None))
     }
 
+    /// Bring the tables up to date for a query on them.
+    fn flush(&self) -> Result<()> {
+        if lock(&self.meta).fresh.is_empty() {
+            return Ok(());
+        }
+        self.atomically(|| {
+            let (db, mut cache) = (lock(&self.db), lock(&self.cache));
+            lock(&self.meta).flush(&db, &mut cache)
+        })
+    }
+
     fn snapshot_data(&self) -> Result<SnapshotData> {
+        self.flush()?;
         let db = lock(&self.db);
         for (key, record) in lock(&self.cache).records() {
             save(&db, key, record)?;
@@ -671,7 +797,12 @@ fn plan(
     plan_receipt(manifest.length, manifest.generation, existing, input, limit)
 }
 
-fn record(db: &Connection, cache: &mut Cache, key: &str) -> Result<Option<Arc<Record>>> {
+fn record(
+    db: &Connection,
+    cache: &mut Cache,
+    meta: &mut Meta,
+    key: &str,
+) -> Result<Option<Arc<Record>>> {
     if let Some(record) = cache.get(key) {
         return Ok(Some(record.clone()));
     }
@@ -684,26 +815,34 @@ fn record(db: &Connection, cache: &mut Cache, key: &str) -> Result<Option<Arc<Re
         return Ok(None);
     };
     let record = Arc::new(Record::decode(stored).context("decode committed manifest")?);
-    remember(db, cache, key, record.clone())?;
+    remember(db, cache, meta, key, record.clone())?;
     Ok(Some(record))
 }
 
 /// Cache a committed manifest, and store those that leave the cache for it.
-fn remember(db: &Connection, cache: &mut Cache, key: &str, record: Arc<Record>) -> Result<()> {
+fn remember(
+    db: &Connection,
+    cache: &mut Cache,
+    meta: &mut Meta,
+    key: &str,
+    record: Arc<Record>,
+) -> Result<()> {
     for (key, record) in cache.insert(key, record) {
-        save(db, &key, &record)?;
+        meta.due |= save(db, &key, &record)?;
     }
     Ok(())
 }
 
-fn save(db: &Connection, key: &str, record: &Record) -> Result<()> {
-    if record.unsaved() {
+/// Store a manifest that is newer than the database, and return whether it was.
+fn save(db: &Connection, key: &str, record: &Record) -> Result<bool> {
+    let newer = record.save();
+    if newer {
         db.run(
-            "UPDATE objects SET manifest = ?2 WHERE key = ?1",
+            "INSERT INTO objects VALUES (?1, ?2, 0) ON CONFLICT(key) DO UPDATE SET manifest=excluded.manifest",
             params![key, record.encoded()],
         )?;
     }
-    Ok(())
+    Ok(newer)
 }
 
 /// The generation up to which the archive holds an existing object.
@@ -839,7 +978,9 @@ mod tests {
                 ..Entry::default()
             })
             .collect();
-        store.persist(None, &entries, None).unwrap();
+        let mut hard = lock(&store.meta).hard.clone();
+        hard.commit = entries.last().unwrap().index;
+        store.persist(None, &entries, Some(&hard)).unwrap();
         entries
     }
 
@@ -924,7 +1065,9 @@ mod tests {
                                 .atomically(|| {
                                     let sql = "DELETE FROM objects WHERE key = ?1";
                                     lock(&store.db).execute(sql, [&key])?;
-                                    lock(&store.meta).size -= record_cost(&key, marker.len());
+                                    let mut meta = lock(&store.meta);
+                                    meta.size -= record_cost(&key, marker.len());
+                                    meta.due = true;
                                     Ok(())
                                 })
                                 .unwrap();
@@ -984,8 +1127,8 @@ mod tests {
                         }
                     }
                 }
-                // A check also saves what only the cache holds.
-                if disk || step % 16 == 0 {
+                // A check also stores what only the cache or the log holds.
+                if step % 16 == 0 {
                     assert_eq!(check(&store), model);
                 }
                 for (key, manifest) in &model {
@@ -998,7 +1141,8 @@ mod tests {
     #[test]
     fn snapshot_install_and_rollback_leave_no_older_manifest() {
         let directory = tempfile::tempdir().unwrap();
-        let leader = open(Some(&directory.path().join("leader.sqlite")), 8 << 20);
+        let path = directory.path().join("leader.sqlite");
+        let leader = open(Some(&path), 8 << 20);
         let follower = open(None, 8 << 20);
         for id in 0..3 {
             for store in [&leader, &follower] {
@@ -1036,7 +1180,15 @@ mod tests {
         let mut gap = entries(&leader, &[append("next", 1), append("next", 2)]);
         gap[1].index += 1;
         assert!(leader.apply(gap).is_err());
-        assert_eq!(check(&leader), before);
+        let error = leader.persist_commit(9).unwrap_err().to_string();
+        assert_eq!(error, "an earlier round failed");
+        drop(leader);
+        let leader = open(Some(&path), 8 << 20);
+        // The log had both entries.
+        assert_eq!(check(&leader)["next"].generation, 3);
+        let mut after = check(&leader);
+        after.insert("next".into(), before["next"].clone());
+        assert_eq!(after, before);
     }
 
     #[test]
@@ -1087,6 +1239,163 @@ mod tests {
         assert_eq!(held.etag(), crate::manifest_etag(&copy).unwrap());
         assert_eq!(check(&store)["log"].generation, 2);
     }
+
+    /// A manifest, how much of it is archived, and its local payloads.
+    type Object = (Manifest, u64, Vec<Option<Bytes>>);
+
+    /// The state of a store, without bringing its tables up to date.
+    fn state(store: &Store) -> (u64, u64, Vec<Object>) {
+        let objects = (0..4).filter_map(|key| {
+            let key = format!("log-{key}");
+            let (manifest, archived) = store.local_state(&key).unwrap()?;
+            assert!(store.contains(&key).unwrap());
+            let pending = (1..=manifest.generation)
+                .map(|generation| store.pending(&key, generation).unwrap())
+                .collect();
+            Some((manifest, archived, pending))
+        });
+        let objects = objects.collect();
+        (store.applied(), lock(&store.meta).size, objects)
+    }
+
+    /// Earlier versions read the tables alone and then apply the log, so the
+    /// tables have to match each other and the log must continue from them.
+    fn agree(db: &Connection) {
+        let ok: bool = db
+            .query_row(
+                "SELECT size = (SELECT coalesce(sum(length(CAST(key AS BLOB)) + length(manifest) + 32), 0) FROM objects)
+                             + (SELECT coalesce(sum(length(CAST(key AS BLOB)) + length(payload) + 32), 0) FROM pending)
+                     AND NOT EXISTS (
+                         SELECT 1 FROM objects o
+                         WHERE json_extract(CAST(manifest AS TEXT), '$.generation') - archived
+                               != (SELECT count(*) FROM pending p
+                                   WHERE p.key = o.key AND generation > archived))
+                     AND NOT EXISTS (
+                         SELECT 1 FROM pending p LEFT JOIN objects o ON o.key = p.key
+                         WHERE o.key IS NULL OR generation <= archived)
+                     AND (SELECT min(idx) = base + 1 AND max(idx) >= applied
+                              AND count(*) = max(idx) - base FROM log)
+                 FROM meta",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(ok, "the tables disagree");
+    }
+
+    #[test]
+    fn a_file_of_an_earlier_version_opens() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("shard.sqlite");
+        let expected = open(None, 60_000);
+        for id in 0..2 {
+            apply(&expected, append("log", id)).unwrap();
+        }
+        let data = expected.snapshot_data().unwrap();
+        // It stopped after the commit of the third entry, before applying it.
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE meta (
+                 id INTEGER PRIMARY KEY CHECK (id = 0), identity TEXT NOT NULL,
+                 hard BLOB NOT NULL, applied INTEGER NOT NULL,
+                 base INTEGER NOT NULL, base_term INTEGER NOT NULL, size INTEGER NOT NULL
+             );
+             CREATE TABLE log (idx INTEGER PRIMARY KEY, term INTEGER NOT NULL, entry BLOB NOT NULL);
+             CREATE TABLE objects (key TEXT PRIMARY KEY, manifest BLOB NOT NULL, archived INTEGER NOT NULL);
+             CREATE TABLE pending (
+                 key TEXT NOT NULL, generation INTEGER NOT NULL, payload BLOB NOT NULL,
+                 PRIMARY KEY (key, generation)
+             );",
+        )
+        .unwrap();
+        let hard = HardState {
+            term: 1,
+            commit: 3,
+            ..HardState::default()
+        };
+        db.execute(
+            "INSERT INTO meta VALUES (0, 'test', ?1, 2, 0, 0, ?2)",
+            params![hard.write_to_bytes().unwrap(), data.size],
+        )
+        .unwrap();
+        for (index, command) in (1..).zip([append("log", 0), append("log", 1), append("new", 2)]) {
+            let entry = Entry {
+                index,
+                term: 1,
+                data: bincode::serialize(&command).unwrap().into(),
+                ..Entry::default()
+            };
+            let row = params![index, 1, entry.write_to_bytes().unwrap()];
+            db.execute("INSERT INTO log VALUES (?1, ?2, ?3)", row)
+                .unwrap();
+        }
+        for (key, manifest, archived) in data.objects {
+            let row = params![key, manifest, archived];
+            db.execute("INSERT INTO objects VALUES (?1, ?2, ?3)", row)
+                .unwrap();
+        }
+        for (key, generation, payload) in data.pending {
+            let row = params![key, generation, payload];
+            db.execute("INSERT INTO pending VALUES (?1, ?2, ?3)", row)
+                .unwrap();
+        }
+        drop(db);
+        apply(&expected, append("new", 2)).unwrap();
+        let store = open(Some(&path), 60_000);
+        assert_eq!((store.applied(), store.behind()), (3, 1));
+        assert_eq!(check(&store), check(&expected));
+    }
+
+    #[test]
+    fn a_crash_after_any_command_loses_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = |name: &str| directory.path().join(name);
+        let store = open(Some(&path("live")), 60_000);
+        let mut behind = 0;
+        let mut random = 5u64;
+        for step in 0..200 {
+            random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let key = format!("log-{}", (random >> 33) % 4);
+            let _ = match (random >> 40) % 64 {
+                0 => {
+                    let record = store.record(&key).unwrap();
+                    let retire = Command::Retire {
+                        key,
+                        etag: record.map(|record| record.etag().to_owned()),
+                        require_archived: false,
+                    };
+                    apply(&store, retire)
+                }
+                1..4 => {
+                    let Some(batch) = store.next_drain_batch("", 1 << 20, 9).unwrap() else {
+                        continue;
+                    };
+                    let last = batch.last().unwrap();
+                    let archived = Command::ArchivedBatch {
+                        key: last.key.clone(),
+                        first: batch[0].receipt.generation,
+                        last: last.receipt.generation,
+                    };
+                    apply(&store, archived)
+                }
+                _ => apply(&store, append(&key, step)),
+            };
+            for file in ["", "-wal"] {
+                let copy = path(&format!("copy{file}"));
+                std::fs::copy(path(&format!("live{file}")), copy).unwrap();
+            }
+            let _ = std::fs::remove_file(path("copy-shm"));
+            agree(&Connection::open(path("copy")).unwrap());
+            let copy = open(Some(&path("copy")), 60_000);
+            behind += u64::from(store.behind() > 0);
+            assert_eq!(state(&copy), state(&store));
+            check(&copy);
+            assert_eq!(state(&copy), state(&store));
+        }
+        assert!(behind > 80, "the tables were rarely behind the log");
+    }
+
     #[test]
     fn a_round_syncs_at_most_once_and_a_failed_one_leaves_nothing() {
         let directory = tempfile::tempdir().unwrap();
@@ -1097,7 +1406,8 @@ mod tests {
             let file = directory.path().join("shard.sqlite-wal");
             std::fs::metadata(file).unwrap().len()
         };
-        let (size, before) = (wal(), check(&store));
+        let before = check(&store);
+        let size = wal();
         store.atomically(|| Ok(())).unwrap();
         assert_eq!(wal(), size, "a round without changes wrote to the disk");
 
@@ -1108,7 +1418,6 @@ mod tests {
             bail!("the round fails")
         });
         assert!(failed.is_err() && wal() == size);
-        assert_eq!((store.applied(), check(&store)), (1, before.clone()));
         drop(store);
         let store = open(Some(&path), 8 << 20);
         assert_eq!((store.applied(), store.last_index().unwrap()), (1, 1));

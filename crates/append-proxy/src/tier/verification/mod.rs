@@ -3,7 +3,7 @@ mod oracle;
 
 use super::{
     replica::{Position, Replica},
-    store::Store,
+    store::{Store, FRESH_ENTRIES, LOG_TAIL},
     Command, DrainRecord, Limits,
 };
 use crate::{manifest_etag, read_entries, AppendService, Config, ProxyError};
@@ -324,7 +324,8 @@ impl World {
             max_append_bytes: 4096,
             ..Config::default()
         };
-        let limits = Limits::new(&config, 64 * 1024);
+        // Large enough for the cache to keep manifests from the tables for a while.
+        let limits = Limits::new(&config, 256 * 1024);
         let archive = Arc::new(AppendService::new(
             Arc::new(InMemory::new()),
             config.clone(),
@@ -505,13 +506,17 @@ impl World {
                 if replica.store.manifest(&group.key)?.is_some() {
                     verdicts.witness("ssd_restart_with_data");
                 }
+                if replica.store.behind() > 0 {
+                    verdicts.witness("ssd_restart_repeats_log");
+                }
                 group.nodes[node] = Some(replica);
                 group.poll(node, verdicts)?;
                 group.advance(6, verdicts)?;
             }
             "compact" => {
                 let node = group.leader().unwrap();
-                for _ in 0..34 {
+                // Enough to drop log entries that a stopped follower lacks.
+                for _ in 0..FRESH_ENTRIES + LOG_TAIL + 2 {
                     group.generated += 1;
                     let intent = Intent {
                         id: format!("id-{}", group.generated),
