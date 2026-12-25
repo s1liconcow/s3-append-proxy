@@ -131,7 +131,9 @@ def special(gateway, readers):
         if not MACOS:
             for other in roots:
                 check((other / "special/device").stat().st_rdev, os.makedev(259, 70_000), "device number")
-            refused(errno.EACCES, open, base / "device")
+            # The gateway mounts without devices. Opening it over NFS finds no driver instead.
+            code = errno.EACCES if root == gateway.mount else errno.ENXIO
+            refused(code, open, base / "device")
         shutil.rmtree(base)
 
 
