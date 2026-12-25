@@ -98,31 +98,33 @@ def matrix(writers, readers):
 
 
 def special(gateway, readers):
-    """Fifos, sockets and devices work on a mount, and other methods see what they are."""
+    """Fifos, sockets and devices work on Linux mounts, and other methods see what they are."""
     nfs = gateway.mount.with_name(f"{gateway.mount.name}-nfs")
     roots = [gateway.mount, *([nfs] if os.path.ismount(nfs) else [])]
     for root in roots:
         base = root / "special"
         base.mkdir()
         os.mkfifo(base / "fifo", 0o644)
-        with ThreadPoolExecutor(1) as pool:
-            text = pool.submit((base / "fifo").read_text)
-            (base / "fifo").write_text("through a fifo")
-            check(text.result(10), "through a fifo", f"fifo on {root.name}")
         expected = {"fifo": stat.S_IFIFO | 0o644}
-        # The path of a socket must be short.
-        here = os.getcwd()
-        os.chdir(base)
-        try:
-            with socket.socket(socket.AF_UNIX) as server, socket.socket(socket.AF_UNIX) as client:
-                server.bind("socket")
-                server.listen()
-                client.connect("socket")
-        finally:
-            os.chdir(here)
-        os.chmod(base / "socket", 0o755)
-        expected["socket"] = stat.S_IFSOCK | 0o755
+        # The NFS client of macOS lets nobody open a fifo, without asking the gateway.
         if not MACOS:
+            with ThreadPoolExecutor(1) as pool:
+                text = pool.submit((base / "fifo").read_text)
+                (base / "fifo").write_text("through a fifo")
+                check(text.result(10), "through a fifo", f"fifo on {root.name}")
+            # The path of a socket must be short.
+            here = os.getcwd()
+            os.chdir(base)
+            try:
+                with (socket.socket(socket.AF_UNIX) as server,
+                      socket.socket(socket.AF_UNIX) as client):
+                    server.bind("socket")
+                    server.listen()
+                    client.connect("socket")
+            finally:
+                os.chdir(here)
+            os.chmod(base / "socket", 0o755)
+            expected["socket"] = stat.S_IFSOCK | 0o755
             os.mknod(base / "device", stat.S_IFCHR | 0o600, os.makedev(259, 70_000))
             expected["device"] = stat.S_IFCHR | 0o600
         for name, mode in expected.items():

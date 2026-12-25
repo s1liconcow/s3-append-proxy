@@ -139,6 +139,7 @@ What differs from Linux:
 - **Sleep.** A Mac that sleeps for longer than `--lease-seconds` can lose its locks, and files it had open can return `ESTALE`. Raise that limit on laptops.
 - **Extended attributes.** Volumes have none, so macOS puts those of a file `name` on a mount in a second file, `._name`. Finder tags, download marks and resource forks work this way, and other hosts see the `._*` files. macOS also puts a tag of its own, `com.apple.provenance`, on nearly every file that some apps create. A gateway on macOS does not store a `._*` file that holds only this tag, because such files break git repositories and slow everything down. Start it with `--apple-double keep` to store them too, and give a gateway on Linux `--apple-double filter` if Macs mount it over NFS.
   When several processes give the same file its first extended attribute at the same moment, some of them can get `EPERM`.
+- **Fifos and sockets.** A fifo can be created on a mount and has the right type everywhere, but macOS refuses to open one there. Sockets on a mount have not been tried.
 - **HTTP errors.** The `errno` in an error reply is the Linux number on every system.
 - **Locks.** On a mount, prefer `fcntl` locks, as SQLite takes them, to `flock`. When processes keep opening and closing the same file, the NFS client of macOS can take one process for another and let both hold an exclusive `flock`. The preload library does not have this problem.
 - **Mixed hosts.** Volumes are stored in the same way on macOS and Linux, but no test has shared one between the two yet.
