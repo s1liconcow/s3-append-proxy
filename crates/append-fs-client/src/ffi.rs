@@ -1,7 +1,7 @@
 //! C ABI declared in `include/s3afs.h`.
 
 use crate::{
-    protocol::{At, Attr, Request, Response, SetAttr, Target, MAX_IO},
+    protocol::{device_parts, At, Attr, Request, Response, SetAttr, Target, MAX_IO},
     Client, Errno,
 };
 use std::{
@@ -31,6 +31,8 @@ pub fn fill_stat(attr: &Attr, stat: &mut libc::stat) {
     stat.st_nlink = attr.nlink as _;
     stat.st_uid = attr.uid;
     stat.st_gid = attr.gid;
+    let (major, minor) = device_parts(attr.rdev);
+    stat.st_rdev = libc::makedev(major as _, minor as _) as _;
     stat.st_size = attr.size as _;
     stat.st_blksize = BLOCK_SIZE as _;
     stat.st_blocks = attr.size.div_ceil(512) as _;

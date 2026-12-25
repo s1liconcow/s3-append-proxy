@@ -105,6 +105,7 @@ impl Tags {
         let attr = Attr {
             ino: FIRST + files.created,
             kind: Kind::File,
+            rdev: 0,
             mode: mode & 0o777,
             uid: cred.uid,
             gid: if inherits { dir.gid } else { cred.gid },

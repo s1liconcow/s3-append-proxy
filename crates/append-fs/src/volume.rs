@@ -13,7 +13,7 @@ use crate::{
     lend::{self, Lent, Recall},
     model::*,
     ops::{fail, Context as OpContext, Errno, Op, Out, Res},
-    store::{Conflict, Store},
+    store::{self, Conflict, Store},
 };
 use anyhow::{bail, ensure, Context, Result};
 use bytes::Bytes;
@@ -140,6 +140,7 @@ impl Format {
             version: 1,
             parent: ROOT,
             symlink: vec![],
+            rdev: None,
         };
         let control = Control {
             next_ino: ROOT + 1,
@@ -1120,7 +1121,7 @@ impl Volume {
                 // will find out, but these callers cannot be told.
                 self.grants.lose((epoch, offset));
                 tracing::error!("commit outcome unknown: {error:#}");
-                fail(libc::EIO)
+                fail(store::errno(&error))
             }
         }
     }
@@ -1248,8 +1249,13 @@ impl Volume {
     }
 
     /// Note that a file is open here, so that unlinking keeps its contents.
-    pub(crate) fn retain(&self, ino: u64) {
-        *self.opens.lock().entry(ino).or_default() += 1;
+    /// Keep an inode after its last name is gone. Returns whether something
+    /// else here already does.
+    pub(crate) fn retain(&self, ino: u64) -> bool {
+        let mut opens = self.opens.lock();
+        let count = opens.entry(ino).or_default();
+        *count += 1;
+        *count > 1
     }
 
     /// Whether handles from this lease term are still valid.

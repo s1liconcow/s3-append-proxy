@@ -7,11 +7,14 @@ disposable S3 server instead of the proxy's memory.
 """
 import argparse
 import errno
+import fcntl
 import hashlib
 import os
 import select
 import shutil
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -23,6 +26,7 @@ from pathlib import Path
 from rig import MACOS, PREFIX, ROOT, CApi, Http, LibNfs, Posix, Rig, lock, storage, unmount
 
 LEASE = 4
+F_OFD_SETLK = 37
 # How old, in milliseconds, relaxed gateways may show changes.
 STALE = 50
 
@@ -91,6 +95,83 @@ def matrix(writers, readers):
         writer.rmdir(base)
         for reader in readers.values():
             refused(errno.ENOENT, reader.stat, base)
+
+
+def special(gateway, readers):
+    """Fifos, sockets and devices work on Linux mounts, and other methods see what they are."""
+    nfs = gateway.mount.with_name(f"{gateway.mount.name}-nfs")
+    roots = [gateway.mount, *([nfs] if os.path.ismount(nfs) else [])]
+    for root in roots:
+        base = root / "special"
+        base.mkdir()
+        os.mkfifo(base / "fifo", 0o644)
+        expected = {"fifo": stat.S_IFIFO | 0o644}
+        # The NFS client of macOS lets nobody open a fifo, without asking the gateway.
+        if not MACOS:
+            with ThreadPoolExecutor(1) as pool:
+                text = pool.submit((base / "fifo").read_text)
+                (base / "fifo").write_text("through a fifo")
+                check(text.result(10), "through a fifo", f"fifo on {root.name}")
+            # The path of a socket must be short.
+            here = os.getcwd()
+            os.chdir(base)
+            try:
+                with (socket.socket(socket.AF_UNIX) as server,
+                      socket.socket(socket.AF_UNIX) as client):
+                    server.bind("socket")
+                    server.listen()
+                    client.connect("socket")
+            finally:
+                os.chdir(here)
+            os.chmod(base / "socket", 0o755)
+            expected["socket"] = stat.S_IFSOCK | 0o755
+            os.mknod(base / "device", stat.S_IFCHR | 0o600, os.makedev(259, 70_000))
+            expected["device"] = stat.S_IFCHR | 0o600
+        for name, mode in expected.items():
+            for other, client in readers.items():
+                check(client.stat(f"/special/{name}")[0], mode, f"{name} from {root.name} in {other}")
+        if not MACOS:
+            for other in roots:
+                check((other / "special/device").stat().st_rdev, os.makedev(259, 70_000), "device number")
+            # The gateway mounts without devices. Opening it over NFS finds no driver instead.
+            code = errno.EACCES if root == gateway.mount else errno.ENXIO
+            refused(code, open, base / "device")
+        shutil.rmtree(base)
+
+
+def descriptions(gateway):
+    """What a file descriptor on a mount keeps, and what goes with the last one."""
+    base = gateway.mount / "descriptions"
+    base.mkdir()
+    # Linux names no process as the owner of these locks, only the open file.
+    held, other = (os.open(base / "locked", os.O_RDWR | os.O_CREAT) for _ in range(2))
+    whole = struct.pack("hhqqi4x", fcntl.F_WRLCK, 0, 0, 0, 0)
+    fcntl.fcntl(held, F_OFD_SETLK, whole)
+    refused(errno.EAGAIN, fcntl.fcntl, other, F_OFD_SETLK, whole)
+    copy = os.dup(held)
+    os.close(held)
+    refused(errno.EAGAIN, fcntl.fcntl, other, F_OFD_SETLK, whole)
+    os.close(copy)
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            fcntl.fcntl(other, F_OFD_SETLK, whole)
+            break
+        except OSError:
+            # The kernel does not wait for the end of the last close.
+            check(time.monotonic() < deadline, True, "lock of a closed file")
+            time.sleep(0.01)
+    os.write(other, b"text")
+    os.unlink(base / "locked")
+    with open(f"/proc/self/fd/{other}") as file:
+        check(file.read(), "text", "unlinked file opened again")
+    os.close(other)
+    (base / "directory").mkdir()
+    directory = os.open(base / "directory", os.O_RDONLY)
+    (base / "directory").rmdir()
+    check(os.fstat(directory).st_nlink, 0, "links of a removed directory that is open")
+    os.close(directory)
+    base.rmdir()
 
 
 def appends(gateways, name="log"):
@@ -438,6 +519,7 @@ def run(proxy_args, env, kernel_nfs, embedded):
         steps = [
             (f"changes through one method seen by the others, with {nfs}",
              lambda: matrix(writers, readers)),
+            ("fifos, sockets and devices", lambda: special(first, readers)),
             ("concurrent appends", lambda: appends([first, second])),
             ("programs on a mount and under LD_PRELOAD", lambda: programs(first)),
             ("process features under LD_PRELOAD", lambda: preload(second)),
@@ -445,6 +527,8 @@ def run(proxy_args, env, kernel_nfs, embedded):
             ("locks of processes that open and close the same files",
              lambda: counters(first, 3)),
         ]
+        if not MACOS:
+            steps.append(("open files on a mount", lambda: descriptions(first)))
         if MACOS:
             mounts = {"mount": first.mount, "nfs": rig.directory / "first-nfs"}
             steps.append(("extended attributes and copies with the tools of macOS", lambda: attributes(mounts)))

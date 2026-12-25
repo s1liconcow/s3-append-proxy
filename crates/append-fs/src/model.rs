@@ -194,6 +194,9 @@ pub struct Inode {
     pub parent: u64,
     #[cbor(n(11), with = "minicbor::bytes")]
     pub symlink: Vec<u8>,
+    /// Only devices have one, so other rows look as they did without it.
+    #[n(12)]
+    pub rdev: Option<u32>,
 }
 
 impl Inode {
@@ -213,6 +216,7 @@ impl Inode {
             mtime: self.mtime,
             ctime: self.ctime,
             version: self.version,
+            rdev: self.rdev.unwrap_or(0),
         }
     }
 }
@@ -230,6 +234,10 @@ pub fn decode_dentry(value: &[u8]) -> Result<(u64, Kind)> {
         libc::DT_REG => Kind::File,
         libc::DT_DIR => Kind::Dir,
         libc::DT_LNK => Kind::Symlink,
+        libc::DT_FIFO => Kind::Fifo,
+        libc::DT_SOCK => Kind::Socket,
+        libc::DT_CHR => Kind::Char,
+        libc::DT_BLK => Kind::Block,
         _ => bail!("invalid directory entry type"),
     };
     Ok((u64::from_be_bytes(value[1..].try_into().unwrap()), kind))

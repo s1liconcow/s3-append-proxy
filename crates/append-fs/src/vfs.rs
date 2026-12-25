@@ -12,7 +12,7 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use s3afs::protocol::{Attr, Entry, Kind, Lock, LockKind, SetAttr, StatFs};
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     sync::{
         atomic::{AtomicI32, Ordering},
         Arc,
@@ -274,10 +274,13 @@ impl Fs {
     ) -> Res<Found> {
         let state = self.volume.state();
         let dir = attr(&state.catalog, parent)?;
-        if dir.kind != Kind::Dir {
-            return fail(libc::ENOTDIR);
+        // The kernel asks for `.` of any inode to turn a file handle into a file.
+        if !(lend && name == b".") {
+            if dir.kind != Kind::Dir {
+                return fail(libc::ENOTDIR);
+            }
+            cred.check(&dir, EXEC)?;
         }
-        cred.check(&dir, EXEC)?;
         let ino = match name {
             b"." => parent,
             b".." => {
@@ -563,7 +566,8 @@ impl Fs {
         self.join().await?;
         let mut handle = Handle::new(self, ino, flags);
         handle.attr = self.getattr(ino).await?;
-        if handle.attr.nlink == 0 {
+        // Without a name, it can be reached through a descriptor that is open here.
+        if handle.attr.nlink == 0 && !handle.shared {
             return fail(libc::ENOENT);
         }
         handle.check(cred, flags)?;
@@ -628,7 +632,7 @@ impl Fs {
                 match attr.kind {
                     Kind::Dir => return fail(libc::EISDIR),
                     Kind::Symlink => return fail(libc::ELOOP),
-                    Kind::File => handle.check(cred, flags)?,
+                    _ => handle.check(cred, flags)?,
                 }
                 if self.volume.is_dirty(attr.ino) {
                     handle.attr = self.getattr(attr.ino).await?;
@@ -781,7 +785,13 @@ pub struct Handle {
     pub cursor: tokio::sync::Mutex<u64>,
     pub lease: u64,
     pub entries: Mutex<Option<Arc<Vec<Entry>>>>,
+    /// Whether the inode was already open here.
+    shared: bool,
     stream: Stream,
+    /// Owners that took record locks through this handle of a mount, and did
+    /// not close it. The kernel announces the close of a process, but not that
+    /// an open file description that owns locks itself is gone.
+    pub(crate) lockers: Mutex<HashSet<u64>>,
 }
 
 impl Drop for Handle {
@@ -793,8 +803,9 @@ impl Drop for Handle {
 impl Handle {
     fn new(fs: &Fs, ino: u64, flags: i32) -> Self {
         // Register before checking that the inode still has a name.
-        fs.volume.retain(ino);
+        let shared = fs.volume.retain(ino);
         Self {
+            shared,
             fs: fs.clone(),
             ino,
             attr: Attr {
@@ -809,12 +820,14 @@ impl Handle {
                 mtime: 0,
                 ctime: 0,
                 version: 0,
+                rdev: 0,
             },
             flags: AtomicI32::new(flags),
             cursor: tokio::sync::Mutex::new(0),
             lease: fs.volume.lease(),
             entries: Mutex::new(None),
             stream: Stream::default(),
+            lockers: Mutex::default(),
         }
     }
 
@@ -834,6 +847,10 @@ impl Handle {
         }
         if flags & s3afs::sys::O_PATH != 0 {
             return Ok(());
+        }
+        // Only a kernel can open these, and a mount leaves them to it.
+        if self.attr.kind.special() {
+            return fail(libc::ENXIO);
         }
         cred.check(&self.attr, mask)
     }
@@ -893,6 +910,33 @@ impl Handle {
             key,
         };
         self.fs.write(self.ino, data, options).await
+    }
+
+    /// Make a byte range read as zeros if `clear` is set, and part of the file
+    /// if `grow` is. `clear_ids` names the caller's group if set-ID bits must go.
+    pub async fn allocate(
+        &self,
+        (start, end): (u64, u64),
+        clear: bool,
+        grow: bool,
+        clear_ids: Option<u32>,
+    ) -> Res<()> {
+        if !self.writable() {
+            return fail(libc::EBADF);
+        }
+        self.valid()?;
+        let ino = self.fs.stored(self.ino).ok_or(Errno(libc::EOPNOTSUPP))?;
+        let volume = &self.fs.volume;
+        volume.flush(ino).await?;
+        let op = Op::Allocate {
+            ino,
+            start,
+            end,
+            clear,
+            grow,
+            clear_ids,
+        };
+        volume.submit_as(op, self.lease).await.map(|_| ())
     }
 
     pub async fn sync(&self) -> Res<()> {

@@ -33,6 +33,8 @@ pub struct Faults {
     pub corrupt: AtomicU64,
     /// Appends fail at once, and take effect some time after this ends.
     pub delay_appends: AtomicBool,
+    /// The storage behind the service takes no more appends.
+    pub full: AtomicBool,
     pub injected: AtomicU64,
     seed: AtomicU64,
 }
@@ -67,6 +69,9 @@ async fn inject(State(faults): State<Arc<Faults>>, request: Request, next: Next)
                 .await;
         });
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if post && faults.full.load(Ordering::SeqCst) {
+        return StatusCode::INSUFFICIENT_STORAGE.into_response();
     }
     if faults.hit(&faults.rate) {
         if post && faults.roll() < 50 {

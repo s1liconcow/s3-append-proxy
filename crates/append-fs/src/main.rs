@@ -98,6 +98,10 @@ struct Serve {
     /// Let other users access the FUSE mount.
     #[arg(long, requires = "mount")]
     allow_other: bool,
+    /// Change what the FUSE mount allows. It ignores device files and set-user-ID bits unless
+    /// `dev` and `suid` are given, because everyone with access to the volume can store them.
+    #[arg(short = 'o', long, requires = "mount", value_delimiter = ',')]
+    options: Vec<fuse::Flag>,
     /// Serve the preload library and C API at this Unix socket.
     #[arg(long, value_name = "PATH")]
     socket: Option<PathBuf>,
@@ -242,10 +246,11 @@ async fn main() -> Result<()> {
             let report = check::check(&fs, data).await?;
             fs.volume.leave().await;
             println!(
-                "{} files, {} directories, {} symlinks, {} bytes in {} extents, {} bytes verified",
+                "{} files, {} directories, {} symlinks, {} special files, {} bytes in {} extents, {} bytes verified",
                 report.files,
                 report.dirs,
                 report.symlinks,
+                report.special,
                 report.bytes,
                 report.extents,
                 report.verified
@@ -373,8 +378,14 @@ async fn run(serve: Serve) -> Result<()> {
     let mut session = None;
     let (unmounted, mut ended) = tokio::sync::mpsc::channel::<()>(1);
     if let Some(path) = &serve.mount {
-        let mount = fuse::Mount::spawn(fs.clone(), path, serve.allow_other, unmounted)
-            .with_context(|| format!("mount at {}", path.display()))?;
+        let mount = fuse::Mount::spawn(
+            fs.clone(),
+            path,
+            serve.allow_other,
+            &serve.options,
+            unmounted,
+        )
+        .with_context(|| format!("mount at {}", path.display()))?;
         tracing::info!("mounted at {}", path.display());
         if cfg!(target_os = "macos") {
             tracing::info!(

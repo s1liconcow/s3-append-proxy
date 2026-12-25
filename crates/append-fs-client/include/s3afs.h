@@ -24,7 +24,7 @@ typedef struct s3afs_write_result {
 
 typedef struct s3afs_entry {
     uint64_t ino;
-    uint8_t type; /* DT_REG, DT_DIR or DT_LNK */
+    uint8_t type; /* a DT_ constant such as DT_REG */
     char name[256];
 } s3afs_entry;
 

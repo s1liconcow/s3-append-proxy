@@ -48,5 +48,5 @@ def rustfs():
     finally:
         subprocess.run(
             ["docker", "rm", "--force", "--volumes", container],
-            check=True, stdout=subprocess.DEVNULL, timeout=10,
+            check=True, stdout=subprocess.DEVNULL, timeout=300,
         )
