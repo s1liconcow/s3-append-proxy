@@ -1,26 +1,28 @@
 - title: Start here
   pages:
     - {title: All guides, url: /guide/}
+    - {title: How it works, url: /guide/how-it-works.html}
     - {title: Get started, url: /guide/getting-started.html}
-    - {title: Choose a storage mode, url: /guide/storage-modes.html}
-- title: Interfaces
+    - {title: Choose where data is saved, url: /guide/storage-modes.html}
+- title: What you can run
   pages:
-    - {title: Append API, url: /guide/append-api.html}
-    - {title: Shared log and live tail, url: /guide/shared-log.html}
-    - {title: S3 gateway, url: /guide/s3-gateway.html}
-    - {title: Shared filesystem, url: /guide/filesystem.html}
+    - {title: Shared folder, url: /guide/filesystem.html}
     - {title: Redis, url: /guide/redis.html}
     - {title: Kafka, url: /guide/kafka.html}
+    - {title: Small database, url: /guide/key-value-and-sql.html}
+    - {title: Live event log, url: /guide/shared-log.html}
+    - {title: Faster S3, url: /guide/s3-gateway.html}
+    - {title: Virtual disk, url: /guide/block-disk.html}
     - {title: etcd, url: /guide/etcd.html}
-    - {title: Key-value and SQL, url: /guide/key-value-and-sql.html}
-    - {title: Block disk, url: /guide/block-disk.html}
-- title: Run it
+    - {title: Your own app, url: /guide/append-api.html}
+- title: Put it online
   pages:
-    - {title: Deploy, url: /guide/deploy.html}
-    - {title: Cloudflare Workers, url: /guide/cloudflare.html}
-    - {title: Operate, url: /guide/operate.html}
-- title: Reference
+    - {title: Choose a cloud, url: /guide/deploy.html}
+    - {title: Cloudflare, url: /guide/cloudflare.html}
+    - {title: Keep it running, url: /guide/operate.html}
+- title: Technical reference
   pages:
+    - {title: Interactive walkthrough, url: /pages/}
     - {title: Append semantics, url: /docs/s3-semantics.html}
     - {title: Shared WAL, url: /docs/shared-wal.html}
     - {title: Local and replicated tiers, url: /docs/local-tier.html}
@@ -34,7 +36,7 @@
     - {title: Deployments, url: /deploy/}
     - {title: Cloudflare append Worker, url: /docs/cloudflare-r2.html}
     - {title: Cloudflare S3 gateway, url: /docs/cloudflare-native.html}
-- title: Benchmarks and tests
+- title: Test results
   pages:
     - {title: Comparison with S2 Lite, url: /docs/s2-benchmark.html}
     - {title: Metadata traffic, url: /docs/snapshot-benchmark.html}

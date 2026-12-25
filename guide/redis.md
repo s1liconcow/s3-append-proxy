@@ -1,70 +1,73 @@
 ---
 title: Redis
-description: Run Redis OSS 7.2.17 with its data stored through S3 Append Proxy.
+description: Run Redis with every change saved to your disk or cloud storage.
 ---
 # Redis
 
-`s3-redis-server` is the Redis OSS 7.2.17 engine with a different place for its append-only file. Before Redis replies to a write, the change is committed through the append service. A new server on another machine can pick up the same data.
+Redis is a very fast database that keeps everything in memory. Shops use it for carts, websites for sign-ins, games for scores. This version is the real Redis 7.2 with one addition: every change is saved through the append service before you get the reply.
 
-The data set lives in memory, as in any Redis, so reads are as fast as usual.
+Your existing Redis apps and libraries work with it.
 
-## Start
+## 1. Build it
 
-The build runs on Linux and needs a C compiler, GNU Make and patch besides Rust.
+You need Linux with a C compiler, Make and patch. In the `s3-append-proxy` folder from [Get started](getting-started.md):
 
 ```sh
 redis/build.sh
-S3_REDIS_NAME=orders target/release/s3-redis-server --bind 127.0.0.1 --port 6379 \
-  -- --ssd-dir .local/redis-ssd --allow-retire
 ```
 
-The options before `--` are for Redis. Those after it start an append service in the same process. Use any client:
+## 2. Start it
 
 ```sh
-target/release/redis-cli RPUSH jobs first second
-target/release/redis-cli LRANGE jobs 0 -1
+S3_REDIS_NAME=shop target/release/s3-redis-server --port 6379 \
+  -- --ssd-dir .local/redis --allow-retire
 ```
 
-Stop the server and start it again with the same name, and the list is still there.
+`shop` is the name of your database. Everything after the lone `--` says [where the data is saved](storage-modes.md).
 
-## Choose where the data goes
+## 3. Use it
 
-| Options after `--` | A write is safe on |
-| --- | --- |
-| `--memory` | Nothing. Only for tests |
-| `--ssd-dir DIR --allow-retire` | This disk |
-| `--ssd-dir DIR --allow-retire --bucket NAME --prefix P` | This disk, and the bucket shortly after |
-| `--bucket NAME --prefix P --allow-retire` | The bucket |
-
-In a local test, one client saw a median of 1.2 ms for `SET` on an SSD and 6.9 ms on a local S3 server. Redis with its own file took 0.26 ms. Clients that pipeline share a commit, so throughput falls much less than latency rises.
-
-### Use a separate append service
-
-Start `append-proxy` on its own, then point Redis to it:
+In a second terminal:
 
 ```sh
-S3_REDIS_ENDPOINT=http://127.0.0.1:8787 S3_REDIS_NAME=orders \
-  target/release/s3-redis-server --port 6379
+target/release/redis-cli SET greeting hello
+target/release/redis-cli GET greeting
 ```
 
-| Setting | Use |
+Stop the server with Ctrl-C, start it again with the same command, and `GET greeting` still says `hello`.
+
+## Choose where data is saved
+
+Change what comes after the lone `--`:
+
+| Options | Your data is on |
 | --- | --- |
-| `S3_REDIS_NAME` | Required. The name of the database. Two servers must not share one |
-| `S3_REDIS_ENDPOINT` | The append service. HTTPS, or HTTP on the same machine |
-| `APPEND_BEARER_TOKEN` | The token of the append service, if it has one |
+| `--ssd-dir .local/redis --allow-retire` | This machine's disk |
+| `--ssd-dir .local/redis --allow-retire --bucket my-bucket --prefix shop` | The disk, then your cloud storage |
+| `--bucket my-bucket --prefix shop --allow-retire` | Your cloud storage |
 
-## Restarts and failover
+`--allow-retire` lets Redis clean up data that it no longer needs.
 
-**Run one server for each name.** To move a database, stop the old server and start a new one with the same name. If the old one is still running, its next write fails and it exits, so the two cannot both change the data. Until then it can still answer reads with old data. Redis has no automatic failover here. Your own tooling decides when to start the replacement.
+### Connect to an append service
 
-Checkpoints run in the background and keep restarts short. `BGREWRITEAOF` makes one now. With `--allow-retire`, the server then removes the history that it no longer needs. Do not combine Redis with `--shared-wal`, which cannot remove history.
+Already have one running, for example from a [cloud setup](deploy.md)? Give Redis its address:
 
-## What works
+```sh
+export S3_REDIS_ENDPOINT=https://ADDRESS APPEND_BEARER_TOKEN=TOKEN
+S3_REDIS_NAME=shop target/release/s3-redis-server --port 6379
+```
 
-In a live comparison, 225 of the 241 commands of Redis 7.2.17 gave matching replies, including Lua scripts, streams, transactions and Pub/Sub.
+## Move it to another machine
 
-- Not available: replication commands, Cluster, Sentinel and native modules.
-- `appendonly yes` and `appendfsync always` are fixed.
-- If the storage stops accepting writes, the server stops. It never confirms a write that it could not store.
+1. Stop Redis on the old machine.
+2. Start it on the new one with the same name and the same append service.
 
-The [reference](../redis/README.md) covers recovery, cleanup in each storage mode, and the measurements.
+Everything is there. Run one server per name. If two are started by accident, the newer one takes over and the older one stops at its next change.
+
+## What is included
+
+225 Redis commands give the same answers as the original, including lists, sets, streams, scripts, transactions and messaging. Your data sits on one server that you can move at any time, and the append service keeps the copies.
+
+Redis tidies up in the background so that it always starts quickly. To do it now, run `redis-cli BGREWRITEAOF`.
+
+Engineers find every detail in the [technical reference](../redis/README.md).

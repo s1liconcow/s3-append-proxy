@@ -1,80 +1,85 @@
 ---
-title: Operate
-description: Security, limits, settings, cleanup, upgrades and troubleshooting for S3 Append Proxy.
+title: Keep it running
+description: Security, settings, cleanup, updates and fixes for S3 Append Proxy.
 ---
-# Operate
+# Keep it running
 
-## Security
+## Keep it private
 
-- The service listens on `127.0.0.1` by default. For any other address it requires a token in `APPEND_BEARER_TOKEN`.
-- The token gives access to every object. There are no separate users or permissions.
-- The service speaks HTTP. Put a load balancer or proxy with TLS in front of it on any network that you do not fully trust.
-- `APPEND_RAFT_TOKEN` protects the traffic between voters. Use a different value from the public token.
-- Give the service only the bucket permissions it needs: read, write, list and delete within its prefix.
+- **Set a token.** Put a long password in `APPEND_BEARER_TOKEN`. The proxy asks for it before it accepts requests from other computers.
+- **Share the token only with your own programs.** It opens every file.
+- **Use encryption.** Place a load balancer or web server with HTTPS in front. The [cloud setups](deploy.md) include it.
 
-## Limits
+To create a token:
 
-| Limit | Default | Option |
-| --- | ---: | --- |
-| Size of one append | 8 MiB | `--max-append-bytes` |
-| Appends to one object | 4,096 | `--max-entries`, up to 100,000. Not used by the bucket-only shared log |
-| Requests at once | 16 | `--max-inflight` |
-| Local space for each shard | 64 MiB | `--local-state-bytes` |
-| Time for one append | 30 s | Fixed |
-| Length of a key | 1,024 bytes | Fixed |
-
-Use the same limits on every process that shares a prefix or a cluster. Raise `--local-state-bytes` for busy SSD deployments. The default is small.
+```sh
+openssl rand -hex 32
+```
 
 ## Settings
 
-Common settings have an environment variable. `append-proxy --help` lists all options.
+Add these to the command that starts the proxy:
 
-| Option | Variable |
+| Setting | What it does | Normal value |
+| --- | --- | ---: |
+| `--max-append-bytes` | Largest single addition | 8 MB |
+| `--max-entries` | Additions per file | 4,096 |
+| `--max-inflight` | Requests at the same time | 16 |
+| `--local-state-bytes` | Disk or memory space for each part of the data | 64 MB |
+
+Sizes are in bytes: 1 GB is `1073741824`. For a busy service, start with `--max-inflight 128 --local-state-bytes 1073741824`. When several machines work together, give them all the same settings.
+
+`target/release/append-proxy --help` lists every setting.
+
+## Free up space
+
+**Redis** and the **live event log** clean up by themselves. **Kafka** has [two commands](kafka.md#tidy-up) for it.
+
+**Cloud storage mode** has a cleanup command too. First, see how much it can remove:
+
+```sh
+target/release/append-proxy --prefix my-files --collect-segments
+```
+
+Then **stop every program that uses this folder** and remove it:
+
+```sh
+target/release/append-proxy --prefix my-files --collect-segments --apply-offline
+```
+
+If your bucket has a rule that deletes old files automatically, exclude the proxy's folder.
+
+## Update
+
+Get the new version and build it:
+
+```sh
+git pull
+cargo build --release --locked -p append-proxy
+```
+
+Then restart the proxy. With three machines, restart one, wait until it answers, and go on to the next. The [cloud setups](../deploy/README.md#operate) have a command for this.
+
+## Check that it is running
+
+```sh
+curl http://127.0.0.1:8787/healthz
+```
+
+The answer is `{"status":"ok"}`.
+
+## Fix a problem
+
+| You see | What to do |
 | --- | --- |
-| `--bucket` | `APPEND_S3_BUCKET` |
-| `--endpoint` | `APPEND_S3_ENDPOINT` |
-| `--region` | `AWS_REGION` |
-| `--prefix` | `APPEND_PREFIX` |
-| `--bearer-token` | `APPEND_BEARER_TOKEN` |
-| `--raft-token` | `APPEND_RAFT_TOKEN` |
-| `--shared-wal` | `APPEND_SHARED_WAL` |
+| `a bearer token is required when binding beyond loopback` | Set `APPEND_BEARER_TOKEN`, then start again |
+| Many replies with 503 | Raise `--max-inflight`. With three machines, check that at least two are running |
+| Reply 507 | Raise `--local-state-bytes`, or `--max-entries` if the file is full. Check that the cloud storage is reachable |
+| Reply 409 every time | The file grew. Ask for its size and go on from there |
+| Reply 502 | Check the bucket name, region and keys |
+| A machine does not start after `--prepare` | Give it back its own disk |
+| `address already in use` | The proxy is already running, or another program uses the port. Add `--listen 127.0.0.1:8790` |
 
-Credentials for the bucket come from the standard AWS variables, web identity, or the role of the machine or container.
+To see more of what the proxy is doing, put `RUST_LOG=debug` in front of the start command.
 
-## Free space in the bucket
-
-- **Direct S3** can leave unused segments, for example after two writers raced or an object was retired. The first command counts them, and the second deletes them:
-
-  ```sh
-  target/release/append-proxy --prefix "$APPEND_PREFIX" --collect-segments
-  target/release/append-proxy --prefix "$APPEND_PREFIX" --collect-segments --apply-offline
-  ```
-
-  **Stop everything that uses the prefix before the second command.** It can otherwise delete data that is being written.
-
-- **The shared log** cleans up by itself. Old records only go away with [retention](shared-log.md#keep-only-recent-records).
-- **Redis** removes its old history if the service runs with `--allow-retire`. **Kafka** needs [two commands](kafka.md#shorten-restarts-and-free-space).
-- **The filesystem, etcd and disks** do not return space to the bucket yet.
-
-If the bucket has versioning, deleted data stays until a lifecycle rule removes old versions. Never let a lifecycle rule expire current objects in the prefix.
-
-## Upgrade
-
-Upgrade every process that shares a prefix, a cluster or a volume before you use a new feature. Go one at a time, and wait until each serves again.
-
-When the prefix was written by a version without [paged manifests](../docs/s3-semantics.md#upgrades), start new processes with `--flat-manifests` until all are upgraded.
-
-## Troubleshooting
-
-| You see | Likely cause |
-| --- | --- |
-| `a bearer token is required when binding beyond loopback` | Set `APPEND_BEARER_TOKEN`, or listen on `127.0.0.1` |
-| Many 503 replies under load | More requests than `--max-inflight`. Raise it, and retry with a short wait |
-| 503 from a cluster | A leader is being elected, or fewer than two of three voters run |
-| 507 and `manifest_full` | The object has all the appends it can hold, or `--local-state-bytes` is used up because the bucket cannot keep up |
-| 409 on every append | The offset is old. Read the length with `HEAD` and continue from there |
-| 502 | The bucket gave an unexpected answer. Check the log, the credentials and that nothing else writes to the prefix |
-| A voter refuses to start after `--prepare` | It does not have the disk it had before. Give it back its disk. Do not start it with an empty one |
-| Reads are slow for large objects of tiny appends | Each append is stored and read on its own. Send larger appends, or use the shared log, which combines them |
-
-Use `/healthz` for load balancer checks. It shows that the process answers, not that the bucket is reachable. `RUST_LOG=debug` makes the log more detailed.
+Still stuck? [Ask on GitHub](https://github.com/s1liconcow/s3-append-proxy/issues).

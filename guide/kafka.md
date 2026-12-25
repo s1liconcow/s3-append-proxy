@@ -1,73 +1,80 @@
 ---
 title: Kafka
-description: Run Kafka 4.4.0 brokers whose logs are stored through S3 Append Proxy.
+description: Run Kafka message streams that are stored through S3 Append Proxy.
 ---
 # Kafka
 
-The gateway runs Kafka 4.4.0 brokers and controllers and stores what they write in the append service. Clients connect as to any Kafka. The files on the broker are only a cache, which a new broker rebuilds.
+Kafka carries messages between systems. One program sends “order 1001 was paid”, and the warehouse, the mailer and the statistics each pick it up in their own time. Messages stay in order and can be read again.
 
-## Start
+This is the real Kafka 4.4 with its messages kept in the append service. Your existing Kafka apps and libraries work with it.
 
-You need JDK 17 or newer, Python 3.11 or newer, Rust, curl, patch and GNU tar.
+## 1. Build it
+
+You need Linux with Java 17 or newer, Python 3.11 or newer, curl and patch. In the `s3-append-proxy` folder from [Get started](getting-started.md):
 
 ```sh
 cargo build --release --locked -p append-proxy
 kafka/build
-kafka/serve broker-1 --create --cache-dir .local/kafka-cache \
-  -- --ssd-dir .local/kafka-ssd --allow-retire
 ```
 
-This is one node that is both broker and controller. The part after `--` starts an append service in the same process. Leave out `--create` from the second start on.
+## 2. Start it
 
-Send and read two records:
+```sh
+kafka/serve broker-1 --create --cache-dir .local/kafka-cache \
+  -- --ssd-dir .local/kafka --allow-retire
+```
+
+`broker-1` is the name of this server. `--create` is for the first start. Leave it out from then on. Everything after the lone `--` says [where the data is saved](storage-modes.md).
+
+## 3. Send and read messages
+
+In a second terminal, create a stream called `events`:
 
 ```sh
 export KAFKA_HOME="$(kafka/fetch)"
-"$KAFKA_HOME/bin/kafka-topics.sh" --bootstrap-server 127.0.0.1:9092 \
-  --create --topic events --partitions 4 --replication-factor 1
+"$KAFKA_HOME/bin/kafka-topics.sh" --bootstrap-server 127.0.0.1:9092 --create --topic events
+```
+
+Send two messages:
+
+```sh
 printf 'one\ntwo\n' | "$KAFKA_HOME/bin/kafka-console-producer.sh" \
   --bootstrap-server 127.0.0.1:9092 --topic events
+```
+
+Read them:
+
+```sh
 "$KAFKA_HOME/bin/kafka-console-consumer.sh" --bootstrap-server 127.0.0.1:9092 \
   --topic events --from-beginning --max-messages 2
 ```
 
-## Use replicated storage
+## Connect to an append service
 
-Start [three voters](storage-modes.md#replicated-ssd), then give the gateway the address of two of them. It switches if one fails.
-
-```sh
-kafka/serve broker-1 --create --cache-dir .local/kafka-cache \
-  --endpoint http://127.0.0.1:8787 --endpoint http://127.0.0.1:8788 --allow-http
-```
-
-Two kinds of replication are now at work. The voters protect the stored data. Kafka's own replication factor decides if another broker can take over right away. With a replication factor of 1, a topic is offline while its broker restarts, but loses nothing.
-
-## Configure
-
-Pass a normal Kafka properties file with `--config`, for listeners, TLS, SASL, quotas and retention. The default file, [`single-node.properties`](../kafka/single-node.properties), is for development on one machine.
-
-- Give each node its own journal name, such as `broker-1`, and its own `node.id`.
-- For several nodes, use the same `--cluster-id` and `--initial-controllers` on the first controllers, and `--no-initial-controllers` on nodes that join later.
-- Do not set `log.dirs` or `metadata.log.dir`. The gateway does.
-- The cache must have room for all replicas on the node.
-
-`kafka/serve --help` lists every option.
-
-## Shorten restarts and free space
-
-A restart replays the node's journal. Write a checkpoint from time to time, with Kafka stopped and the append service running:
+Give Kafka the address of a running service, for example from a [cloud setup](deploy.md):
 
 ```sh
-kafka/serve broker-1 --checkpoint --endpoint http://127.0.0.1:8787 --allow-http
-kafka/serve broker-1 --collect --endpoint http://127.0.0.1:8787 --allow-http
+export APPEND_BEARER_TOKEN=TOKEN
+kafka/serve broker-1 --create --cache-dir .local/kafka-cache --endpoint https://ADDRESS
 ```
 
-The first command stores a checkpoint. The second removes the history before it and needs `--allow-retire` on the append service. If the append service runs inside the gateway, replace the endpoint with `--` and its options. Use the same `--config` and `--data-dirs` as usual.
+The files on the Kafka machine are only working copies. On a new machine, start the same name without `--create`, and Kafka rebuilds them.
 
-## What to expect
+## Change the settings
 
-All 77 broker APIs offer the same versions as a stock broker. Tests with the Java client and librdkafka cover transactions, consumer groups, compaction and TLS with SASL.
+Kafka's own settings go in a file, with `--config my-kafka.properties`. Start with a copy of [`single-node.properties`](../kafka/single-node.properties). There you set the address that other computers use, passwords, encryption and how long messages are kept.
 
-On one four-CPU machine that also ran the storage, one producer reached 15,500 records of 1 KiB per second with all replies confirmed by the voters. At 2,000 per second, the median was 8 ms. Later changes made it faster, which these numbers do not include.
+To run several Kafka servers together, follow the [cluster instructions](../kafka/README.md#cluster-configuration).
 
-The [reference](../kafka/README.md) has the recovery model, cluster setup and all measurements.
+## Tidy up
+
+Now and then, tidy up so that Kafka starts quickly and uses less space. Stop Kafka, then run these two commands with the same options after `--` as before:
+
+```sh
+kafka/serve broker-1 --checkpoint --cache-dir .local/kafka-cache -- --ssd-dir .local/kafka --allow-retire
+kafka/serve broker-1 --collect -- --ssd-dir .local/kafka --allow-retire
+```
+
+The first saves a compact copy. The second removes what the copy replaces. Then start Kafka again.
+
+Engineers find every detail in the [technical reference](../kafka/README.md).

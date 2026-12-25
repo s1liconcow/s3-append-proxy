@@ -1,48 +1,20 @@
-- id: api
-  name: HTTP append API
-  guide: append-api
-  what: Add bytes to an object from anything that speaks HTTP. Offsets keep writers in order, and a repeated request returns its first receipt and adds nothing.
-  lang: sh
-  code: |
-    curl http://127.0.0.1:8787/v1/objects/logs/example \
-      -H 'Idempotency-Key: record-1' -H 'Append-Offset: 0' \
-      --data-binary 'hello '
-  points:
-    - Read the whole object or a byte range while others append.
-    - Two writers that expect the same offset get one success and one conflict.
-    - Every segment is checked against its SHA-256 before it is returned.
-- id: log
-  name: Shared log
-  guide: shared-log
-  what: Group many small writes from many keys into one storage commit, send batches, and follow new bytes live.
-  lang: sh
-  code: |
-    target/release/append-proxy --shared-wal \
-      --bucket "$APPEND_S3_BUCKET" --prefix events-v1 --max-inflight 128
-
-    curl -N 'http://127.0.0.1:8787/v1/tail/build/42?offset=0'
-  points:
-    - A batch commits all of its records or none.
-    - Tails are server-sent events that resume where a reader stopped.
-    - Optional retention keeps only the last records of each key.
 - id: fs
-  name: Shared filesystem
+  name: Shared folder
   guide: filesystem
-  what: Mount one volume on many hosts. A change made through any access method is visible through all others when the call returns.
+  what: Open the same folder on many computers. Save a file on one and it is there on all the others right away.
   lang: sh
   code: |
     s3afs format --volume team
-    s3afs serve --volume team --mount /tmp/team \
-      --http 127.0.0.1:9000 --nfs 127.0.0.1:2049
+    s3afs serve --volume team --mount /tmp/team
     echo 'ready' >> /tmp/team/status
   points:
-    - FUSE, NFSv3, LD_PRELOAD, HTTP, C and Rust access to the same files.
-    - Appends from different hosts never overlap, and file locks work between hosts.
-    - Runs on Linux, and on macOS 26 without macFUSE.
+    - Works with the programs you already use.
+    - Runs on Linux and Mac.
+    - Many computers can write to the same file at once.
 - id: redis
   name: Redis
   guide: redis
-  what: The Redis OSS 7.2.17 engine, with its append-only file committed through the append service before each reply.
+  what: A fast in-memory database for carts, sessions, counters and queues, with every change saved before you get a reply.
   lang: sh
   code: |
     S3_REDIS_NAME=orders target/release/s3-redis-server --port 6379 \
@@ -50,69 +22,53 @@
 
     redis-cli RPUSH jobs first second
   points:
-    - Works with any RESP2 or RESP3 client.
-    - Reads are served from memory.
-    - Background checkpoints keep restarts short.
+    - Works with your existing Redis apps and libraries.
+    - Reads come straight from memory.
+    - Your data is there after every restart.
 - id: kafka
   name: Kafka
   guide: kafka
-  what: Kafka 4.4.0 brokers and controllers that keep their logs, offsets and transactions in the append service.
+  what: A message stream that carries events between your systems, such as orders, clicks or sensor readings.
   lang: sh
   code: |
     kafka/serve broker-1 --create --cache-dir .local/kafka-cache \
       -- --ssd-dir .local/kafka-ssd --allow-retire
   points:
-    - Ordinary Kafka clients connect over ordinary listeners.
-    - The local cache is disposable. A fresh gateway rebuilds it from the journal.
-    - Topics, compaction, consumer groups and transactions work as in Kafka.
-- id: etcd
-  name: etcd
-  guide: etcd
-  what: etcd 3.7.4 with its Raft log and snapshots in the append service.
-  lang: sh
-  code: |
-    target/release/append-etcd --endpoint http://127.0.0.1:8787 \
-      --allow-http --journal member-a --create
-
-    etcdctl put /example/message hello
-  points:
-    - The gRPC and HTTP/JSON APIs of etcd, with its own flags and TLS setup.
-    - A member can be rebuilt on a new machine from its journal.
-    - Run one member, or a cluster with one journal for each.
+    - Works with your existing Kafka apps and libraries.
+    - Messages live in the append service, so servers are easy to replace.
+    - Includes transactions, consumer groups and access control.
 - id: sql
-  name: Key-value and SQL
+  name: Small database
   guide: key-value-and-sql
-  what: An ordered key-value tree and SQLite that live in one append log. Your program is the database server.
+  what: A database that lives inside your Python or Rust program. There is no database server to run.
   lang: python
   code: |
     client = AppendClient("http://127.0.0.1:8787", allow_http=True)
+
     with BTree(client, "catalog").transaction() as entries:
         entries[b"A-100"] = b"Travel mug"
-
-    engine = create_engine("sqlite+append://",
-        connect_args={"client": client, "name": "catalog"})
   points:
-    - Rust and Python clients, with a SQLAlchemy dialect.
-    - SQL can join its own tables with the key-value tree.
-    - A competing commit raises a conflict and never overwrites.
-- id: disk
-  name: Block disk
-  guide: block-disk
-  what: A sparse disk for a virtual machine or a local filesystem, exported over NBD or opened from Rust.
+    - Look things up by name, or use SQL.
+    - Several programs can share one database.
+    - Each change is saved completely or not at all.
+- id: log
+  name: Live event log
+  guide: shared-log
+  what: Collect events from many places in order, and watch new ones arrive live.
   lang: sh
   code: |
-    nbdkit -f -t 16 -U "$PWD/.local/nbd/disk.sock" \
-      "$PWD/target/release/libappend_nbdkit.so" \
-      endpoint=http://127.0.0.1:8787 allow-http=true \
-      volume=disk-1 create-size=1G
+    target/release/append-proxy --shared-wal \
+      --bucket "$APPEND_S3_BUCKET" --prefix events-v1
+
+    curl -N 'http://127.0.0.1:8787/v1/tail/build/42?offset=0'
   points:
-    - Each write completes when the append service has it.
-    - Opening a disk shuts out the host that used it before.
-    - Holes take no space.
+    - Great for activity feeds, build output and app logs.
+    - Groups small writes together, so they save faster.
+    - Viewers pick up where they left off.
 - id: s3
-  name: S3 gateway
+  name: Faster S3
   guide: s3-gateway
-  what: Point an S3 SDK or the AWS CLI at the gateway. It forwards the full S3 API and can cache reads and acknowledge uploads from an SSD.
+  what: Put it in front of the S3 storage your apps already use. Repeated reads come from a nearby copy.
   lang: sh
   code: |
     target/release/append-proxy \
@@ -120,6 +76,46 @@
       --region us-west-2 --ssd-dir .local/s3-gateway \
       --s3-cache-ttl-ms 1000
   points:
-    - No list of supported operations. Your S3 provider answers what it supports.
-    - Reuse of listings, metadata and objects for a time you choose.
-    - Optional writeback replies once an upload is on the SSD.
+    - Change one address in your app and keep the rest.
+    - Works with the AWS command line and S3 libraries.
+    - Can confirm uploads from a local disk for a faster reply.
+- id: disk
+  name: Virtual disk
+  guide: block-disk
+  what: A disk for a virtual machine, stored through the append service. Move it to another machine whenever you like.
+  lang: sh
+  code: |
+    nbdkit -f -t 16 -U "$PWD/.local/nbd/disk.sock" \
+      "$PWD/target/release/libappend_nbdkit.so" \
+      endpoint=http://127.0.0.1:8787 allow-http=true \
+      volume=disk-1 create-size=1G
+  points:
+    - Works like any other disk.
+    - Uses space only for what you store.
+    - One machine at a time, enforced for you.
+- id: etcd
+  name: etcd
+  guide: etcd
+  what: The settings store that Kubernetes and many other systems rely on, with its data kept safe in the append service.
+  lang: sh
+  code: |
+    target/release/append-etcd --endpoint http://127.0.0.1:8787 \
+      --allow-http --journal member-a --create
+
+    etcdctl put /example/message hello
+  points:
+    - Works with your existing etcd tools.
+    - Rebuild a server from its saved data on any machine.
+    - Run one server or a group.
+- id: api
+  name: Your own app
+  guide: append-api
+  what: Add to a file from any programming language with a simple web request.
+  lang: sh
+  code: |
+    curl http://127.0.0.1:8787/v1/objects/logs/example \
+      -H 'Idempotency-Key: record-1' --data-binary 'hello '
+  points:
+    - If the connection drops, send the request again. It counts once.
+    - Read the whole file or just the part you need.
+    - Many writers can add to one file, and nothing gets mixed up.

@@ -1,90 +1,81 @@
 ---
-title: Shared log and live tail
-description: Group small writes on S3, send atomic batches, and follow an object live.
+title: Live event log
+description: Collect events from many places, save them together, and watch them arrive live.
 ---
-# Shared log and live tail
+# Live event log
 
-With `--shared-wal`, the service collects small writes for many keys and commits them to the bucket together. It fits event streams, build logs and other work with many writers. No local disk is involved: a write is in the bucket when it is confirmed.
+Collect events from many programs in one place and watch them as they arrive. Use it for activity feeds, build output, app logs or sensor readings.
 
-## Start
+Every event is in your cloud storage before the sender gets a reply.
 
-Use a new prefix. The format differs from the other modes, and nothing converts between them.
+## Start it
+
+This uses the bucket and keys from [Get started](getting-started.md#5-connect-your-cloud-storage).
 
 ```sh
-target/release/append-proxy --shared-wal --bucket "$APPEND_S3_BUCKET" --prefix events-v1 --max-inflight 128
+target/release/append-proxy --shared-wal --prefix events --max-inflight 128
 ```
 
-`--max-inflight` limits the requests served at once. The default of 16 is low for this mode.
+Keep the folder `events` for this log only.
 
-The [append API](append-api.md) works as in every mode. The rest of this page is what the shared log adds.
+## Send events
 
-## Send a batch
-
-A batch commits all of its records or none. All of them go to one key.
+Send one, or several at once. This adds two lines to the log `build/42`:
 
 ```sh
 url=http://127.0.0.1:8787
 curl "$url/v1/batches/build/42" -H 'Content-Type: application/json' -d '{"records":[
-  {"id":"event-1","offset":0,"body":"compiling\n"},
-  {"id":"event-2","offset":10,"body":"linking\n"}]}'
+  {"id":"event-1","body":"compiling\n"},
+  {"id":"event-2","body":"linking\n"}]}'
 ```
 
-- `id` is required and works like `Idempotency-Key`. `offset` is optional.
-- Use `body` for text or `body_b64` for binary data in base64.
-- A batch has up to 1,000 records and 1 MiB of data.
+Give each event its own `id`. All events in one request are saved together. If the connection drops, send the same request again, and each event still counts once.
 
-The reply is a list with a receipt for each record. After a lost reply, send the same batch again.
+You can send up to 1,000 events or 1 MB at a time. For images and other binary data, use `body_b64` in place of `body`, with the data in base64.
 
-## Follow an object
+## Watch live
 
 ```sh
 curl -N "$url/v1/tail/build/42?offset=0"
 ```
 
-This stays open and sends new bytes as [server-sent events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events):
+This stays open and shows each new part as it arrives:
 
 ```text
 id: 18
 data: Y29tcGlsaW5nCmxpbmtpbmcK
 ```
 
-`data` is base64, and `id` is the position after it. Leave out `offset` to start at the end.
+`data` is your text in base64, a common way to send any kind of data as letters. `id` is your place in the log.
 
-- To continue after a break, send the last `id` as the header `Last-Event-ID`. Browsers do this by themselves.
-- An event can hold several records or part of one, so split the bytes yourself, for example at line ends.
-- The object must exist.
-- An event of the type `trimmed` means that you missed data that [retention](#keep-only-recent-records) has removed.
+- **From the start:** use `offset=0`. **Only new events:** leave out `offset`.
+- **After a break:** send the last `id` in the header `Last-Event-ID` to go on from there. Web browsers do this for you.
 
-## Send without waiting for each reply
+## Send a steady stream
 
-A session takes one batch per line and answers each in order. The service works on up to eight at once.
+Send many groups over one connection, one per line:
 
 ```sh
 curl -N "$url/v1/sessions/build/42" -H 'Content-Type: application/x-ndjson' --data-binary @- <<'EOF'
-{"records":[{"id":"event-3","offset":18,"body":"testing\n"}]}
-{"records":[{"id":"event-4","offset":26,"body":"done\n"}]}
+{"records":[{"id":"event-3","body":"testing\n"}]}
+{"records":[{"id":"event-4","body":"done\n"}]}
 EOF
 ```
 
-Check every reply line. The session itself returns status 200 even if one of its batches fails, and later batches can still succeed. Give each record an `offset` if it depends on the ones before.
+You get one reply per line, in the same order. Each says whether its group was saved.
 
-## Keep only recent records
+## Keep only the newest
+
+To keep the last 100,000 events of each log and delete older ones, choose that when you create a new folder:
 
 ```sh
-target/release/append-proxy --shared-wal --wal-retain-records 100000 \
-  --bucket "$APPEND_S3_BUCKET" --prefix recent-v1
+target/release/append-proxy --shared-wal --prefix recent --wal-retain-records 100000
 ```
 
-This keeps the last 100,000 records of each key and deletes older ones. You can only choose it for a new prefix, and every append must then send its offset. Offsets keep counting from the first record ever written.
+In this kind of log, each event also carries its position as `offset`, for example `{"id":"event-1","offset":0,"body":"compiling\n"}`.
 
-## Tune it
+## Adjust the speed
 
-| Option | Default | Change it to |
-| --- | ---: | --- |
-| `--wal-flush-ms` | 5 | Wait longer and make fewer uploads, or 0 to send at once |
-| `--wal-shards` | 1 | Spread keys over up to 32 logs that commit in parallel. Fixed for a prefix |
-| `--wal-commit-bytes` | 1 MiB | Lower it to upload less, at the price of slower large groups |
+`--wal-flush-ms` sets how long the proxy collects events before it saves them. The normal value is 5 thousandths of a second. A higher number means fewer uploads. A lower one means a faster reply.
 
-One process for each shard works best. More are safe, but they compete for each commit.
-
-The index of all records is in memory, so watch the memory use of large prefixes. The [reference](../docs/shared-wal.md) has the protocol, all limits and compaction.
+Engineers find every option in the [technical reference](../docs/shared-wal.md).

@@ -1,14 +1,14 @@
 ---
 title: Get started
-description: Build S3 Append Proxy, append to an object, and connect it to your own bucket.
+description: Install S3 Append Proxy, add to your first file, and connect your cloud storage.
 ---
 # Get started
 
-This takes a few minutes and ends with an append in your own bucket.
+In a few minutes you will add to a file, read it back, and connect your own cloud storage. You need a Mac or Linux computer and its terminal.
 
-## Build
+## 1. Install
 
-You need Git, a C compiler and Rust from [rustup](https://rustup.rs). The repository pins its Rust version, and rustup installs it for you.
+Install [Git](https://git-scm.com/downloads) and [Rust](https://rustup.rs). Then paste this into your terminal. It downloads the program and builds it.
 
 ```sh
 git clone https://github.com/s1liconcow/s3-append-proxy
@@ -16,68 +16,78 @@ cd s3-append-proxy
 cargo build --release --locked -p append-proxy
 ```
 
-## Append in memory
-
-Start the service without a bucket. Everything is lost when it stops, so this is only for trying it out.
+## 2. Start it
 
 ```sh
-target/release/append-proxy --memory --listen 127.0.0.1:8787
+target/release/append-proxy --memory
 ```
 
-In a second terminal, append twice and read the object:
+It is now running and waiting for requests. `--memory` is for practice: everything is gone when you stop it. Leave this window open.
+
+## 3. Add to a file
+
+Open a second terminal window and paste:
 
 ```sh
 url=http://127.0.0.1:8787/v1/objects/logs/example
-curl $url -H 'Idempotency-Key: record-1' -H 'Append-Offset: 0' --data-binary 'hello '
-curl $url -H 'Idempotency-Key: record-2' -H 'Append-Offset: 6' --data-binary 'world'
+curl $url -H 'Idempotency-Key: record-1' --data-binary 'hello '
+curl $url -H 'Idempotency-Key: record-2' --data-binary 'world'
 curl $url
 ```
 
-The last command prints `hello world`. Each append returns a receipt that says where its bytes are:
+The last line shows the file: `hello world`.
+
+Each time you added something, you got a receipt:
 
 ```json
 {"receipt":{"request_id":"record-2","offset":6,"length":5,"total_length":11,"generation":2},"replayed":false}
 ```
 
-## Retry safely
+It says that your text starts after 6 characters, is 5 long, and that the file is now 11 long.
 
-Run the second append again. The object does not change, and the reply is the same receipt with `"replayed":true`.
+## 4. Send it twice
 
-That is what `Idempotency-Key` is for. When a connection breaks, you cannot know if the append happened. Send the same request again and it takes effect exactly once.
+Run the `world` line again, then read the file. It still says `hello world`.
 
-`Append-Offset` is optional. It makes the append succeed only if the object has exactly that length, so two writers cannot both write the "next" record. Leave it out if order between writers does not matter.
+`record-2` is the name of that addition. The proxy has seen it, so it gives you the same receipt and adds nothing. When a connection drops, you can always send again.
 
-## Use a bucket
+## 5. Connect your cloud storage
 
-Stop the service. Set the bucket and your credentials, then check that the bucket supports what the proxy needs:
-
-```sh
-export APPEND_S3_BUCKET=my-bucket AWS_REGION=us-west-2
-export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
-target/release/append-proxy --prefix append-demo --prepare
-```
-
-`--prepare` tests conditional writes, then exits without a message if they work. Now start the service with the same prefix:
+Press Ctrl-C in the first window to stop the program. Then fill in your own bucket, region and keys. You find them in your cloud account.
 
 ```sh
-target/release/append-proxy --prefix append-demo
+export APPEND_S3_BUCKET=my-bucket
+export AWS_REGION=us-west-2
+export AWS_ACCESS_KEY_ID=...
+export AWS_SECRET_ACCESS_KEY=...
 ```
 
-The commands from before work without change. Each append is now in the bucket before you get its receipt.
+Check the connection. No message means that everything works.
 
-For other providers, add one setting:
+```sh
+target/release/append-proxy --prefix my-files --prepare
+```
 
-| Provider | Setting |
+Start the program:
+
+```sh
+target/release/append-proxy --prefix my-files
+```
+
+Repeat step 3. Your file is now in your cloud storage. `my-files` is the folder in your bucket that belongs to the proxy. Use it only through the proxy.
+
+### Other storage companies
+
+Set the same values, plus the address of the company:
+
+| Storage | What to add |
 | --- | --- |
-| Cloudflare R2 | `APPEND_S3_ENDPOINT=https://ACCOUNT.r2.cloudflarestorage.com` and `AWS_REGION=auto` |
-| Another S3-compatible store | `APPEND_S3_ENDPOINT=https://...` |
-| A local test server over HTTP | `APPEND_S3_ENDPOINT=http://127.0.0.1:9000` and the option `--allow-http` |
-| Google Cloud Storage | `APPEND_S3_BUCKET=gs://my-bucket`, with Google credentials |
+| Cloudflare R2 | `export APPEND_S3_ENDPOINT=https://ACCOUNT.r2.cloudflarestorage.com` and `export AWS_REGION=auto` |
+| Google Cloud | `export APPEND_S3_BUCKET=gs://my-bucket` |
+| Others that work like S3 | `export APPEND_S3_ENDPOINT=https://...` |
 
-> **Give the proxy a prefix of its own.** It stores an object as a small index and many immutable segments, so the bucket does not contain a plain file named `logs/example`. Read objects through the proxy, and keep other programs and lifecycle rules away from the prefix.
+## What next?
 
-## Next steps
-
-- [Choose a storage mode](storage-modes.md). Direct writes to a bucket are the simplest and not the fastest.
-- [Append API](append-api.md) has all requests, replies and errors.
-- Connect a [filesystem](filesystem.md), [Redis](redis.md) or [Kafka](kafka.md).
+- [Choose where your data is saved](storage-modes.md)
+- [Share a folder](filesystem.md), [run Redis](redis.md) or [see everything you can run](index.md)
+- [Put it online](deploy.md)

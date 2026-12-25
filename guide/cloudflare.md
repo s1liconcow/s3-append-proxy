@@ -1,48 +1,59 @@
 ---
-title: Cloudflare Workers
-description: Run the append API or an S3 gateway as a Cloudflare Worker with R2, without servers.
+title: Cloudflare
+description: Run S3 Append Proxy on Cloudflare with no servers to look after.
 ---
-# Cloudflare Workers
+# Cloudflare
 
-Two Workers run on Cloudflare with an R2 bucket and no servers. One has the append API, the other an S3 gateway.
+Run the proxy on Cloudflare's network. There are no machines to look after, and your files are kept in Cloudflare R2, its cloud storage.
 
-## Append API
+You need a Cloudflare account, [Rust](https://rustup.rs), [Node.js](https://nodejs.org) and `openssl`.
 
-You need Rust, Node.js and `openssl`. The script creates the bucket and the token, and deploys the Worker:
+## Add to files
+
+### Set it up
+
+In the `s3-append-proxy` folder from [Get started](getting-started.md):
 
 ```sh
-deploy/cloudflare/deploy.sh my-append-log
+deploy/cloudflare/deploy.sh my-files
 ```
 
-Requests are the same as in the [append API](append-api.md):
+The script asks you to sign in, creates your storage and a token, and shows you the address. The token is in `deploy/cloudflare/my-files.env`.
+
+### Use it
+
+Fill in your address and token:
 
 ```sh
-curl "$URL/v1/objects/logs/example" -H "Authorization: Bearer $APPEND_BEARER_TOKEN" \
-  -H 'Idempotency-Key: record-1' -H 'Append-Offset: 0' --data-binary 'hello '
+URL=https://... TOKEN=...
+curl "$URL/v1/objects/logs/example" -H "Authorization: Bearer $TOKEN" \
+  -H 'Idempotency-Key: record-1' --data-binary 'hello '
+curl "$URL/v1/objects/logs/example" -H "Authorization: Bearer $TOKEN"
 ```
 
-Each object has a Durable Object that confirms an append once it is in its own storage. The data moves to R2 in batches about a second later. In a live test, one stream of 4 KiB appends had a median of 61 ms, against 296 ms for creating an R2 object. Some runs stalled for several seconds, and the [full results](../docs/cloudflare-r2.md#live-results) include them.
+It works as described in [Your own app](append-api.md). One addition can be up to 1 MB, and a file takes 4,096 of them.
 
-What differs from the server:
+In our test, a typical addition took 61 thousandths of a second. Uploading a new file took 296.
 
-- An append can have 1 MiB, an object 4,096 appends, and 32 MiB can wait for R2.
-- `POST /v1/batches/{key}` takes up to 32 records. The body is their bytes one after another, and the header `Append-Records` lists their IDs and lengths.
-- In such a batch each record succeeds or fails on its own, unlike in the [shared log](shared-log.md#send-a-batch).
-- There are no sessions or live tails.
+### Add several at once
+
+Send up to 32 additions together. List the name and length of each, and put their contents one after the other:
 
 ```sh
-curl "$URL/v1/batches/build-log" -H "Authorization: Bearer $APPEND_BEARER_TOKEN" \
-  -H 'Append-Records: [{"id":"part-1","length":3,"offset":"0"},{"id":"part-2","length":2,"offset":"3"}]' \
+curl "$URL/v1/batches/build-log" -H "Authorization: Bearer $TOKEN" \
+  -H 'Append-Records: [{"id":"part-1","length":3},{"id":"part-2","length":2}]' \
   --data-binary 'abcde'
 ```
 
-[Design and measurements](../docs/cloudflare-r2.md)
+The reply has one result for each.
 
-## S3 gateway
+## Faster S3 on Cloudflare
 
-This Worker offers one R2 bucket through the S3 API. It caches reads and can confirm uploads of up to 1 MiB before they are in R2.
+A second setup gives you the S3 way of storing files, with quick repeated reads and uploads.
 
-Set the names and the access key ID in [`cloudflare/native/config.ts`](../cloudflare/native/config.ts), create the bucket, and put `S3_SECRET_ACCESS_KEY` in the file `.env.native-deploy`. Then deploy:
+1. Choose names in [`cloudflare/native/config.ts`](../cloudflare/native/config.ts) and create an R2 bucket with the name you chose.
+2. Put a password for your apps in the file `cloudflare/.env.native-deploy`, as `S3_SECRET_ACCESS_KEY=...`.
+3. Set it up:
 
 ```sh
 cd cloudflare
@@ -51,6 +62,6 @@ npm run build:native
 npm run deploy:native -- --secrets-file .env.native-deploy
 ```
 
-It supports `PUT`, `GET`, `HEAD`, `DELETE`, single ranges and listings with signed headers. For multipart uploads or presigned links, use the [server version](s3-gateway.md).
+Then connect your apps as in [Faster S3](s3-gateway.md#3-connect-your-apps).
 
-[Behavior and timings](../docs/cloudflare-native.md)
+Engineers find every detail in the technical reference for [adding to files](../docs/cloudflare-r2.md) and [S3](../docs/cloudflare-native.md).

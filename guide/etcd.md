@@ -1,23 +1,38 @@
 ---
 title: etcd
-description: Run etcd 3.7.4 with its Raft log stored through S3 Append Proxy.
+description: Run etcd with its data stored through S3 Append Proxy.
 ---
 # etcd
 
-`append-etcd` is etcd 3.7.4 with its log and snapshots in the append service. Use the etcd clients you have. A member can come back on another machine with nothing but its name.
+etcd is a small, very reliable store for settings. Kubernetes and many other systems use it to remember what should be running. This is the real etcd 3.7 with its data kept in the append service. Your existing etcd tools work with it.
 
-## Start
+## 1. Build it
 
-You need Go 1.26.11, curl, sha256sum, tar and GNU patch, and a running append service.
+You need Linux with [Go](https://go.dev/dl/) 1.26.11, curl and patch. In the `s3-append-proxy` folder from [Get started](getting-started.md):
 
 ```sh
 etcd/build
-target/release/append-proxy --ssd-dir .local/etcd-ssd &
+export PATH="$(etcd/fetch):$PATH"
+```
+
+## 2. Start it
+
+Start the append service, then etcd in a second terminal:
+
+```sh
+target/release/append-proxy --ssd-dir .local/etcd
+```
+
+```sh
 target/release/append-etcd --endpoint http://127.0.0.1:8787 --allow-http \
   --journal member-a --create
 ```
 
-`etcd/fetch` downloads the matching client tools and prints their directory:
+`member-a` is the name of this server. `--create` is for the first start. Leave it out from then on.
+
+## 3. Use it
+
+In a third terminal:
 
 ```sh
 export PATH="$(etcd/fetch):$PATH"
@@ -25,35 +40,23 @@ etcdctl put /example/message hello
 etcdctl get /example/message
 ```
 
-Clients connect to `127.0.0.1:2379`. Stop the server with Ctrl-C. Start it again with the same journal name and without `--create` to recover the member.
+## Move it to another machine
 
-For production, use an append service with [three voters](storage-modes.md#replicated-ssd). Point the gateway at a load balancer in front of them so that it keeps working when one fails.
+Stop etcd on the old machine. Start it on the new one with the same `--journal` name and the same append service, without `--create`. It rebuilds itself. Run one server per name.
 
-## Configure
+## Change the settings
 
-Put etcd's own options after `--`, or name a `--config-file` there. TLS, users, quotas and advertised addresses work as usual.
+etcd's own settings go after a lone `--`. This lets other computers connect over an encrypted connection:
 
 ```sh
-target/release/append-etcd --endpoint https://append.example.com --journal node1 -- \
-  --name node1 --listen-client-urls https://node1:2379 --advertise-client-urls https://node1:2379 \
+export APPEND_BEARER_TOKEN=TOKEN
+target/release/append-etcd --endpoint https://ADDRESS --journal member-a -- \
+  --listen-client-urls https://0.0.0.0:2379 --advertise-client-urls https://my-server:2379 \
   --cert-file server.crt --key-file server.key
 ```
 
-- Set `APPEND_BEARER_TOKEN` if the append service needs a token.
-- `--cache-dir` chooses where the working files go. They are rebuilt at each start.
-- The gateway sets the data and WAL directories itself.
+To keep etcd available while a machine restarts, [run three servers](../etcd/README.md#membership-and-configuration), each with its own name.
 
-## One member or several
+etcd keeps its full history. Give it room with `--local-state-bytes 1073741824` on the append service, which is 1 GB.
 
-One member is enough to keep the data safe, because the storage is replicated below it. Requests fail while it restarts.
-
-Run three members if etcd must stay available. Each has its own journal name and the same `--initial-cluster` list. The [reference](../etcd/README.md#membership-and-configuration) has a complete example with certificates.
-
-Never run two processes with the same journal. If it happens, the older one fails its next write and stops.
-
-## Limits
-
-- **History is not removed yet.** etcd's compaction works for clients, but the old log stays in the append service. It uses space and makes restarts slower over time.
-- Give the append service enough local space, with `--local-state-bytes`, for that history.
-
-All 52 methods of the etcd services were compared with a stock server. [Tests and recovery model](../etcd/README.md)
+Engineers find every detail in the [technical reference](../etcd/README.md).

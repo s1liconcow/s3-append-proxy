@@ -1,27 +1,24 @@
 ---
-title: Choose a storage mode
-description: Compare memory, SSD, replicated SSD, direct S3 and shared log storage for S3 Append Proxy.
+title: Choose where data is saved
+description: Pick between memory, one machine, three machines and cloud storage.
 ---
-# Choose a storage mode
+# Choose where data is saved
 
-The mode decides where your data is when the service confirms a write. Requests, receipts and offsets work the same in every mode, so you can develop in one and run in another.
+When you save something, the proxy replies “saved”. You decide what that means: on a disk, on several disks, or in your cloud storage. The closer the place, the faster the reply.
 
-| Mode | A write is confirmed when it is | If the process crashes | If a machine is lost |
-| --- | --- | --- | --- |
-| [Memory](#memory) | In memory | What is not in the bucket is lost | The same |
-| [One SSD](#one-ssd) | Synced to one disk | Nothing is lost | What is not in the bucket is lost |
-| [Replicated SSD](#replicated-ssd) | Synced to most of the disks | Nothing is lost | Nothing is lost, and the other two keep serving |
-| [Direct S3](#direct-s3) | In the bucket | Nothing is lost | Nothing is lost |
-| [Shared log on S3](#shared-log-on-s3) | In the bucket | Nothing is lost | Nothing is lost |
+## Which one is for me?
 
-## Which one should I use?
+| You want | Choose |
+| --- | --- |
+| To try things out | [Memory](#memory) |
+| Fast replies from one machine | [One machine](#one-machine) |
+| To keep going when a machine breaks | [Three machines](#three-machines) |
+| The simplest setup with real data | [Cloud storage](#cloud-storage) |
+| To save lots of small changes | [Cloud storage, grouped](#cloud-storage-grouped) |
 
-- **Trying it out or running tests:** memory.
-- **Many independent small writes, straight to the bucket:** shared log on S3.
-- **A few objects, larger writes, or the least to operate:** direct S3.
-- **Low latency on one machine:** one SSD with a bucket. A lost disk can lose the last few seconds or more, depending on how far the upload has come.
-- **Low latency and no lost writes:** replicated SSD with three voters.
-- **On Cloudflare without servers:** the [Worker](cloudflare.md) keeps writes in a Durable Object until they are in R2.
+Your programs work the same way with each. Pick one before you store real data, because each keeps its own storage.
+
+The commands below use the bucket and keys from [Get started](getting-started.md#5-connect-your-cloud-storage). `--prefix` names the folder in the bucket. Use a new name for each setup.
 
 ## Memory
 
@@ -29,66 +26,61 @@ The mode decides where your data is when the service confirms a write. Requests,
 target/release/append-proxy --memory
 ```
 
-With `--bucket`, appends are also uploaded in the background, and a restart reads them back from there. Without it, nothing outlives the process.
+For practice and tests. Data is gone when you stop the program.
 
-## One SSD
+## One machine
 
 ```sh
-target/release/append-proxy --ssd-dir .local/append-ssd --bucket "$APPEND_S3_BUCKET" --prefix ssd-v1
+target/release/append-proxy --ssd-dir .local/data --prefix one-machine
 ```
 
-Writes are confirmed once they are synced to disk, and then upload in order in the background. Up to 64 appends to one object share an upload. The bucket is optional.
+Each change is saved on this machine's disk, and then copied to the cloud in the background. Data stays through restarts and power cuts. Keep the folder `.local/data`: it holds the newest changes until they are in the cloud.
 
-Keep the directory. It holds what has not been uploaded and the receipts of earlier appends. Start a new directory with a fresh prefix.
+## Three machines
 
-`--local-state-bytes`, 64 MiB for each shard by default, limits how much can wait. If the bucket falls behind and the space is full, appends fail with status 507 until there is room.
+Each change is saved on at least two of three disks before you get the reply. If one machine breaks, the other two carry on with everything.
 
-## Replicated SSD
-
-Three voters each keep the data on their own disk. A write is confirmed when two have it. If one machine fails, the other two continue.
-
-This starts all three on one machine for development. Run each `append-proxy` in its own terminal, with the variables set in each:
+To try it on one computer, open three terminals. Paste this into each:
 
 ```sh
-export APPEND_S3_BUCKET=my-bucket APPEND_PREFIX=raft-v1 APPEND_RAFT_TOKEN=change-me
+export APPEND_PREFIX=three-machines APPEND_RAFT_TOKEN=choose-a-password
 peers=1=http://127.0.0.1:8787,2=http://127.0.0.1:8788,3=http://127.0.0.1:8789
+```
 
+Then start one in each:
+
+```sh
 target/release/append-proxy --ssd-dir .local/voter-1 --node-id 1 --raft-peers "$peers" --listen 127.0.0.1:8787
+```
+
+```sh
 target/release/append-proxy --ssd-dir .local/voter-2 --node-id 2 --raft-peers "$peers" --listen 127.0.0.1:8788
+```
+
+```sh
 target/release/append-proxy --ssd-dir .local/voter-3 --node-id 3 --raft-peers "$peers" --listen 127.0.0.1:8789
 ```
 
-Send requests to any of them. It passes them on to the right one.
+Send your requests to any of the three. For real machines, the [cloud setups](deploy.md) do all of this for you.
 
-- **The set of voters is fixed.** You cannot add, remove or replace one later. A voter must come back with its own disk. To change the set, start a new cluster and copy the objects.
-- Between machines, voters need HTTPS. The [deployment configurations](deploy.md) set that up.
-- Use the same token, peer list, shard count, bucket, prefix and limits on all voters.
-- Run the same command with `--prepare` before each start. It stops a voter that has the wrong disk.
+Each machine always keeps its own number and its own disk. Decide on three machines at the start, because the group stays the same for its whole life.
 
-## Direct S3
+## Cloud storage
 
 ```sh
-target/release/append-proxy --bucket "$APPEND_S3_BUCKET" --prefix direct-v1
+target/release/append-proxy --prefix cloud
 ```
 
-There is no state on the machine. Any number of proxies can use the same bucket and prefix, and the bucket settles which of two competing appends comes first.
+Each change is in your cloud storage before you get the reply. There is nothing to look after on the machine. Start more copies of the program whenever you want. They all work with the same data.
 
-An append usually takes one read and two writes to the bucket, so expect the latency of the bucket. Appends to one object take turns. Appends to different objects do not wait for each other.
-
-## Shared log on S3
+## Cloud storage, grouped
 
 ```sh
-target/release/append-proxy --shared-wal --bucket "$APPEND_S3_BUCKET" --prefix events-v1 --max-inflight 128
+target/release/append-proxy --shared-wal --prefix grouped --max-inflight 128
 ```
 
-Writes that arrive within 5 milliseconds share one write to the bucket, even if they are for different objects. With 32 writers of 64-byte records, that made [5.5 times the throughput with 97% fewer uploads](../docs/s2-benchmark.md) than direct S3 in a local test.
+The proxy collects changes for 5 thousandths of a second and saves them together. In our test, that saved 5.5 times as many changes per second with 97% fewer uploads.
 
-This mode also adds [batches, pipelined sessions and live tails](shared-log.md).
+It also lets you [watch new data arrive live](shared-log.md).
 
-## Before you choose
-
-- **A prefix belongs to one format.** Direct S3 and the shared log store data differently, and nothing converts one to the other. Use a new prefix for a new format.
-- **Objects are limited to 4,096 appends** in every mode but the bucket-only shared log. Raise that with `--max-entries`, up to 100,000. The systems built on the service, such as Redis and the filesystem, move to new objects by themselves.
-- Every mode with a bucket needs [conditional writes and strongly consistent reads](../docs/s3-semantics.md#backend-requirements-and-primary-sources).
-
-More detail: [local and replicated tiers](../docs/local-tier.md), [direct S3](../docs/s3-semantics.md) and [shared log](../docs/shared-wal.md).
+Engineers find the details in the [technical reference](../docs/local-tier.md).

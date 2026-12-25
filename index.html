@@ -2,7 +2,7 @@
 layout: null
 home: true
 title: S3 Append Proxy
-description: Add a safe, ordered append to S3 and run a shared filesystem, Redis, Kafka, etcd, SQL and disks on a bucket.
+description: Add to files in cloud storage, and run shared folders, databases and message streams on the storage you already have.
 ---
 <!doctype html>
 <html lang="en">
@@ -11,24 +11,24 @@ description: Add a safe, ordered append to S3 and run a shared filesystem, Redis
 {% include header.html %}
 <main id="content" class="home">
   <section class="hero">
-    <h1>Object storage<br>that can append</h1>
+    <h1>Cloud storage<br>you can add to</h1>
     <div class="hero-copy">
-      <p>S3 Append Proxy adds an ordered append to S3 and compatible stores, one that is safe to retry. A shared filesystem, Redis, Kafka, etcd, SQL and disks all run on that one operation, with your bucket as the storage.</p>
+      <p>To add one line to a file in ordinary cloud storage, you upload the whole file again. S3 Append Proxy adds just the line. That one ability lets you run shared folders, databases and message streams on storage you already have.</p>
       <div class="go">
         <a class="btn" href="guide/getting-started.html">Get started</a>
-        <a class="btn alt" href="guide/">Read the docs</a>
+        <a class="btn alt" href="guide/how-it-works.html">See how it works</a>
       </div>
     </div>
-    <div class="tapes" id="tapes" role="group" aria-label="Example logs. Select a command to append a record.">
-      <p class="bucket"><strong>Your bucket</strong> <span>Each interface keeps its own log. Select a command to append to it.</span></p>
+    <div class="tapes" id="tapes" role="group" aria-label="Examples of things being added to storage. Select one to add to it.">
+      <p class="bucket"><strong>Your cloud storage</strong> <span>Every change is added to the end. Select a row to add one.</span></p>
     </div>
   </section>
 
   <section id="interfaces">
-    <h2>Use the interface your software already has</h2>
-    <p class="lead">Start one append service, then connect with any of these. Each guide has the setup, the guarantees and the limits.</p>
+    <h2>What do you want to run?</h2>
+    <p class="lead">Pick one to see what it does and the commands that start it.</p>
     <div class="pick">
-      <div role="tablist" aria-label="Interfaces" aria-orientation="vertical">
+      <div role="tablist" aria-label="Things you can run" aria-orientation="vertical">
         {% for i in site.data.interfaces %}<button type="button" role="tab" id="tab-{{ i.id }}" aria-controls="panel-{{ i.id }}" aria-selected="{% if forloop.first %}true{% else %}false{% endif %}">{{ i.name }}</button>
         {% endfor %}
       </div>
@@ -37,9 +37,9 @@ description: Add a safe, ordered append to S3 and run a shared filesystem, Redis
         <div class="panel" role="tabpanel" id="panel-{{ i.id }}" aria-labelledby="tab-{{ i.id }}">
           <h3>{{ i.name }}</h3>
           <p>{{ i.what }}</p>
-          {% if i.lang == "python" %}{% highlight python %}{{ i.code }}{% endhighlight %}{% else %}{% highlight sh %}{{ i.code }}{% endhighlight %}{% endif %}
           <ul>{% for p in i.points %}<li>{{ p }}</li>{% endfor %}</ul>
-          <a class="next" href="guide/{{ i.guide }}.html">Read the {{ i.name }} guide</a>
+          {% if i.lang == "python" %}{% highlight python %}{{ i.code }}{% endhighlight %}{% else %}{% highlight sh %}{{ i.code }}{% endhighlight %}{% endif %}
+          <a class="next" href="guide/{{ i.guide }}.html">Set it up step by step</a>
         </div>
         {% endfor %}
       </div>
@@ -47,43 +47,43 @@ description: Add a safe, ordered append to S3 and run a shared filesystem, Redis
   </section>
 
   <section class="modes" id="modes">
-    <h2>Choose when a write counts as saved</h2>
-    <p class="lead">The append API is the same in every mode. What changes is where your data is when the reply arrives, and so how fast the reply is and what it survives. The filled step is the one that sends it.</p>
+    <h2>You choose where your data is saved</h2>
+    <p class="lead">Every time you save something, you get a “saved” reply. The green step shows where your data is at that moment. You pick one when you first start.</p>
     <div class="mode">
-      <div><h3>Memory</h3><code>--memory</code></div>
-      <div class="path"><span>Client</span><span class="ack">Memory</span><span class="later">Bucket, later</span></div>
-      <p>For development and tests. A restart loses whatever has not reached the bucket, and everything if there is no bucket.</p>
+      <div><h3>In memory</h3></div>
+      <div class="path"><span>You</span><span class="ack">Memory</span></div>
+      <p>For trying things out. Starts in a second and leaves nothing behind.</p>
     </div>
     <div class="mode">
-      <div><h3>One SSD</h3><code>--ssd-dir</code></div>
-      <div class="path"><span>Client</span><span class="ack">Synced to disk</span><span class="later">Bucket, later</span></div>
-      <p>Fast replies from one machine. Survives a crash or restart. Losing the disk loses what has not reached the bucket.</p>
+      <div><h3>On one machine</h3></div>
+      <div class="path"><span>You</span><span class="ack">Disk</span><span class="later">Then the cloud</span></div>
+      <p>Fast replies. Your data is on disk first, then copied to the cloud in the background.</p>
     </div>
     <div class="mode">
-      <div><h3>Three SSDs</h3><code>--ssd-dir --raft-peers</code></div>
-      <div class="path"><span>Client</span><span>Leader</span><span class="ack">Two of three disks</span><span class="later">Bucket, later</span></div>
-      <p>Keeps working when one machine is lost, with nothing lost that was acknowledged.</p>
+      <div><h3>On three machines</h3></div>
+      <div class="path"><span>You</span><span class="ack">Two of three disks</span><span class="later">Then the cloud</span></div>
+      <p>Built to keep going. If one machine fails, the other two carry on with all your data.</p>
     </div>
     <div class="mode">
-      <div><h3>Direct to S3</h3><code>--bucket</code></div>
-      <div class="path"><span>Client</span><span>Upload bytes</span><span class="ack">Commit in the bucket</span></div>
-      <p>No state on the machine. Any number of proxies can share a bucket. Each append waits for the bucket.</p>
+      <div><h3>In the cloud</h3></div>
+      <div class="path"><span>You</span><span class="ack">Cloud storage</span></div>
+      <p>The simplest to run. Every change is in your cloud storage before you get the reply.</p>
     </div>
     <div class="mode">
-      <div><h3>Shared log on S3</h3><code>--bucket --shared-wal</code></div>
-      <div class="path"><span>Many clients</span><span>Group for 5 ms</span><span class="ack">One commit in the bucket</span></div>
-      <p>The same durability with far fewer requests when many small writes arrive together.</p>
+      <div><h3>In the cloud, grouped</h3></div>
+      <div class="path"><span>Many writers</span><span>Grouped</span><span class="ack">Cloud storage</span></div>
+      <p>For lots of small changes. Saves many of them in one trip.</p>
     </div>
-    <p style="margin-top:28px"><a class="next" href="guide/storage-modes.html">Compare the storage modes</a></p>
+    <p style="margin-top:28px"><a class="next" href="guide/storage-modes.html">Help me choose</a></p>
   </section>
 
   <section>
     <div class="duo">
       <div>
-        <h2>Try it in memory</h2>
-        <p>You need Git and <a href="https://rustup.rs">Rust from rustup</a>. This builds the service and starts it without a bucket.</p>
-        <p>Then append twice and read the object back. Send the second request again and you get the same receipt, not a second “world”.</p>
-        <p><a class="next" href="guide/getting-started.html">Continue with a real bucket</a></p>
+        <h2>Try it on your computer</h2>
+        <p>Install Git and <a href="https://rustup.rs">Rust</a>, then paste the first block into a terminal. It downloads the program, builds it and starts it.</p>
+        <p>Paste the second block into another terminal. It adds “hello ” and then “world” to a file and shows you the result.</p>
+        <p><a class="next" href="guide/getting-started.html">Continue step by step</a></p>
       </div>
       <div>
 {% highlight sh %}git clone {{ site.repo_url }}
@@ -91,63 +91,46 @@ cd s3-append-proxy
 cargo build --release --locked -p append-proxy
 target/release/append-proxy --memory{% endhighlight %}
 {% highlight sh %}url=http://127.0.0.1:8787/v1/objects/logs/example
-curl $url -H 'Idempotency-Key: record-1' --data-binary 'hello '
-curl $url -H 'Idempotency-Key: record-2' --data-binary 'world'
+curl $url -H 'Idempotency-Key: 1' --data-binary 'hello '
+curl $url -H 'Idempotency-Key: 2' --data-binary 'world'
 curl $url{% endhighlight %}
       </div>
     </div>
   </section>
 
   <section class="proof">
-    <h2>Checked against the real thing</h2>
-    <p class="lead">The Redis, Kafka and etcd servers are compared live with unmodified releases. A fault-injecting test tool drops replies, kills processes and replays every run.</p>
+    <h2>Faster, and it works with what you have</h2>
     <div class="figures">
-      <div><strong>225 / 241</strong><p>Redis commands ran with matching replies. <a href="redis/#compatibility">Compatibility</a></p></div>
-      <div><strong>77 / 77</strong><p>Kafka broker APIs offer the same versions as a stock broker. <a href="kafka/#compatibility-and-performance">Compatibility</a></p></div>
-      <div><strong>52 / 52</strong><p>etcd service methods exercised beside stock etcd. <a href="etcd/#compatibility-and-verification">Compatibility</a></p></div>
-      <div><strong>96.7%</strong><p>less metadata traffic for a log of 4,096 appends than with one flat manifest. <a href="docs/snapshot-benchmark.html">Benchmark</a></p></div>
+      <div><strong>5.5×</strong><p>more small changes saved per second when they are grouped</p></div>
+      <div><strong>97%</strong><p>fewer uploads to cloud storage for the same grouped changes</p></div>
+      <div><strong>225</strong><p>Redis commands give the same answers as the original</p></div>
+      <div><strong>77 of 77</strong><p>Kafka request types match the original server</p></div>
     </div>
     <div class="duo">
       <div>
-        <h3>Grouping raises throughput 5.5 times</h3>
+        <h3>Changes saved per second</h3>
         <div class="bars">
-          <span>Direct to S3</span><div><i style="width:11.4%"></i><b>115 records/s</b></div>
-          <span>Shared log</span><div><i class="us" style="width:62%"></i><b>626 records/s</b></div>
-          <span>S2 Lite 0.60.0</span><div><i style="width:58.5%"></i><b>591 records/s</b></div>
+          <span>One at a time</span><div><i style="width:11.4%"></i><b>115</b></div>
+          <span>Grouped</span><div><i class="us" style="width:62%"></i><b>626</b></div>
         </div>
-        <p>32 writers of 64-byte records, every reply waiting for a local S3 server. S2 Lite was faster with 4 KiB records and with batches. <a href="docs/s2-benchmark.html">All workloads and the method</a></p>
+        <p>32 programs saving small records at the same time. <a href="docs/s2-benchmark.html">Test details</a></p>
       </div>
       <div>
-        <h3>An append on Cloudflare beats an upload</h3>
+        <h3>Time to save on Cloudflare</h3>
         <div class="bars">
-          <span>Append</span><div><i class="us" style="width:12.8%"></i><b>61 ms</b></div>
-          <span>New R2 object</span><div><i style="width:62%"></i><b>296 ms</b></div>
+          <span>Add to a file</span><div><i class="us" style="width:12.8%"></i><b>61 ms</b></div>
+          <span>Upload a new file</span><div><i style="width:62%"></i><b>296 ms</b></div>
         </div>
-        <p>Median time to a reply for one stream of 4 KiB records. The append is confirmed by a Durable Object and reaches R2 a moment later. <a href="docs/cloudflare-r2.html#live-results">Latency spread and throughput</a></p>
+        <p>Typical time for a 4 KB record. <a href="docs/cloudflare-r2.html#live-results">Test details</a></p>
       </div>
     </div>
   </section>
 
   <section>
-    <div class="duo">
-      <div>
-        <h2>Deploy to your cloud</h2>
-        <p>Ready-made configurations create the machines, disks, private bucket, access rights, secrets and certificates.</p>
-        <ul>
-          <li><a href="deploy/#aws">AWS</a>, <a href="deploy/#google-cloud">Google Cloud</a> and <a href="deploy/#hetzner">Hetzner</a> with Terraform</li>
-          <li><a href="deploy/#flyio">Fly.io</a> and <a href="deploy/#cloudflare">Cloudflare</a> with a script</li>
-        </ul>
-        <p style="margin-top:16px"><a class="next" href="guide/deploy.html">Read the deployment guide</a></p>
-      </div>
-      <div>
-        <h2>Know before you rely on it</h2>
-        <ul>
-          <li>The Terraform and Fly.io configurations have been tested with mocks and on one machine, not yet in a real account.</li>
-          <li>Cloudflare R2 has been tested live. AWS S3 itself has no recorded test or benchmark yet.</li>
-          <li>The bucket must support conditional writes and strongly consistent reads. <code>append-proxy --prepare</code> checks the writes.</li>
-          <li>Each object holds 4,096 appends by default. <a href="guide/operate.html#limits">See all limits</a></li>
-        </ul>
-      </div>
+    <h2>Put it online</h2>
+    <p class="lead">Pick your cloud and run the setup commands. They create the machines, storage and passwords for you.</p>
+    <div class="clouds">
+      {% assign clouds = "AWS,Google Cloud,Hetzner,Fly.io,Cloudflare" | split: "," %}{% for c in clouds %}<a href="guide/deploy.html#{{ c | slugify: "ascii" | replace: "fly-io", "flyio" }}">{{ c }}</a>{% endfor %}
     </div>
   </section>
 </main>
@@ -155,12 +138,11 @@ curl $url{% endhighlight %}
 <script>
 {
   const logs = [
-    ["HTTP", "curl $url --data-binary 'hello '", ["GET /a 200", "login", "hello ", "world", "build ok", "{\"id\":7}"]],
-    ["Filesystem", "echo ready >> /mnt/team/status", ["mkdir src", "write 4 KiB", "rename a → b", "append status", "chmod", "create main.rs"]],
-    ["Redis", "SET cart:9 full", ["SET cart:9", "INCR hits", "RPUSH jobs", "ZADD top", "HSET user:4", "XADD events"]],
-    ["Kafka", "kafka-console-producer --topic events", ["events-0", "3 records", "events-1", "offsets", "24 records", "commit txn"]],
-    ["etcd", "etcdctl put /config/a on", ["put /config/a", "lease 60s", "txn", "put /leader", "delete /old", "compact"]],
-    ["SQL", "INSERT INTO products VALUES (…)", ["INSERT 1 row", "tree +2 keys", "UPDATE", "INSERT 3 rows", "CREATE TABLE", "tree +1 key"]],
+    ["Shared folder", "Save a file", ["report.pdf", "notes.txt", "photo.jpg", "New folder", "budget.xlsx", "Rename file"]],
+    ["Redis", "Add to a cart", ["Cart +1", "New session", "Page view", "Like", "Cart +2", "Sign in"]],
+    ["Kafka", "Send an event", ["Order placed", "Payment", "Shipped", "Click", "Delivered", "Sensor 21°"]],
+    ["Database", "Add a row", ["New customer", "Price change", "New product", "Address", "Stock −1", "Invoice"]],
+    ["Event log", "Write a line", ["Started", "User joined", "Saved", "Build done", "Backup done", "Hello"]],
   ];
   const tapes = document.getElementById("tapes");
   const bucket = tapes.lastElementChild;
@@ -171,7 +153,7 @@ curl $url{% endhighlight %}
     button.type = "button";
     const title = document.createElement("b");
     title.textContent = name;
-    const code = document.createElement("code");
+    const code = document.createElement("span");
     code.textContent = command;
     button.append(title, code);
     const log = document.createElement("div");

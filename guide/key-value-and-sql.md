@@ -1,16 +1,23 @@
 ---
-title: Key-value and SQL
-description: Use an ordered key-value tree and SQLite on S3 from Rust or Python, without a database server.
+title: Small database
+description: Give your Python or Rust program its own database, with no database server.
 ---
-# Key-value and SQL
+# Small database
 
-The Rust and Python clients keep a small database in one append log. It has an ordered key-value tree and SQLite tables, and both can change in one transaction. The database runs inside your program. There is no server besides the append service.
+Give your program a database without running a database server. The data lives in one file in the append service, and several programs can share it. Use it for product lists, settings, job lists and similar data.
 
-It suits catalogs, configuration, job state and other data of up to 64 MiB that several programs share.
+You can store things in two ways and use both together:
+
+- **By name**, like a dictionary: `A-100` is `Travel mug`.
+- **In tables**, with SQL, the common language of databases.
+
+Start the append service first, as in [Get started](getting-started.md).
 
 ## Python
 
-You need Python 3.10 or newer and Rust, and an append service on port 8787.
+### Install
+
+You need Python 3.10 or newer. In the `s3-append-proxy` folder:
 
 ```sh
 python3 -m venv .tools/python
@@ -18,7 +25,7 @@ python3 -m venv .tools/python
 python -m pip install './crates/s3-proxy-python[orm]'
 ```
 
-Keys and values in the tree are bytes. A transaction commits at the end of the `with` block, and an exception discards it.
+### Store by name
 
 ```python
 from s3_append_proxy import AppendClient, BTree
@@ -34,7 +41,9 @@ with tree.transaction() as entries:
     print(entries.scan(b"A-100", b"A-300", limit=10))
 ```
 
-For SQL, use SQLAlchemy. The table `shared_btree` shows the tree to SQL.
+`catalog` is the name of your database. Everything in a `with` block is saved together when the block ends. If your program fails inside the block, nothing changes.
+
+### Use SQL
 
 ```python
 from sqlalchemy import create_engine
@@ -47,7 +56,7 @@ with engine.begin() as db:
         "SELECT value, cents FROM shared_btree JOIN prices ON sku = key").all())
 ```
 
-[`client-demo.py`](../scripts/client-demo.py) does the same with mapped classes.
+`shared_btree` is what you stored by name, so SQL can combine it with your tables. This prints the travel mug with its price.
 
 ## Rust
 
@@ -68,24 +77,17 @@ tx.btree().insert(b"A-100", b"Travel mug")?;
 tx.commit().await?;
 ```
 
-Without the `database` feature, `client.btree("catalog")` gives you the tree alone.
+## When two programs save at once
 
-## Handle conflicts
+The first one wins. The other gets an error, and its changes are not saved, so nothing is overwritten.
 
-A transaction works on a stable snapshot. If someone else commits first, your commit fails and changes nothing. Start again and repeat the work with the new data.
+| Error | What to do |
+| --- | --- |
+| `ConflictError` | Do the same work again. It starts from the newest data |
+| `CommitUnknownError` | The connection dropped. Call `retry_commit()` to find out if it was saved |
 
-| Error | What happened | What to do |
-| --- | --- | --- |
-| `ConflictError`, or `Error::Conflict` in Rust | Another writer was first | Run the whole transaction again |
-| `CommitUnknownError`, or a commit in Rust that timed out | The reply was lost | Call `retry_commit()` on the same object to learn the outcome |
+## How much fits
 
-SQLAlchemy wraps these errors. The original is in `.orig`.
+One save can hold 1 MB of changes. SQL tables can hold 64 MB in total. A database takes 4,096 saves. Start the append service with `--max-entries 100000` for more.
 
-## Limits
-
-- A commit can hold 1 MiB of changes, and the SQL tables 64 MiB.
-- Opening a store reads its whole history. After that, only what is new is read.
-- Each commit is one append, so the default limit of 4,096 appends for each object applies. Raise it with `--max-entries` on the append service.
-- `PRAGMA`, savepoints and attached databases are restricted.
-
-The [client reference](../crates/s3-proxy-client/README.md) also covers the native S3 client.
+Engineers find every detail in the [technical reference](../crates/s3-proxy-client/README.md).

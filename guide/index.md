@@ -1,34 +1,31 @@
 ---
-title: Documentation
-description: Guides for every interface, storage mode and deployment of S3 Append Proxy.
+title: Guides
+description: Step-by-step guides for everything you can run with S3 Append Proxy.
 ---
-# Documentation
+# Guides
 
-S3 Append Proxy is a service that adds an append operation to S3 and compatible object stores. Programs use it directly over HTTP, or through one of the systems built on it: a filesystem, Redis, Kafka, etcd, an SQL store or a disk.
+S3 Append Proxy is a small program that sits between your software and your cloud storage. It lets you add to files that are already there. Shared folders, databases and message streams all run on top of it.
 
-A setup has two parts, and you choose each on its own:
+**New here?** Read [how it works](how-it-works.md) in two minutes, then [get started](getting-started.md).
 
-1. **[A storage mode](storage-modes.md)** decides where data is when a write is confirmed: in memory, on an SSD, on several SSDs, or in the bucket.
-2. **An interface** decides how your software connects. All interfaces work with the same append service.
-
-New here? [Get started](getting-started.md) takes you from a clone to an append in your own bucket.
-
-## Which interface do I need?
+## Choose what to run
 
 | You want to | Guide |
 | --- | --- |
-| Add bytes to an object from any language | [Append API](append-api.md) |
-| Write many small events, and follow them live | [Shared log and live tail](shared-log.md) |
-| Speed up software that already uses S3 | [S3 gateway](s3-gateway.md) |
-| Share files between hosts | [Shared filesystem](filesystem.md) |
-| Run Redis without managing its disk | [Redis](redis.md) |
-| Run Kafka with disposable brokers | [Kafka](kafka.md) |
-| Run etcd with its log on object storage | [etcd](etcd.md) |
-| Keep a small transactional store without a database server | [Key-value and SQL](key-value-and-sql.md) |
-| Attach a disk to a virtual machine | [Block disk](block-disk.md) |
+| Open the same folder on several computers | [Shared folder](filesystem.md) |
+| Store carts, sessions, counters or queues | [Redis](redis.md) |
+| Pass events between systems | [Kafka](kafka.md) |
+| Give a program its own database | [Small database](key-value-and-sql.md) |
+| Collect events and watch them live | [Live event log](shared-log.md) |
+| Speed up apps that already use S3 | [Faster S3](s3-gateway.md) |
+| Give a virtual machine a disk | [Virtual disk](block-disk.md) |
+| Store settings for Kubernetes and similar systems | [etcd](etcd.md) |
+| Add to files from your own code | [Your own app](append-api.md) |
 
-## Running it for real
+## Put it online
 
-[Deploy](deploy.md) covers AWS, Google Cloud, Hetzner, Fly.io and Cloudflare. [Operate](operate.md) covers security, limits, errors, cleanup and upgrades.
+1. [Choose where your data is saved](storage-modes.md).
+2. [Choose a cloud](deploy.md) and run the setup commands.
+3. [Keep it running](operate.md): passwords, settings, updates and fixes.
 
-The **Reference** section in the menu has the full detail behind each guide, such as commit protocols, every option and the test results. To see how an append commits step by step, try the [interactive explainer](../pages/).
+The **Technical reference** in the menu is for engineers who want every detail.
