@@ -1,0 +1,53 @@
+name: mac-fifo
+on: [push]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-26-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release --locked -p append-proxy -p append-fs
+      - name: Probe
+        env:
+          RUST_LOG: info,fuser=debug
+        run: |
+          cat > crates/append-fs/tests/probe.py <<'P'
+          import os, tempfile, socket, threading, time
+          from pathlib import Path
+          from rig import Rig
+          W, R, C, T, N = os.O_WRONLY, os.O_RDONLY, os.O_CREAT, os.O_TRUNC, os.O_NONBLOCK
+          def attempt(what, call):
+              try: print("  ", what, "ok", call(), flush=True)
+              except OSError as error: print("  ", what, error, flush=True)
+          print("me", os.getuid(), os.getgid(), os.getgroups())
+          with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as local:
+              with Rig(d) as rig:
+                  g = rig.gateway("first")
+                  roots = {"local": Path(local), "mount": g.mount, "nfs": g.nfs_mount()}
+                  for name, root in roots.items():
+                      print(name)
+                      fifo = str(root / "fifo")
+                      attempt("mkfifo", lambda: os.mkfifo(fifo, 0o644))
+                      attempt("stat", lambda: os.lstat(fifo))
+                      for mask in ("R_OK", "W_OK"):
+                          attempt(mask, lambda: os.access(fifo, getattr(os, mask)))
+                      attempt("chmod", lambda: os.chmod(fifo, 0o666))
+                      held = []
+                      attempt("read nonblocking", lambda: held.append(os.open(fifo, R | N)))
+                      for label, flags in {"w": W, "w trunc": W | T, "w creat": W | C, "w both": W | C | T, "rw": os.O_RDWR, "append": W | os.O_APPEND}.items():
+                          attempt(label, lambda: held.append(os.open(fifo, flags | N, 0o666)))
+                      attempt("write", lambda: os.write(held[1], b"x"))
+                      attempt("read", lambda: os.read(held[0], 5))
+                      for fd in held: os.close(fd)
+                      os.chdir(root)
+                      server, client = socket.socket(socket.AF_UNIX), socket.socket(socket.AF_UNIX)
+                      attempt("bind", lambda: server.bind("socket"))
+                      attempt("listen", lambda: server.listen())
+                      attempt("stat", lambda: os.lstat("socket"))
+                      attempt("connect", lambda: client.connect("socket"))
+                      os.chdir("/")
+                  print((Path(d) / "first.log").read_text()[-15000:])
+          P
+          python3 crates/append-fs/tests/probe.py
