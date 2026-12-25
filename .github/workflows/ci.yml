@@ -130,7 +130,8 @@ jobs:
         run: .tools/bin/verify-local run verify.filesystem.json --out .verify/filesystem --runs 12 --steps 10 --seconds 240 --timeout 30 --seed 17
 
   posix:
-    runs-on: ubuntu-latest
+    # xfstests compares messages of GNU coreutils, which later releases replace.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false

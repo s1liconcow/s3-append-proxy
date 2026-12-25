@@ -51,16 +51,28 @@ impl Store {
         format!("{}/{name}", self.base)
     }
 
+    /// How long to repeat a call that got this error.
+    fn patience(&self, error: &Error) -> Duration {
+        // The service works, but its bucket may be slow to make room.
+        self.deadline * if full(error) { 4 } else { 1 }
+    }
+
     /// Repeat an idempotent call through transient failures until the deadline.
     async fn retry<T, F: Future<Output = Result<T, Error>>>(
         &self,
         mut call: impl FnMut() -> F,
     ) -> Result<T, Error> {
-        let limit = Instant::now() + self.deadline;
+        let start = Instant::now();
         let mut pause = Duration::from_millis(2);
         loop {
             match call().await {
-                Err(error) if transient(&error) && Instant::now() + pause < limit => {
+                Err(error)
+                    if transient(&error) && start.elapsed() + pause < self.patience(&error) =>
+                {
+                    if full(&error) {
+                        // Newer calls ask more often and would take the room first.
+                        pause = pause.min(Duration::from_millis(100));
+                    }
                     let mut jitter = [0];
                     let _ = getrandom::fill(&mut jitter);
                     tokio::time::sleep(pause * (128 + u32::from(jitter[0])) / 256).await;

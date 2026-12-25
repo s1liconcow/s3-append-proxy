@@ -67,7 +67,7 @@ curl -X DELETE "$F/report.csv"
 - **Mappings.** FUSE supports `mmap`, from Linux 6.6 on also shared and writable. A page keeps the contents it had when the mapping first used it, so a mapping does not follow later changes from elsewhere. Changes made through a mapping are stored on `msync`, on close, or when the kernel writes them back.
 - **Appends.** `O_APPEND` writes from different hosts never overlap. NFSv3 has no append operation, so over NFS only one host at a time should append to a file. A file opened with `O_APPEND` bypasses the kernel's page cache, because the cache would split some appends in two.
 - **Locks.** `flock` and `fcntl` locks work between hosts over FUSE and `LD_PRELOAD`. NFS clients must mount with `nolock`, which keeps locks local to the client.
-- **Full storage.** If the local tier of the append service is full until its bucket has taken older data, writes wait for up to 30 seconds and then return `ENOSPC`. Writes beyond the volume's capacity return `EDQUOT`, or `EFBIG` if the file alone would exceed it.
+- **Full storage.** If the local tier of the append service is full until its bucket has taken older data, writes wait for up to 2 minutes and then return `ENOSPC`. Writes beyond the volume's capacity return `EDQUOT`, or `EFBIG` if the file alone would exceed it.
 - **Failures.** A gateway that crashes or hangs while it holds a [read grant](#read-grants) delays the next change by up to 0.4 seconds. It loses its locks after `--lease-seconds`, 60 by default. If a gateway loses contact for longer than that, its open files return `ESTALE`. Damaged or missing data returns an error and never zeros.
 
 ## POSIX
@@ -213,7 +213,7 @@ cargo test --locked -p append-fs -p append-fs-client
 sudo python3 crates/append-fs/tests/frontends.py            # Add --rustfs for an S3 server in Docker.
 sudo python3 crates/append-fs/tests/attributes.py           # Kernels that keep attributes.
 sudo python3 crates/append-fs/tests/frontends.py --embedded # One process, on this disk.
-# Public suites. They need Linux, and xfstests also needs Docker.
+# Public suites. They need Linux with GNU coreutils, and xfstests also needs Docker.
 sudo apt-get install acl attr automake bc fio fuse3 gawk libacl1-dev libaio-dev libtool \
   libtool-bin psmisc uuid-dev xfslibs-dev xfsprogs
 sudo python3 crates/append-fs/tests/posix.py pjdfstest

@@ -72,13 +72,13 @@ def pjdfstest(directory, args):
 
 
 def selected(tree, args, env):
-    """The tests to run. With `--part I/N`, every Nth from the Ith."""
+    """The tests to run, without the known differences. With `--part I/N`, every Nth from the Ith."""
     if args.tests:
         return args.tests
     listed = subprocess.run(["./check", "-n", "-g", args.group, "-E", str(DIFFERENCES)],
                             cwd=tree, env=env, capture_output=True, text=True)
     tests = sorted({line.split()[0] for line in listed.stdout.splitlines()
-                    if re.match(r"generic/\d+\b", line)})
+                    if re.match(r"generic/\d+\b(?!.*\[expunged\])", line)})
     if not tests:
         sys.exit(f"{listed.stdout}{listed.stderr}\nxfstests lists no tests.")
     return tests[args.part[0] - 1::args.part[1]]
