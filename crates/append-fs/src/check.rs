@@ -10,6 +10,8 @@ pub struct Report {
     pub files: u64,
     pub dirs: u64,
     pub symlinks: u64,
+    /// Fifos, sockets and devices.
+    pub special: u64,
     pub bytes: u64,
     pub extents: u64,
     /// Bytes read back and verified, if requested.
@@ -67,12 +69,14 @@ pub async fn check(fs: &Fs, data: bool) -> Result<Report> {
             let expected = match inode.kind {
                 Kind::Dir => {
                     report.dirs += 1;
-                    if links != u32::from(*ino != ROOT) {
+                    let removed = inode.nlink == 0;
+                    if links != u32::from(*ino != ROOT && !removed) {
                         report
                             .problems
                             .push(format!("directory {ino} has {links} names"));
                     }
-                    2 + subdirs.get(ino).copied().unwrap_or(0)
+                    let subdirs = subdirs.get(ino).copied().unwrap_or(0);
+                    subdirs + if removed { 0 } else { 2 }
                 }
                 Kind::File => {
                     report.files += 1;
@@ -82,6 +86,10 @@ pub async fn check(fs: &Fs, data: bool) -> Result<Report> {
                 }
                 Kind::Symlink => {
                     report.symlinks += 1;
+                    links
+                }
+                _ => {
+                    report.special += 1;
                     links
                 }
             };

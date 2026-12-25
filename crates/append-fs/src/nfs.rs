@@ -15,7 +15,7 @@ use anyhow::{ensure, Context, Result};
 use bytes::Bytes;
 use hashlink::LruCache;
 use parking_lot::Mutex;
-use s3afs::protocol::{Attr, Entry, Kind, SetAttr, SetTime};
+use s3afs::protocol::{device, device_parts, Attr, Entry, Kind, SetAttr, SetTime};
 use std::{net::SocketAddr, sync::Arc};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -31,7 +31,7 @@ const CONCURRENCY: usize = 64;
 
 const NOT_SYNC: u32 = 10002;
 const BAD_COOKIE: u32 = 10003;
-const NOTSUPP: u32 = 10004;
+const BAD_TYPE: u32 = 10007;
 const TOO_SMALL: u32 = 10005;
 const BAD_HANDLE: u32 = 10001;
 
@@ -141,15 +141,21 @@ impl Writer {
         self.u32(match attr.kind {
             Kind::File => 1,
             Kind::Dir => 2,
+            Kind::Block => 3,
+            Kind::Char => 4,
             Kind::Symlink => 5,
+            Kind::Socket => 6,
+            Kind::Fifo => 7,
         });
+        let (major, minor) = device_parts(attr.rdev);
         self.u32(attr.mode)
             .u32(attr.nlink)
             .u32(attr.uid)
             .u32(attr.gid);
         self.u64(attr.size)
             .u64(attr.size)
-            .u64(0)
+            .u32(major)
+            .u32(minor)
             .u64(FSID)
             .u64(attr.ino);
         self.time(attr.atime).time(attr.mtime).time(attr.ctime)
@@ -460,7 +466,7 @@ impl Server {
             reply.u32(code);
             match procedure {
                 // Attributes help a client revalidate after a refused change.
-                2 | 7..=10 | 12 | 13 | 21 => drop(reply.wcc(self.attr(ino).as_ref())),
+                2 | 7..=13 | 21 => drop(reply.wcc(self.attr(ino).as_ref())),
                 1 => {}
                 14 => drop(reply.wcc(self.attr(ino).as_ref()).wcc(None)),
                 15 => drop(reply.post(self.attr(ino).as_ref()).wcc(None)),
@@ -663,7 +669,24 @@ impl Server {
                 self.created(ino, &attr, reply);
             }
             // MKNOD
-            11 => return Ok(Err(NOTSUPP)),
+            11 => {
+                let (name, kind) = (input.opaque()?, input.u32()?);
+                let kind = match kind {
+                    3 => Kind::Block,
+                    4 => Kind::Char,
+                    6 => Kind::Socket,
+                    7 => Kind::Fifo,
+                    _ => return Ok(Err(BAD_TYPE)),
+                };
+                let mode = input.set()?.mode.unwrap_or(0o600);
+                let number = match kind {
+                    Kind::Block | Kind::Char => device(input.u32()?, input.u32()?),
+                    _ => Some(0),
+                };
+                let new = New::Special(kind, check!(number.ok_or(Errno(libc::EINVAL))));
+                let attr = check!(fs.create(cred, ino, name, new, mode).await);
+                self.created(ino, &attr, reply);
+            }
             // REMOVE and RMDIR
             12 | 13 => {
                 let name = input.opaque()?;
@@ -807,7 +830,7 @@ impl Server {
 fn failure(procedure: u32, reply: &mut Writer) {
     let words = match procedure {
         1 => 0,
-        2 | 7..=10 | 12 | 13 | 21 => 2,
+        2 | 7..=13 | 21 => 2,
         14 => 4,
         15 => 3,
         _ => 1,

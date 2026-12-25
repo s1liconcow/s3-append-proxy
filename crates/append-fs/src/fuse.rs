@@ -38,13 +38,63 @@ use std::{
 };
 use tokio::{
     runtime,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, OwnedMutexGuard},
 };
 
 const MAX_WRITE: u32 = 1024 * 1024;
 const MACOS: bool = cfg!(target_os = "macos");
 /// Copying this much takes long enough to let another thread serve meanwhile.
 const LARGE: usize = 256 * 1024;
+
+/// What a mount allows its programs beyond, or short of, the default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Flag {
+    /// Only read from the volume.
+    Ro,
+    /// Open devices through their files on the volume.
+    Dev,
+    /// Honor set-user-ID and set-group-ID bits of programs.
+    Suid,
+    /// Do not run programs from the volume.
+    Noexec,
+}
+
+/// Closed files whose locks are being given up, by inode. The kernel does not
+/// wait for that, but a program that saw the file closed counts on it.
+#[derive(Default)]
+struct Releases(Mutex<HashMap<u64, Vec<Release>>>);
+
+type Release = Arc<tokio::sync::Mutex<()>>;
+
+impl Releases {
+    fn begin(&self, ino: u64) -> (Release, OwnedMutexGuard<()>) {
+        let release = Release::default();
+        let guard = release.clone().try_lock_owned().expect("a new mutex");
+        let mut releases = self.0.lock();
+        releases.entry(ino).or_default().push(release.clone());
+        (release, guard)
+    }
+
+    fn end(&self, ino: u64, release: &Release) {
+        let mut releases = self.0.lock();
+        if let Some(under_way) = releases.get_mut(&ino) {
+            under_way.retain(|other| !Arc::ptr_eq(other, release));
+            if under_way.is_empty() {
+                releases.remove(&ino);
+            }
+        }
+    }
+
+    /// Wait for the releases that came before this call.
+    fn settled(&self, ino: u64) -> impl Future<Output = ()> + Send + 'static {
+        let earlier = self.0.lock().get(&ino).cloned().unwrap_or_default();
+        async move {
+            for release in earlier {
+                drop(release.lock().await);
+            }
+        }
+    }
+}
 
 pub struct Mount {
     fs: Fs,
@@ -54,6 +104,7 @@ pub struct Mount {
     next: Arc<AtomicU64>,
     /// Lock requests that a signal can cancel.
     waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
+    releases: Arc<Releases>,
     /// How long the kernel may reuse attributes, names and pages. Zero sends
     /// every operation here.
     ttl: Duration,
@@ -89,7 +140,34 @@ fn kind(kind: Kind) -> FileType {
         Kind::File => FileType::RegularFile,
         Kind::Dir => FileType::Directory,
         Kind::Symlink => FileType::Symlink,
+        Kind::Fifo => FileType::NamedPipe,
+        Kind::Socket => FileType::Socket,
+        Kind::Char => FileType::CharDevice,
+        Kind::Block => FileType::BlockDevice,
     }
+}
+
+/// The number of a device in the form that the kernel's requests use.
+#[cfg(not(target_os = "macos"))]
+fn device_to_kernel(number: u32) -> u32 {
+    number
+}
+
+#[cfg(target_os = "macos")]
+fn device_to_kernel(number: u32) -> u32 {
+    let (major, minor) = protocol::device_parts(number);
+    libc::makedev(major as i32, minor as i32) as u32
+}
+
+#[cfg(not(target_os = "macos"))]
+fn device_from_kernel(number: u32) -> Option<u32> {
+    Some(number)
+}
+
+#[cfg(target_os = "macos")]
+fn device_from_kernel(number: u32) -> Option<u32> {
+    let number = number as libc::dev_t;
+    protocol::device(libc::major(number) as u32, libc::minor(number) as u32)
 }
 
 fn file_attr(attr: &Attr) -> FileAttr {
@@ -106,7 +184,7 @@ fn file_attr(attr: &Attr) -> FileAttr {
         nlink: attr.nlink,
         uid: attr.uid,
         gid: attr.gid,
-        rdev: 0,
+        rdev: device_to_kernel(attr.rdev),
         blksize: BLOCK,
         flags: 0,
     }
@@ -180,11 +258,12 @@ impl Mount {
         fs: Fs,
         path: &Path,
         allow_other: bool,
+        flags: &[Flag],
         ended: mpsc::Sender<()>,
     ) -> io::Result<fuser::BackgroundSession> {
         let ttl = fs.volume.options.max_staleness;
         let mut config = Config::default();
-        config.mount_options = Self::options(&fs.volume.name, ttl);
+        config.mount_options = Self::options(&fs.volume.name, ttl, flags);
         if allow_other {
             config.acl = SessionACL::All;
         }
@@ -200,6 +279,7 @@ impl Mount {
             handles: Arc::default(),
             next: Arc::new(AtomicU64::new(1)),
             waiting: Arc::default(),
+            releases: Arc::default(),
             _ended: ended,
         };
         let volume = mount.fs.volume.clone();
@@ -214,25 +294,43 @@ impl Mount {
         session.spawn()
     }
 
+    fn options(name: &str, ttl: Duration, flags: &[Flag]) -> Vec<MountOption> {
+        let has = |flag| flags.contains(&flag);
+        let mut options = Self::fixed_options(name, ttl);
+        options.push(if has(Flag::Dev) {
+            MountOption::Dev
+        } else {
+            MountOption::NoDev
+        });
+        options.push(if has(Flag::Suid) {
+            MountOption::Suid
+        } else {
+            MountOption::NoSuid
+        });
+        if has(Flag::Ro) {
+            options.push(MountOption::RO);
+        }
+        if has(Flag::Noexec) {
+            options.push(MountOption::NoExec);
+        }
+        options
+    }
+
     #[cfg(not(target_os = "macos"))]
-    fn options(name: &str, _ttl: Duration) -> Vec<MountOption> {
+    fn fixed_options(name: &str, _ttl: Duration) -> Vec<MountOption> {
         vec![
             MountOption::FSName(name.into()),
             MountOption::Subtype("s3afs".into()),
             MountOption::DefaultPermissions,
             MountOption::NoAtime,
-            MountOption::NoDev,
-            MountOption::NoSuid,
         ]
     }
 
     #[cfg(target_os = "macos")]
-    fn options(name: &str, ttl: Duration) -> Vec<MountOption> {
+    fn fixed_options(name: &str, ttl: Duration) -> Vec<MountOption> {
         vec![
             MountOption::FSName(name.into()),
             MountOption::NoAtime,
-            MountOption::NoDev,
-            MountOption::NoSuid,
             MountOption::AutoUnmount,
             // The NFS client counts whole seconds.
             MountOption::CUSTOM(format!("actimeo={}", ttl.as_secs())),
@@ -246,6 +344,7 @@ impl Mount {
     fn cred(uid: u32, gid: u32) -> Cred {
         Cred {
             checked: true,
+            keeps_ids: true,
             ..Cred::new(uid, gid, [].into())
         }
     }
@@ -261,6 +360,14 @@ impl Mount {
             request.uid().unwrap_or(65534),
             request.gid().unwrap_or(65534),
         )
+    }
+
+    /// The same caller, if the kernel wants the change to clear set-ID bits.
+    fn clearing(cred: Cred, clear: bool) -> Cred {
+        Cred {
+            keeps_ids: cred.keeps_ids && !clear,
+            ..cred
+        }
     }
 
     fn handle(&self, fh: FileHandle) -> Res<Arc<Handle>> {
@@ -330,9 +437,14 @@ impl Mount {
             self.waiting.clone(),
             request.request_id().0,
         );
+        if lock.class == LockClass::Posix && lock.kind != LockKind::Unlock {
+            handle.lockers.lock().insert(lock.owner);
+        }
         let (cancel, cancelled) = oneshot::channel();
         waiting.lock().insert(id, cancel);
+        let settled = self.releases.settled(ino.0);
         self.done(reply, async move {
+            settled.await;
             let result = tokio::select! {
                 result = fs.lock(ino.0, lock, wait, handle.lease) => result,
                 Ok(()) = cancelled => ops::fail(libc::EINTR),
@@ -351,6 +463,10 @@ impl Filesystem for Mount {
                 | InitFlags::FUSE_FLOCK_LOCKS
                 | InitFlags::FUSE_ATOMIC_O_TRUNC
                 | InitFlags::FUSE_PARALLEL_DIROPS
+                // A file handle stays valid, since an inode number is never used again.
+                | InitFlags::FUSE_EXPORT_SUPPORT
+                // Set-ID bits go in the same step as the change that clears them.
+                | InitFlags::FUSE_HANDLE_KILLPRIV_V2
                 // Shared mappings, which linkers and databases write through.
                 | InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP;
             if !self.ttl.is_zero() {
@@ -412,10 +528,11 @@ impl Filesystem for Mount {
         ino: INodeNo,
         changes: SetAttr,
         fh: Option<FileHandle>,
-        _kill_suid_gid: bool,
+        kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
-        let (fs, ttl, cred) = (self.fs.clone(), self.ttl, Self::caller(request));
+        let (fs, ttl) = (self.fs.clone(), self.ttl);
+        let cred = Self::clearing(Self::caller(request), kill_suid_gid);
         let opened = fh.and_then(|fh| self.handle(fh).ok());
         // Linux has checked whether the caller may change the size.
         let writable = !MACOS || opened.is_some_and(|handle| handle.writable());
@@ -453,19 +570,29 @@ impl Filesystem for Mount {
         kind: FileType,
         mode: Mode,
         _umask: Mode,
-        _rdev: u32,
+        rdev: u32,
         owner: Owner,
         _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
-        if kind != FileType::RegularFile {
-            return reply.error(Errno::from_i32(libc::EOPNOTSUPP));
-        }
+        let special = match kind {
+            FileType::RegularFile => None,
+            FileType::NamedPipe => Some(Kind::Fifo),
+            FileType::Socket => Some(Kind::Socket),
+            FileType::CharDevice => Some(Kind::Char),
+            FileType::BlockDevice => Some(Kind::Block),
+            _ => return reply.error(Errno::EINVAL),
+        };
+        let new = match (special, device_from_kernel(rdev)) {
+            (None, _) => New::File,
+            (Some(kind), Some(number)) => New::Special(kind, number),
+            (Some(_), None) => return reply.error(Errno::EINVAL),
+        };
         let (fs, name) = (self.fs.clone(), name.as_bytes().to_vec());
         let cred = Self::cred(owner.uid, owner.gid);
         let mode = u32::from(mode.bits()) & 0o7777;
         self.entry(reply, async move {
-            fs.create(&cred, parent.0, &name, New::File, mode).await
+            fs.create(&cred, parent.0, &name, new, mode).await
         });
     }
 
@@ -569,10 +696,11 @@ impl Filesystem for Mount {
         request: &Request,
         ino: INodeNo,
         flags: OpenFlags,
-        _kill_suid_gid: bool,
+        kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
-        let (fs, cred, ttl) = (self.fs.clone(), Self::caller(request), self.ttl);
+        let (fs, ttl) = (self.fs.clone(), self.ttl);
+        let cred = Self::clearing(Self::caller(request), kill_suid_gid);
         let (handles, next) = (self.handles.clone(), self.next.clone());
         self.run(async move {
             match fs.open(&cred, ino.0, flags.0 & !libc::O_CREAT).await {
@@ -594,14 +722,14 @@ impl Filesystem for Mount {
         mode: Mode,
         _umask: Mode,
         flags: OpenFlags,
-        _kill_suid_gid: bool,
+        kill_suid_gid: bool,
         owner: Owner,
         _security_contexts: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
         let (fs, ttl, name) = (self.fs.clone(), self.ttl, name.as_bytes().to_vec());
         let (handles, next) = (self.handles.clone(), self.next.clone());
-        let cred = Self::cred(owner.uid, owner.gid);
+        let cred = Self::clearing(Self::cred(owner.uid, owner.gid), kill_suid_gid);
         let mode = u32::from(mode.bits()) & 0o7777;
         self.run(async move {
             let flags = flags.0;
@@ -673,13 +801,14 @@ impl Filesystem for Mount {
         let append =
             flags.0 & libc::O_APPEND != 0 && !write_flags.contains(WriteFlags::FUSE_WRITE_CACHE);
         let at = (!append).then_some(offset);
+        let clear_ids = write_flags.contains(WriteFlags::FUSE_WRITE_KILL_SUIDGID);
         let data = Bytes::copy_from_slice(data);
         let readers = self.readers.clone();
         self.run(async move {
             if data.len() >= LARGE {
                 readers.copy();
             }
-            match handle.write(at, data, None, false).await {
+            match handle.write(at, data, None, clear_ids).await {
                 Ok((_, count)) => reply.written(count as u32),
                 Err(code) => reply.error(error(code)),
             }
@@ -698,6 +827,7 @@ impl Filesystem for Mount {
         self.done(reply, async move {
             let handle = handle?;
             let fs = &handle.fs;
+            handle.lockers.lock().remove(&lock_owner.0);
             fs.unlock(ino.0, LockClass::Posix, lock_owner.0, handle.lease)
                 .await;
             fs.flush(ino.0).await
@@ -714,15 +844,24 @@ impl Filesystem for Mount {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        let handle = self.handles.lock().remove(&fh.0);
+        let Some(handle) = self.handles.lock().remove(&fh.0) else {
+            return reply.ok();
+        };
+        let flock = lock_owner.map(|owner| (LockClass::Flock, owner.0));
+        let records = std::mem::take(&mut *handle.lockers.lock());
+        let records = records.into_iter().map(|owner| (LockClass::Posix, owner));
+        let held: Vec<_> = records.chain(flock).collect();
+        if held.is_empty() {
+            return reply.ok();
+        }
+        let releases = self.releases.clone();
+        let (release, guard) = releases.begin(ino.0);
         self.done(reply, async move {
-            if let (Some(handle), Some(owner)) = (handle, lock_owner) {
-                let lease = handle.lease;
-                handle
-                    .fs
-                    .unlock(ino.0, LockClass::Flock, owner.0, lease)
-                    .await;
+            for (class, owner) in held {
+                handle.fs.unlock(ino.0, class, owner, handle.lease).await;
             }
+            drop(guard);
+            releases.end(ino.0, &release);
             Ok(())
         });
     }
@@ -737,6 +876,40 @@ impl Filesystem for Mount {
     ) {
         let handle = self.handle(fh);
         self.done(reply, async move { handle?.sync().await });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn fallocate(
+        &self,
+        request: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        length: u64,
+        mode: fuser::FallocateFlags,
+        reply: ReplyEmpty,
+    ) {
+        use fuser::FallocateFlags;
+        let keep = FallocateFlags::FALLOC_FL_KEEP_SIZE;
+        let punch = FallocateFlags::FALLOC_FL_PUNCH_HOLE;
+        let zero = FallocateFlags::FALLOC_FL_ZERO_RANGE;
+        let clear = mode.intersects(punch | zero);
+        // Nothing can be reserved beyond the end of a file.
+        if !(mode - (keep | punch | zero)).is_empty() || (mode.contains(keep) && !clear) {
+            return reply.error(Errno::EOPNOTSUPP);
+        }
+        let Some(end) = offset.checked_add(length) else {
+            return reply.error(Errno::EFBIG);
+        };
+        let handle = self.handle(fh);
+        // The kernel leaves set-ID bits to this, but does not say whether to clear them.
+        let clear_ids = (request.uid() != Some(0)).then(|| request.gid().unwrap_or(65534));
+        self.done(reply, async move {
+            let grow = !mode.contains(keep);
+            handle?
+                .allocate((offset, end), clear, grow, clear_ids)
+                .await
+        });
     }
 
     fn opendir(&self, request: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
@@ -893,7 +1066,9 @@ impl Filesystem for Mount {
     ) {
         let fs = self.fs.clone();
         let wanted = lock(lock_type, LockClass::Posix, lock_owner, start, end, 0);
+        let settled = self.releases.settled(ino.0);
         self.run(async move {
+            settled.await;
             match fs.get_lock(ino.0, &wanted).await {
                 Ok(Some(held)) => {
                     let kind = match held.kind {

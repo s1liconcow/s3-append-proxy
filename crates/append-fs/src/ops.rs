@@ -7,6 +7,7 @@
 use crate::{
     catalog::{Blob, Txn},
     model::*,
+    store,
 };
 use bytes::Bytes;
 use s3afs::protocol::{Attr, Kind, Lock, LockKind, SetAttr, SetTime};
@@ -29,7 +30,7 @@ impl From<anyhow::Error> for Errno {
             return *errno;
         }
         tracing::error!("{error:#}");
-        Errno(libc::EIO)
+        Errno(store::errno(&error))
     }
 }
 
@@ -41,6 +42,8 @@ pub struct Cred {
     pub groups: Arc<[u32]>,
     /// The kernel already checked permissions, so only record ownership.
     pub checked: bool,
+    /// Changing contents leaves the set-ID bits of a file alone.
+    pub keeps_ids: bool,
 }
 
 pub const READ: u32 = 4;
@@ -58,6 +61,7 @@ impl Cred {
             gid,
             groups,
             checked: false,
+            keeps_ids: uid == 0,
         }
     }
 
@@ -106,6 +110,8 @@ pub enum New {
     File,
     Dir,
     Symlink(Vec<u8>),
+    /// A fifo, a socket, or a device with this number.
+    Special(Kind, u32),
 }
 
 pub enum Payload {
@@ -162,6 +168,19 @@ pub enum Op {
         receipt: Option<([u8; 32], [u8; 32])>,
         clear_ids: bool,
     },
+    /// Make a byte range part of the file, or read as zeros. The volume counts
+    /// the whole size of a file as used, so there are no blocks to reserve.
+    Allocate {
+        ino: u64,
+        start: u64,
+        end: u64,
+        /// Discard what the range holds.
+        clear: bool,
+        /// Let the file grow to the end of the range.
+        grow: bool,
+        /// Clear set-ID bits, for a caller with this group.
+        clear_ids: Option<u32>,
+    },
     /// Replace the storage of a byte range without changing its contents.
     Repack {
         ino: u64,
@@ -193,7 +212,10 @@ pub enum Op {
 impl Op {
     /// Whether the operation relies on a lease granted earlier.
     pub fn leased(&self) -> bool {
-        matches!(self, Op::Write { .. } | Op::Lock { .. })
+        matches!(
+            self,
+            Op::Write { .. } | Op::Allocate { .. } | Op::Lock { .. }
+        )
     }
 
     pub fn weight(&self) -> usize {
@@ -256,10 +278,15 @@ pub fn read_inode(txn: &Txn, ino: u64) -> Res<Inode> {
     }
 }
 
+/// Read a directory in order to change its entries.
 fn read_dir(txn: &Txn, ino: u64) -> Res<Inode> {
     let inode = read_inode(txn, ino)?;
     if inode.kind != Kind::Dir {
         return fail(libc::ENOTDIR);
+    }
+    // Someone still has it open, but it was removed.
+    if inode.nlink == 0 {
+        return fail(libc::ENOENT);
     }
     Ok(inode)
 }
@@ -299,6 +326,15 @@ fn touch(inode: &mut Inode, now: i64) {
     inode.version += 1;
 }
 
+/// New contents must not run with the rights of the file's owner or group.
+/// Without permission to execute, the set-group-ID bit gives none.
+fn drop_ids(inode: &mut Inode) {
+    inode.mode &= !0o4000;
+    if inode.mode & 0o010 != 0 {
+        inode.mode &= !0o2000;
+    }
+}
+
 /// Charge a change in file size against the volume quota.
 fn charge(txn: &mut Txn, context: &Context, old: u64, new: u64) -> Res<()> {
     if old == new {
@@ -308,6 +344,10 @@ fn charge(txn: &mut Txn, context: &Context, old: u64, new: u64) -> Res<()> {
     let bytes = (total.bytes - old)
         .checked_add(new)
         .ok_or(Errno(libc::EFBIG))?;
+    if new > old && new > context.max_bytes {
+        // Not even an empty volume could hold this file.
+        return fail(libc::EFBIG);
+    }
     if new > old && bytes > context.max_bytes {
         return fail(libc::EDQUOT);
     }
@@ -374,7 +414,11 @@ fn removable(cred: &Cred, dir: &Inode, dir_ino: u64, victim: &Inode) -> Res<()> 
 }
 
 fn drop_link(txn: &mut Txn, context: &mut Context, ino: u64, inode: &mut Inode) {
-    inode.nlink -= 1;
+    // The last name of a directory takes its own `.` along.
+    inode.nlink = match inode.kind {
+        Kind::Dir => 0,
+        _ => inode.nlink - 1,
+    };
     inode.ctime = context.now;
     inode.version += 1;
     if inode.nlink == 0 {
@@ -382,15 +426,6 @@ fn drop_link(txn: &mut Txn, context: &mut Context, ino: u64, inode: &mut Inode) 
         context.orphaned = true;
     }
     put_inode(txn, ino, inode);
-}
-
-fn remove_dir(txn: &mut Txn, ino: u64) -> Res<()> {
-    let mut total = control(txn)?;
-    total.inodes -= 1;
-    txn.put(control_key(), encode(&total));
-    txn.remove(&inode_key(ino));
-    txn.remove(&locks_key(ino));
-    Ok(())
 }
 
 fn is_empty(txn: &Txn, ino: u64) -> bool {
@@ -422,6 +457,9 @@ impl Op {
                     if *truncate && inode.kind == Kind::File {
                         cred.check(&inode.attr(ino), WRITE)?;
                         resize(txn, context, ino, &mut inode, 0)?;
+                        if !cred.keeps_ids {
+                            drop_ids(&mut inode);
+                        }
                         touch(&mut inode, context.now);
                         put_inode(txn, ino, &inode);
                     }
@@ -436,6 +474,7 @@ impl Op {
                 total.next_ino += 1;
                 total.inodes += 1;
                 txn.put(control_key(), encode(&total));
+                let mut rdev = None;
                 let inherit = dir.mode & 0o2000 != 0;
                 let (kind, mode, symlink) = match new {
                     New::File => (Kind::File, *mode & 0o7777, vec![]),
@@ -453,6 +492,15 @@ impl Op {
                         }
                         (Kind::Symlink, 0o777, target.clone())
                     }
+                    New::Special(kind, number) => {
+                        if matches!(kind, Kind::Char | Kind::Block) {
+                            if !cred.privileged() {
+                                return fail(libc::EPERM);
+                            }
+                            rdev = Some(*number);
+                        }
+                        (*kind, *mode & 0o7777, vec![])
+                    }
                 };
                 let inode = Inode {
                     kind,
@@ -467,6 +515,7 @@ impl Op {
                     version: 1,
                     parent: if kind == Kind::Dir { *parent } else { 0 },
                     symlink,
+                    rdev,
                 };
                 put_inode(txn, ino, &inode);
                 txn.put(dentry_key(*parent, name), encode_dentry(ino, kind));
@@ -525,7 +574,7 @@ impl Op {
                         if !is_empty(txn, ino) {
                             return fail(libc::ENOTEMPTY);
                         }
-                        remove_dir(txn, ino)?;
+                        drop_link(txn, context, ino, &mut inode);
                         dir.nlink -= 1;
                     }
                     (Kind::Dir, false) => return fail(libc::EISDIR),
@@ -558,15 +607,15 @@ impl Op {
                     match inode.kind {
                         Kind::File => {}
                         Kind::Dir => return fail(libc::EISDIR),
-                        Kind::Symlink => return fail(libc::EINVAL),
+                        _ => return fail(libc::EINVAL),
                     }
                     if !writable {
                         cred.check(&inode.attr(*ino), WRITE)?;
                     }
                     resize(txn, context, *ino, &mut inode, size)?;
                     inode.mtime = context.now;
-                    if !cred.privileged() {
-                        inode.mode &= !0o6000;
+                    if !cred.keeps_ids {
+                        drop_ids(&mut inode);
                     }
                 }
                 if let Some(mode) = set.mode {
@@ -583,9 +632,10 @@ impl Op {
                     if uid.is_some() || gid.is_some_and(|gid| !cred.member(gid)) {
                         return fail(libc::EPERM);
                     }
-                    if inode.kind == Kind::File {
-                        inode.mode &= !0o6000;
-                    }
+                }
+                if (set.uid.is_some() || set.gid.is_some()) && inode.kind != Kind::Dir {
+                    // The new owner did not ask for this, whoever makes the change.
+                    drop_ids(&mut inode);
                 }
                 inode.uid = uid.unwrap_or(inode.uid);
                 inode.gid = gid.unwrap_or(inode.gid);
@@ -635,7 +685,7 @@ impl Op {
                 match inode.kind {
                     Kind::File => {}
                     Kind::Dir => return fail(libc::EISDIR),
-                    Kind::Symlink => return fail(libc::EINVAL),
+                    _ => return fail(libc::EINVAL),
                 }
                 let start = at.unwrap_or(inode.size);
                 let end = start
@@ -681,7 +731,7 @@ impl Op {
                 }
                 inode.size = size;
                 if *clear_ids {
-                    inode.mode &= !0o6000;
+                    drop_ids(&mut inode);
                 }
                 touch(&mut inode, context.now);
                 put_inode(txn, *ino, &inode);
@@ -695,6 +745,41 @@ impl Op {
                     txn.put(receipt_key(key), encode(&receipt));
                 }
                 Ok(Out::Wrote { start, count: *len })
+            }
+            Op::Allocate {
+                ino,
+                start,
+                end,
+                clear,
+                grow,
+                clear_ids,
+            } => {
+                let mut inode = read_inode(txn, *ino)?;
+                if inode.kind != Kind::File {
+                    return fail(libc::ENODEV);
+                }
+                if *clear && *start < inode.size {
+                    punch(txn, *ino, *start, *end)?;
+                }
+                if *grow && *end > inode.size {
+                    if *end > i64::MAX as u64 {
+                        return fail(libc::EFBIG);
+                    }
+                    // This asks for room, so a limit of the volume means there is none.
+                    resize(txn, context, *ino, &mut inode, *end).map_err(|error| match error {
+                        Errno(libc::EDQUOT | libc::EFBIG) => Errno(libc::ENOSPC),
+                        other => other,
+                    })?;
+                }
+                if let Some(gid) = *clear_ids {
+                    drop_ids(&mut inode);
+                    if gid != inode.gid {
+                        inode.mode &= !0o2000;
+                    }
+                }
+                touch(&mut inode, context.now);
+                put_inode(txn, *ino, &inode);
+                Ok(Out::Done)
             }
             Op::Repack { ino, old, new } => {
                 for (start, extent) in old {
@@ -867,7 +952,7 @@ fn rename(
                 if !is_empty(txn, victim) {
                     return fail(libc::ENOTEMPTY);
                 }
-                remove_dir(txn, victim)?;
+                drop_link(txn, context, victim, &mut old);
                 lost_dir = true;
             }
             (false, false) => drop_link(txn, context, victim, &mut old),

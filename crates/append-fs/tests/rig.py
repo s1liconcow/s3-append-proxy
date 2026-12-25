@@ -292,7 +292,9 @@ class Http:
 
     def stat(self, path):
         value = json.loads(self.call("POST", path, op="stat"))
-        kind = {"file": stat.S_IFREG, "directory": stat.S_IFDIR, "symlink": stat.S_IFLNK}
+        kind = {"file": stat.S_IFREG, "directory": stat.S_IFDIR, "symlink": stat.S_IFLNK,
+                "fifo": stat.S_IFIFO, "socket": stat.S_IFSOCK,
+                "character device": stat.S_IFCHR, "block device": stat.S_IFBLK}
         return kind[value["type"]] | int(value["mode"], 8), value["size"], value["links"]
 
     def mkdir(self, path):
