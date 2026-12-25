@@ -1,0 +1,14 @@
+diff --git a/third_party/fuser/src/mnt/nfs/nfs4/open.rs b/third_party/fuser/src/mnt/nfs/nfs4/open.rs
+index 0a9953f..c8d0b29 100644
+--- a/third_party/fuser/src/mnt/nfs/nfs4/open.rs
++++ b/third_party/fuser/src/mnt/nfs/nfs4/open.rs
+@@ -532,7 +532,8 @@ impl Nfs4 {
+                 }),
+                 _,
+             ) => Err(NFS4ERR_EXIST.into()),
+-            (Ok((_, mode)), Some(_), Some(_)) => {
++            (Ok((_, mode)), Some(_), Some(name)) if std::env::var_os("OLD_CREATE").is_none() => {
++                log::debug!("ANSWER EXIST {}", String::from_utf8_lossy(name));
+                 check_regular(mode & S_IFMT)?;
+                 Err(NFS4ERR_EXIST.into())
+             }
