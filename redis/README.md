@@ -31,9 +31,25 @@ target/release/redis-cli LRANGE jobs 0 -1
 
 For direct S3 commits, set `APPEND_S3_BUCKET`, `AWS_REGION` and the proxy's normal AWS credentials, then start `target/release/append-proxy` in direct mode. Set `APPEND_S3_ENDPOINT` for an S3-compatible provider. An SSD proxy with a bucket acknowledges its SQLite WAL commit and drains to S3 in the background. Direct mode acknowledges the S3 manifest commit. The proxy's memory mode is ephemeral. `--allow-retire` lets Redis remove history that a checkpoint has replaced. [Storage modes](../docs/local-tier.md) · [Append guarantees](../docs/s3-semantics.md)
 
+### One process for Redis and the append service
+
+The server can run the append service itself. Its commits then need no connection. In local tests this made small serial writes more than twice as fast with `--memory` and about twice as fast with `--ssd-dir`. Reads did not change. With a bucket alone, the storage takes most of the time. Give the options of `append-proxy` after `--`:
+
+```sh
+S3_REDIS_NAME=orders target/release/s3-redis-server --bind 127.0.0.1 --port 6379 \
+  -- --ssd-dir .local/redis-ssd --allow-retire
+```
+
+- The service still listens at its `--listen` address, 127.0.0.1:8787 by default. Other programs can use the storage there, and a replacement server can take over the database.
+- Redis and the service start and stop together. Stopping Redis also takes the storage away from other programs. With `--memory` it discards the data.
+- Data in `--ssd-dir` that is not yet in the bucket stays on the disk when the server stops. The next start continues the upload. A bucket problem does not delay the stop.
+- With `--raft-peers`, the server is one of the voters. At startup and after the loss of a leader it waits up to 30 seconds for the voters to elect one. Then it stops. Until then Redis answers no client, because a commit is waiting.
+- An existing database works in either setup. Stop the separate `append-proxy` before giving its directory to the server.
+- `RUST_LOG` sets the log filter of the service. It writes to standard error.
+
 | Redis server setting | Meaning |
 | --- | --- |
-| `S3_REDIS_ENDPOINT` | Required append API origin. HTTPS and loopback HTTP are accepted. `S3_REDIS_ALLOW_HTTP=1` enables other HTTP origins. |
+| `S3_REDIS_ENDPOINT` | Append API origin. Required without a service in this process, and otherwise ignored. HTTPS and loopback HTTP are accepted. `S3_REDIS_ALLOW_HTTP=1` enables other HTTP origins. |
 | `S3_REDIS_NAME` | Required logical database namespace. Use 1–128 ASCII letters, digits, dots, underscores or dashes. Each namespace includes the Redis logical databases selected with `SELECT`. |
 | `APPEND_BEARER_TOKEN` | Credential for an authenticated append endpoint. Configure Redis client authentication separately using the normal Redis ACL or password configuration. |
 
@@ -102,7 +118,7 @@ python3 redis/tests/recovery.py --rustfs
 python3 redis/tests/benchmark.py --rustfs
 ```
 
-The RustFS checks require Docker. The recovery tests kill both processes, reopen the database from a fresh Redis directory, and check pipelined counters, transactions, expiries and large records, with and without checkpoints. The checkpoint test kills the server before and after each storage write of a checkpoint and its cleanup. Each time it checks the recovered data and that the next checkpoint leaves no obsolete object behind. It also resumes a stalled checkpoint after another primary has taken over. The barrier test holds a remote commit open, refuses publication of a staged transaction and checks startup against a damaged frame.
+The RustFS checks require Docker. The recovery tests kill Redis and the append service, as two processes and as one, reopen the database from a fresh Redis directory, and check pipelined counters, transactions, expiries and large records, with and without checkpoints. The checkpoint test kills the server before and after each storage write of a checkpoint and its cleanup. Each time it checks the recovered data and that the next checkpoint leaves no obsolete object behind. It also resumes a stalled checkpoint after another primary has taken over. The barrier test holds a remote commit open, refuses publication of a staged transaction and checks startup against a damaged frame.
 
 The bounded verifier drives the native server and real append HTTP service through a fault-injecting transport. Actions include a dropped receipt, process death after commit, a refused append, competing primary claims and checkpoints. The campaign uses a counter and two-increment transactions. Every trace is replayed in a fresh process.
 

@@ -51,7 +51,7 @@ public final class Gateway {
             boolean checkpoint = args[3].equals("checkpoint");
             Path snapshot = root.resolve("checkpoint.kgw");
             var worker = new ArrayList<>(Arrays.asList(args).subList(7, args.length));
-            if (checkpoint) worker.addAll(List.of("--checkpoint-file", snapshot.toString()));
+            if (checkpoint) worker.addAll(1, List.of("--checkpoint-file", snapshot.toString()));
             child = new ProcessBuilder(worker)
                     .redirectError(ProcessBuilder.Redirect.INHERIT).start();
             var input = new DataInputStream(new BufferedInputStream(child.getInputStream(), 64 * 1024));

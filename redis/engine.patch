@@ -1,6 +1,6 @@
 --- a/src/server.h
 +++ b/src/server.h
-@@ -2856,6 +2856,17 @@
+@@ -2856,6 +2856,19 @@
  
  /* AOF persistence */
  void flushAppendOnlyFile(int force);
@@ -9,6 +9,8 @@
 +int s3CheckpointInProgress(void);
 +void s3CheckpointChildDone(int exitcode, int bysignal);
 +void s3CheckpointCron(void);
++void s3_redis_service(int argc, char **argv);
++void s3_redis_forked(void);
 +int s3_redis_recover(int fd, uint64_t *checkpoint_bytes);
 +int s3_redis_commit(const unsigned char *data, size_t len);
 +int s3_redis_checkpoint_begin(void);
@@ -119,7 +121,29 @@
                  -1 : time(NULL)-server.aof_rewrite_time_start),
              (server.aof_lastbgrewrite_status == C_OK) ? "ok" : "err",
              server.stat_aof_rewrites,
-@@ -7257,7 +7258,18 @@
+@@ -6585,6 +6586,7 @@
+  * parent restarts it can bind/lock despite the child possibly still running. */
+ void closeChildUnusedResourceAfterFork(void) {
+     closeListeningSockets(0);
++    s3_redis_forked();
+     if (server.cluster_enabled && server.cluster_config_file_lock_fd != -1)
+         close(server.cluster_config_file_lock_fd);  /* don't care if this fails */
+ 
+@@ -7112,6 +7114,13 @@
+     getRandomBytes(hashseed,sizeof(hashseed));
+     dictSetHashFunctionSeed(hashseed);
+ 
++    /* Whatever follows "--" configures an append service in this process. */
++    for (j = 1; j < argc; j++) {
++        if (strcmp(argv[j],"--")) continue;
++        s3_redis_service(argc-j,argv+j);
++        argc = j;
++    }
++
+     char *exec_name = strrchr(argv[0], '/');
+     if (exec_name == NULL) exec_name = argv[0];
+     server.sentinel_mode = checkForSentinelMode(argc,argv, exec_name);
+@@ -7257,7 +7266,18 @@
          if (server.sentinel_mode) loadSentinelConfigFromQueue();
          sdsfree(options);
      }
@@ -139,7 +163,7 @@
  
      /* Do system checks */
  #ifdef __linux__
-@@ -7327,10 +7339,7 @@
+@@ -7327,10 +7347,7 @@
      if (!server.sentinel_mode) {
          /* Things not needed when running in Sentinel mode. */
          serverLog(LL_NOTICE,"Server initialized");

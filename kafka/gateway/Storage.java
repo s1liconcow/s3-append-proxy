@@ -1,5 +1,8 @@
 package io.s3append.kafka;
 
+import org.apache.kafka.common.KafkaException;
+import org.apache.kafka.server.common.RequestLocal;
+
 import java.io.*;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -7,6 +10,8 @@ import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.util.*;
+import java.util.concurrent.*;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 import static java.nio.file.StandardOpenOption.WRITE;
 
@@ -21,6 +26,13 @@ public final class Storage {
     private static final ByteBuffer EMPTY = ByteBuffer.allocate(0);
     private static final Pattern SEGMENT = Pattern.compile("[0-9]+\\.log(?:\\..+)?");
     private static volatile Storage active;
+    /** A request with more partitions than free threads appends the others on its own thread. */
+    private static final Executor APPENDERS = new ThreadPoolExecutor(0, 64, 60, TimeUnit.SECONDS,
+            new SynchronousQueue<>(), task -> {
+                Thread thread = new Thread(task, "s3-append-partition");
+                thread.setDaemon(true);
+                return thread;
+            }, new ThreadPoolExecutor.CallerRunsPolicy());
     private final Path root;
     private final Set<String> dirs;
     private final JournalWriter journal;
@@ -106,6 +118,29 @@ public final class Storage {
         if (s == null) return;
         String key = s.key(path);
         if (key != null) s.submit(MTIME, key, millis, null, EMPTY);
+    }
+
+    /**
+     * Run the appends of one request at the same time, so that their commits can share a group.
+     * Each append still returns only after its own commit. Results keep the order of the appends.
+     */
+    public static <T> List<T> together(List<Function<RequestLocal, T>> appends, RequestLocal local) {
+        List<FutureTask<T>> others = new ArrayList<>();
+        for (var append : appends.subList(1, appends.size())) {
+            // The buffers of the request belong to its own thread.
+            others.add(new FutureTask<>(() -> append.apply(RequestLocal.noCaching())));
+        }
+        others.forEach(APPENDERS::execute);
+        List<T> results = new ArrayList<>();
+        results.add(appends.get(0).apply(local));
+        for (var other : others) {
+            try {
+                results.add(other.get());
+            } catch (InterruptedException | ExecutionException e) {
+                throw new KafkaException("append did not finish", e);
+            }
+        }
+        return results;
     }
 
     private String stage(InputStream in) throws IOException {

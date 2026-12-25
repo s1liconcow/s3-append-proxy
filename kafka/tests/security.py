@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Verify an authenticated TLS listener and ACL recovery using disposable credentials."""
+"""Verify an authenticated TLS listener and ACL recovery on storage inside the gateway."""
 import os
 from pathlib import Path
-import subprocess
 import tempfile
-from broker_integration import ROOT, RELEASE, child, port, properties, run, versions, wait
+from broker_integration import ROOT, child, port, properties, run, versions, wait
 
 
 def main(work):
@@ -37,18 +36,20 @@ authorizer.class.name=org.apache.kafka.metadata.authorizer.StandardAuthorizer
 super.users=User:ANONYMOUS;User:admin
 """)
     address = f"127.0.0.1:{port()}"
-    with child([RELEASE / "append-proxy", "--ssd-dir", work / "ssd", "--listen", address], work / "proxy.log", env) as proxy:
-        wait(proxy, lambda: subprocess.run(["curl", "-fs", "http://" + address + "/healthz"],
-                                          stdout=subprocess.DEVNULL).returncode == 0)
-        for phase in ("write", "recover"):
-            cmd = [ROOT / "kafka/serve", "security-test", "--cache-dir", work / "cache", "--config", config,
-                   "--endpoint", "http://" + address, "--allow-http"]
-            with child(cmd + (["--create"] if phase == "write" else []), work / (phase + ".log"), env) as node:
-                wait(node, lambda: versions(broker))
-                run("java", "-cp", f"{work}:{kafka}/libs/*", "SecurityChecks", client, trust, phase)
-                if phase == "write":
-                    node.kill()
-                    node.wait()
+    # The storage runs in the gateway. The other tests use separate append services.
+    serve = [ROOT / "kafka/serve", "security-test", "--cache-dir", work / "cache", "--config", config]
+    service = ["--", "--ssd-dir", work / "ssd", "--listen", address, "--allow-retire"]
+    for phase in ("write", "recover"):
+        if phase == "recover":
+            for operation in ("--checkpoint", "--collect"):
+                run(*serve, operation, *service, env=env, timeout=150)
+        create = ["--create"] if phase == "write" else []
+        with child([*serve, *create, *service], work / (phase + ".log"), env) as node:
+            wait(node, lambda: versions(broker))
+            run("java", "-cp", f"{work}:{kafka}/libs/*", "SecurityChecks", client, trust, phase)
+            if phase == "write":
+                node.kill()
+                node.wait()
 
 
 if __name__ == "__main__":
