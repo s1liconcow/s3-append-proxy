@@ -14,10 +14,13 @@ pub mod fuse;
 pub mod grant;
 pub mod http;
 mod lend;
+#[cfg(target_os = "macos")]
+mod macos;
 pub mod model;
 pub mod nfs;
 pub mod ops;
 mod readers;
 mod store;
+mod tags;
 pub mod vfs;
 pub mod volume;

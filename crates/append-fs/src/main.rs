@@ -10,7 +10,7 @@ use append_fs::{
 };
 use append_proxy::server::{self, Embedded};
 use axum::serve::ListenerExt;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use s3_proxy_client::append::AppendClient;
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 use tokio::{signal::unix, task::JoinSet};
@@ -80,6 +80,14 @@ enum Command {
     },
 }
 
+#[derive(Clone, Copy, Default, ValueEnum)]
+enum AppleDouble {
+    #[cfg_attr(not(target_os = "macos"), default)]
+    Keep,
+    #[cfg_attr(target_os = "macos", default)]
+    Filter,
+}
+
 #[derive(Args)]
 struct Serve {
     #[command(flatten)]
@@ -117,6 +125,11 @@ struct Serve {
     /// Give NFS callers with user ID 0 full access.
     #[arg(long, requires = "nfs")]
     nfs_no_root_squash: bool,
+    /// What to do with the `._*` files in which macOS keeps extended attributes on
+    /// mounts. `filter`, the default on macOS, does not store those with nothing
+    /// but the tag that macOS puts on most new files.
+    #[arg(long, value_enum, default_value_t)]
+    apple_double: AppleDouble,
     /// Acknowledge writes from memory and publish them on fsync, on close or
     /// within about a second.
     #[arg(long)]
@@ -259,6 +272,9 @@ async fn embed(options: &[String]) -> Result<(Embedded, AppendClient)> {
 }
 
 async fn run(serve: Serve) -> Result<()> {
+    if let Err(error) = s3afs::sys::raise_file_limit() {
+        tracing::warn!("could not raise the limit on open files: {error}");
+    }
     ensure!(
         serve.mount.is_some()
             || serve.socket.is_some()
@@ -297,6 +313,7 @@ async fn run(serve: Serve) -> Result<()> {
             probes: serve.grant_probes,
             quiet: Duration::from_millis(serve.grant_quiet_ms),
         },
+        keep_tags: matches!(serve.apple_double, AppleDouble::Keep),
         ..Options::default()
     };
     // Bind everything before reporting that the gateway is ready.
@@ -359,6 +376,11 @@ async fn run(serve: Serve) -> Result<()> {
         let mount = fuse::Mount::spawn(fs.clone(), path, serve.allow_other, unmounted)
             .with_context(|| format!("mount at {}", path.display()))?;
         tracing::info!("mounted at {}", path.display());
+        if cfg!(target_os = "macos") {
+            tracing::info!(
+                "if programs hang on the mount, answer the macOS prompt about network volumes"
+            );
+        }
         session = Some(mount);
     } else {
         // Keep the channel open so that only a real unmount ends the process.

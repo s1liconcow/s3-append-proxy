@@ -1,8 +1,15 @@
 //! Startup, the working directory, `exec`, and closing ranges of descriptors.
 
-use crate::{export, files, next, paths, state::*, streams};
-use libc::{c_char, c_int, c_uint, c_void, mode_t, pid_t, size_t};
-use s3afs::protocol::{Request, Response};
+#[cfg(target_os = "linux")]
+use crate::streams;
+use crate::{export, files, native, next, paths, state::*};
+#[cfg(target_os = "linux")]
+use libc::c_uint;
+use libc::{c_char, c_int, c_void, mode_t, pid_t, size_t};
+use s3afs::{
+    protocol::{Request, Response},
+    sys,
+};
 use std::{
     ffi::CStr,
     ptr,
@@ -15,25 +22,28 @@ use std::{
 static UMASK: AtomicU32 = AtomicU32::new(0o022);
 const CWD: &CStr = c"S3AFS_CWD";
 
-pub fn umask_value() -> mode_t {
+pub fn umask_value() -> u32 {
     UMASK.load(Ordering::Relaxed)
 }
 
 export!(umask(mask: mode_t) -> mode_t {
-    UMASK.store(mask & 0o777, Ordering::Relaxed);
-    libc::syscall(libc::SYS_umask, mask) as mode_t
+    UMASK.store(native::bits(mask) & 0o777, Ordering::Relaxed);
+    native::umask(mask)
 });
 
 #[used]
-#[link_section = ".init_array"]
+#[cfg_attr(target_os = "linux", link_section = ".init_array")]
+#[cfg_attr(target_os = "macos", link_section = "__DATA,__mod_init_func")]
 static START: unsafe extern "C" fn() = start;
 
 unsafe extern "C" fn start() {
+    #[cfg(target_os = "macos")]
+    STARTED.store(true, Ordering::Relaxed);
     let Some(config) = config() else {
         return;
     };
     let saved = errno();
-    let mask = libc::syscall(libc::SYS_umask, 0o077) as mode_t;
+    let mask = native::umask(0o077);
     umask(mask);
     install_fork_handlers();
     unsafe extern "C" fn child() {
@@ -50,58 +60,20 @@ unsafe extern "C" fn start() {
 
 /// Recognize managed descriptors inherited across `exec`.
 unsafe fn adopt_inherited(config: &Config) {
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
-    let dir = libc::syscall(
-        libc::SYS_openat,
-        libc::AT_FDCWD,
-        c"/proc/self/fd".as_ptr(),
-        flags,
-    ) as c_int;
-    if dir < 0 {
-        return;
-    }
-    let mut found = Vec::new();
-    let mut buffer = [0u64; 512];
-    loop {
-        let size = std::mem::size_of_val(&buffer);
-        let count = libc::syscall(libc::SYS_getdents64, dir, buffer.as_mut_ptr(), size);
-        if count <= 0 {
-            break;
-        }
-        let (mut at, start) = (0, buffer.as_ptr().cast::<u8>());
-        while at < count as usize {
-            let entry = start.add(at).cast::<libc::dirent64>();
-            let name = CStr::from_ptr(ptr::addr_of!((*entry).d_name).cast());
-            if let Some(fd) = name
-                .to_str()
-                .ok()
-                .and_then(|name| name.parse::<c_int>().ok())
-            {
-                found.push(fd);
-            }
-            at += usize::from((*entry).d_reclen);
-        }
-    }
-    s3afs::client::close(dir);
-    for fd in found {
-        let mode = libc::syscall(libc::SYS_fcntl, fd, libc::F_GETFL) as c_int;
+    for fd in native::descriptors() {
+        let mode = sys::fcntl(fd, libc::F_GETFL, 0);
         if mode & (libc::O_ACCMODE | libc::O_NONBLOCK) != libc::O_RDONLY | libc::O_NONBLOCK {
             continue;
         }
-        let Some(handle) = anchor(fd) else {
+        let Some(handle) = sys::anchor(fd) else {
             continue;
         };
         let Ok(reply) = config.call(&Request::Attach { handle }) else {
             continue;
         };
         if let Response::Opened { attr, .. } = reply.response {
-            let file = File {
-                handle,
-                ino: attr.ino,
-                kind: attr.kind,
-                wrote: false.into(),
-            };
-            remember(fd, Arc::new(file));
+            remember(fd, Arc::new(File::new(handle, &attr)));
+            #[cfg(target_os = "linux")]
             streams::replaced(fd, true);
         }
     }
@@ -109,7 +81,7 @@ unsafe fn adopt_inherited(config: &Config) {
 
 /// Make a managed directory the working directory.
 unsafe fn enter(path: *const c_char) -> Result<c_int, Option<Vec<u8>>> {
-    let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    let flags = sys::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
     let searchable = request(libc::AT_FDCWD, path, |at| Request::Access {
         at,
         mask: libc::X_OK as u32,
@@ -131,7 +103,7 @@ unsafe fn adopt_cwd(fd: c_int) -> c_int {
     let Some(file) = file(fd) else {
         return fail(libc::EBADF);
     };
-    let copy = libc::syscall(libc::SYS_fcntl, fd, libc::F_DUPFD_CLOEXEC, s3afs::FLOOR) as c_int;
+    let copy = sys::fcntl(fd, libc::F_DUPFD_CLOEXEC, sys::floor() as usize);
     files::close(fd);
     if copy < 0 {
         return -1;
@@ -230,9 +202,11 @@ export!(getcwd(buffer: *mut c_char, size: size_t) -> *mut c_char {
         None => next!(getcwd(buffer => *mut c_char, size => size_t) -> *mut c_char),
     }
 });
+#[cfg(target_os = "linux")]
 export!(__getcwd_chk(buffer: *mut c_char, size: size_t, _limit: size_t) -> *mut c_char {
     getcwd(buffer, size)
 });
+#[cfg(target_os = "linux")]
 export!(get_current_dir_name() -> *mut c_char {
     match working_dir(ptr::null_mut(), 0) {
         Some(path) => path,
@@ -264,13 +238,16 @@ export!(realpath(path: *const c_char, buffer: *mut c_char) -> *mut c_char {
         None => next!(realpath(path => *const c_char, buffer => *mut c_char) -> *mut c_char),
     }
 });
+#[cfg(target_os = "linux")]
 export!(__realpath_chk(path: *const c_char, buffer: *mut c_char, _limit: size_t) -> *mut c_char {
     realpath(path, buffer)
 });
+#[cfg(target_os = "linux")]
 export!(canonicalize_file_name(path: *const c_char) -> *mut c_char {
     realpath(path, ptr::null_mut())
 });
 
+#[cfg(target_os = "linux")]
 /// Fill in the `XXXXXX` of a template until `create` succeeds.
 unsafe fn temporary(
     template: *mut c_char,
@@ -301,40 +278,46 @@ unsafe fn temporary(
     fail(libc::EEXIST)
 }
 
+#[cfg(target_os = "linux")]
 unsafe fn temporary_file(template: *mut c_char, suffix: c_int, flags: c_int) -> Option<c_int> {
     if matches!(route(libc::AT_FDCWD, template), Route::Native) {
         return None;
     }
     let flags = flags & !libc::O_ACCMODE | libc::O_RDWR | libc::O_CREAT | libc::O_EXCL;
     Some(temporary(template, suffix, |path| {
-        files::open(path, flags, 0o600)
+        files::open_any(libc::AT_FDCWD, path, flags, 0o600)
     }))
 }
 
+#[cfg(target_os = "linux")]
 export!(mkstemp | mkstemp64(template: *mut c_char) -> c_int {
     match temporary_file(template, 0, 0) {
         Some(fd) => fd,
         None => next!(mkstemp64(template => *mut c_char) -> c_int),
     }
 });
+#[cfg(target_os = "linux")]
 export!(mkostemp | mkostemp64(template: *mut c_char, flags: c_int) -> c_int {
     match temporary_file(template, 0, flags) {
         Some(fd) => fd,
         None => next!(mkostemp64(template => *mut c_char, flags => c_int) -> c_int),
     }
 });
+#[cfg(target_os = "linux")]
 export!(mkstemps | mkstemps64(template: *mut c_char, suffix: c_int) -> c_int {
     match temporary_file(template, suffix, 0) {
         Some(fd) => fd,
         None => next!(mkstemps64(template => *mut c_char, suffix => c_int) -> c_int),
     }
 });
+#[cfg(target_os = "linux")]
 export!(mkostemps | mkostemps64(template: *mut c_char, suffix: c_int, flags: c_int) -> c_int {
     match temporary_file(template, suffix, flags) {
         Some(fd) => fd,
         None => next!(mkostemps64(template => *mut c_char, suffix => c_int, flags => c_int) -> c_int),
     }
 });
+#[cfg(target_os = "linux")]
 export!(mkdtemp(template: *mut c_char) -> *mut c_char {
     if matches!(route(libc::AT_FDCWD, template), Route::Native) {
         return next!(mkdtemp(template => *mut c_char) -> *mut c_char);
@@ -345,6 +328,7 @@ export!(mkdtemp(template: *mut c_char) -> *mut c_char {
     }
 });
 
+#[cfg(target_os = "linux")]
 /// Close a range of descriptors without losing this library's own state.
 unsafe fn before_closing(first: c_uint, last: c_uint) {
     if let Some(config) = config() {
@@ -356,14 +340,16 @@ unsafe fn before_closing(first: c_uint, last: c_uint) {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// The working directory's descriptor, if a range would close it.
 fn kept(first: c_uint, last: c_uint) -> Option<c_uint> {
-    (s3afs::FLOOR as c_uint..=last.min(65_536))
+    (sys::floor() as c_uint..=last.min(65_536))
         .skip_while(|fd| *fd < first)
-        .take_while(|fd| *fd < s3afs::FLOOR as c_uint + 64)
+        .take_while(|fd| *fd < sys::floor() as c_uint + 64)
         .find(|fd| internal(*fd as c_int))
 }
 
+#[cfg(target_os = "linux")]
 export!(close_range(first: c_uint, last: c_uint, flags: c_int) -> c_int {
     if flags & libc::CLOSE_RANGE_CLOEXEC as c_int == 0 {
         before_closing(first, last);
@@ -376,6 +362,7 @@ export!(close_range(first: c_uint, last: c_uint, flags: c_int) -> c_int {
     libc::syscall(libc::SYS_close_range, first, last, flags) as c_int
 });
 
+#[cfg(target_os = "linux")]
 #[no_mangle]
 pub unsafe extern "C" fn closefrom(first: c_int) {
     close_range(first.max(0) as c_uint, c_uint::MAX, 0);
@@ -415,6 +402,7 @@ export!(vfork() -> pid_t {
 
 type Strings = *const *const c_char;
 
+#[cfg(target_os = "linux")]
 extern "C" {
     static environ: Strings;
 }
@@ -424,14 +412,17 @@ export!(execve(path: *const c_char, argv: Strings, envp: Strings) -> c_int {
     let envp = changed.as_ref().map_or(envp, |(list, _)| list.as_ptr());
     next!(execve(path => *const c_char, argv => Strings, envp => Strings) -> c_int)
 });
+#[cfg(target_os = "linux")]
 export!(execvpe(name: *const c_char, argv: Strings, envp: Strings) -> c_int {
     let changed = environment(envp);
     let envp = changed.as_ref().map_or(envp, |(list, _)| list.as_ptr());
     next!(execvpe(name => *const c_char, argv => Strings, envp => Strings) -> c_int)
 });
+#[cfg(target_os = "linux")]
 export!(execv(path: *const c_char, argv: Strings) -> c_int {
     execve(path, argv, environ)
 });
+#[cfg(target_os = "linux")]
 export!(execvp(name: *const c_char, argv: Strings) -> c_int {
     execvpe(name, argv, environ)
 });
@@ -441,6 +432,7 @@ export!(posix_spawn(pid: *mut pid_t, path: *const c_char, actions: *const c_void
     let envp = changed.as_ref().map_or(envp, |(list, _)| list.as_ptr());
     next!(posix_spawn(pid => *mut pid_t, path => *const c_char, actions => *const c_void, attributes => *const c_void, argv => Strings, envp => Strings) -> c_int)
 });
+#[cfg(target_os = "linux")]
 export!(posix_spawnp(pid: *mut pid_t, name: *const c_char, actions: *const c_void, attributes: *const c_void, argv: Strings, envp: Strings) -> c_int {
     let changed = environment(envp);
     let envp = changed.as_ref().map_or(envp, |(list, _)| list.as_ptr());

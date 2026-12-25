@@ -1,0 +1,17 @@
+[package]
+name = "raft-proto"
+version = "0.7.0"
+authors = ["The TiKV Project Developers"]
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/pingcap/raft-rs"
+description = "raft-proto 0.7.0 with its generated code checked in, so that building needs no protoc"
+publish = false
+
+[features]
+default = ["protobuf-codec"]
+protobuf-codec = []
+
+[dependencies]
+bytes = "1"
+protobuf = { version = "=2.28.0", features = ["bytes"] }

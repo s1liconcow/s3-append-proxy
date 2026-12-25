@@ -175,3 +175,23 @@ jobs:
       - run: python scripts/install-verifier.py
       - name: Verify acknowledgment, takeover and crash recovery
         run: .tools/bin/verify-local run verify.etcd.json --out .verify/etcd --runs 8 --steps 6 --seconds 150 --timeout 12 --seed 17
+
+  macos:
+    # GitHub often has no free Apple silicon machine and then cancels the job after 15 minutes.
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo clippy --all-targets --locked -p append-fs -p append-fs-client -p append-fs-preload -- -D warnings
+      - run: cargo test --locked -p append-fs -p append-fs-client
+      - run: >-
+          cargo build --release --locked -p append-proxy -p append-fs
+          -p append-fs-client -p append-fs-preload
+      - name: Install programs that load the preload library
+        run: brew install bash coreutils diffutils findutils gnu-sed gnu-tar
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+      - name: Compare every access method
+        run: python3 crates/append-fs/tests/frontends.py --kernel-nfs
+      - name: Compare them with the append service in a gateway
+        run: python3 crates/append-fs/tests/frontends.py --kernel-nfs --embedded

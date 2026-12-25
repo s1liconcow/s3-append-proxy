@@ -552,11 +552,7 @@ impl Server {
                 if attr.kind != Kind::File {
                     return Ok(Err(libc::EINVAL as u32));
                 }
-                let bytes = check!(
-                    fs.volume
-                        .read(ino, offset, count as usize, Some(&stream))
-                        .await
-                );
+                let bytes = check!(fs.read(ino, offset, count as usize, Some(&stream)).await);
                 let attr = check!(fs.cached_attr(ino));
                 // The mode may have changed in what the read just replayed.
                 check!(allowed(cred, &attr, READ));
@@ -583,9 +579,7 @@ impl Server {
                     clear_ids: cred.uid != 0 && attr.mode & 0o6000 != 0,
                     ..WriteOptions::at(offset)
                 };
-                let volume = &fs.volume;
-                let (_, count) =
-                    check!(volume.write(ino, arguments.slice_ref(data), options).await);
+                let (_, count) = check!(fs.write(ino, arguments.slice_ref(data), options).await);
                 // Buffered bytes are not in the attributes yet.
                 let attr = self.attr(ino).filter(|_| stable != 0);
                 reply.u32(0).wcc(attr.as_ref()).u32(count as u32);
@@ -602,7 +596,11 @@ impl Server {
                     _ => return Err(Garbage),
                 };
                 let permissions = set.mode.take().unwrap_or(0o600);
-                let created = fs.create(cred, ino, name, New::File, permissions).await;
+                let created = match fs.create_tag(cred, ino, name, permissions, true).await {
+                    Ok(Some(tag)) => Ok(tag),
+                    Ok(None) => fs.create(cred, ino, name, New::File, permissions).await,
+                    Err(code) => Err(code),
+                };
                 let attr = match (created, verifier) {
                     (Ok(attr), None) => {
                         // The creator may set a size whatever the mode allows.
@@ -764,7 +762,7 @@ impl Server {
             }
             // COMMIT
             21 => {
-                check!(fs.volume.flush(ino).await);
+                check!(fs.flush(ino).await);
                 let attr = check!(fs.cached_attr(ino));
                 reply.u32(0).wcc(Some(&attr));
                 reply.0.extend_from_slice(&self.verifier);

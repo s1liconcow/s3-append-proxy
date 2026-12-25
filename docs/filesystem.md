@@ -77,13 +77,49 @@ FUSE and the Unix socket check permissions with the caller's own user ID. The so
 
 ## `LD_PRELOAD` limits
 
-The library handles paths below `S3AFS_ROOT` in dynamically linked glibc programs, including their child processes. Shells, coreutils, tar, sed, compilers, Python and SQLite with a rollback journal have been run on it.
+The library handles paths below `S3AFS_ROOT` in dynamically linked glibc programs on Linux, and on [macOS](#macos), including their child processes. Shells, coreutils, tar, sed, compilers, Python and SQLite with a rollback journal have been run on it.
 
 - Static programs, Go programs that make their own system calls, and setuid programs bypass it. They see no such path, or get an error on an inherited file.
 - The kernel cannot execute a file from the volume.
 - A private `mmap` reads a copy of the file into memory. A shared one fails with `ENODEV`. Use FUSE for shared mappings.
 - `freopen` onto the volume, `fallocate`, special files and extended attributes are not supported.
 - An unreachable gateway is an error. The library never falls back to a local path.
+
+## macOS
+
+Every access method works on macOS 26 and later. Build with the same command. That takes Xcode's command line tools and Rust from [rustup](https://rustup.rs), since Homebrew's may be older than the version this repository pins. Nothing else is needed, and nothing asks for `sudo`.
+
+- **Mount.** `--mount` uses the NFS client of macOS over a private Unix socket, so macFUSE is not needed. Start the gateway as the user who works with the files.
+- **Permission.** macOS asks once for each app, such as Terminal, if it may access files on a network volume. The first access to a mount waits, without an error, until someone answers. For a Mac that nobody sits at, allow the app beforehand under System Settings > Privacy & Security > Files & Folders, or use an access method without a mount.
+- **NFSv3.** Mount it with these options. Run `mkdir` for the directory first:
+
+  ```bash
+  options=vers=3,tcp,noac,locallocks,nonegnamecache,nordirplus,rsize=1048576,wsize=262144
+  mount -t nfs -o $options,port=2049,mountport=2049 127.0.0.1:/ /tmp/team-nfs
+  ```
+
+  Without `nordirplus`, setting the first extended attribute of a file fails with `EPERM` once its directory has been listed. Keep `wsize` at 262144 or less. With larger writes, the NFS client of macOS pauses for up to 30 seconds in files of about 100 MiB or more.
+
+- **Preload library.** macOS has `DYLD_INSERT_LIBRARIES` in place of `LD_PRELOAD`:
+
+  ```bash
+  S3AFS_ROOT=/team S3AFS_SOCKET=/tmp/s3afs.sock \
+    DYLD_INSERT_LIBRARIES=$PWD/target/release/libs3afs_preload.dylib /opt/homebrew/bin/python3 app.py
+  ```
+
+  macOS removes that variable when it starts one of its own programs, such as everything in `/bin` and `/usr/bin`, or a signed app with the hardened runtime. Those then see no volume, and neither do the programs they start. Use Homebrew's `bash`, `coreutils`, `gnu-tar` and the like. Start scripts with their interpreter's name, as in `/opt/homebrew/bin/bash build.sh`, because `#!/bin/sh` and `#!/usr/bin/env` lines go through system programs.
+- **C.** Link `libs3afs.dylib`.
+
+What differs from Linux:
+
+- **Appends over a mount.** The NFS client chooses the offset of an append itself. Only one host at a time should append to a file over a mount. The preload library, HTTP and the C API append without collisions from any number of hosts.
+- **Relaxed freshness.** The mount caches attributes for whole seconds, so `--max-staleness-ms` below 1000 lets the gateway answer from memory but does not let macOS cache.
+- **Sleep.** A Mac that sleeps for longer than `--lease-seconds` can lose its locks, and files it had open can return `ESTALE`. Raise that limit on laptops.
+- **Extended attributes.** Volumes have none, so macOS puts those of a file `name` on a mount in a second file, `._name`. Finder tags, download marks and resource forks work this way, and other hosts see the `._*` files. macOS also puts a tag of its own, `com.apple.provenance`, on nearly every file that some apps create. A gateway on macOS does not store a `._*` file that holds only this tag, because such files break git repositories and slow everything down. Start it with `--apple-double keep` to store them too, and give a gateway on Linux `--apple-double filter` if Macs mount it over NFS.
+  When several processes give the same file its first extended attribute at the same moment, some of them can get `EPERM`.
+- **HTTP errors.** The `errno` in an error reply is the Linux number on every system.
+- **Locks.** On a mount, prefer `fcntl` locks, as SQLite takes them, to `flock`. When processes keep opening and closing the same file, the NFS client of macOS can take one process for another and let both hold an exclusive `flock`. The preload library does not have this problem.
+- **Mixed hosts.** Volumes are stored in the same way on macOS and Linux, but no test has shared one between the two yet.
 
 ## Limits
 
@@ -156,6 +192,9 @@ sudo python3 crates/append-fs/tests/frontends.py            # Add --rustfs for a
 sudo python3 crates/append-fs/tests/attributes.py           # Kernels that keep attributes.
 sudo python3 crates/append-fs/tests/frontends.py --embedded # One process, on this disk.
 python3 crates/append-fs/tests/benchmark.py
+# On macOS, without sudo:
+brew install bash coreutils diffutils findutils gnu-sed gnu-tar
+python3 crates/append-fs/tests/frontends.py
 python3 scripts/install-verifier.py
 .tools/bin/verify-local run verify.filesystem.json --out .verify/filesystem \
   --runs 12 --steps 10 --seconds 240 --timeout 30 --seed 17

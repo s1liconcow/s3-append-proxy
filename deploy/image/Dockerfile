@@ -6,6 +6,7 @@ ENV RUSTUP_TOOLCHAIN=1.100.0 CARGO_NET_GIT_FETCH_WITH_CLI=true
 WORKDIR /source
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
+COPY third_party third_party
 RUN cargo build --release --locked -p append-proxy -p append-fs --bin append-proxy --bin s3afs
 
 FROM caddy:2.11.9 AS caddy

@@ -66,8 +66,12 @@ impl Time {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        // SAFETY: the pointer is valid, and Linux always has this clock.
-        let result = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) };
+        #[cfg(not(target_os = "macos"))]
+        let clock = libc::CLOCK_BOOTTIME;
+        #[cfg(target_os = "macos")]
+        let clock = libc::CLOCK_MONOTONIC_RAW;
+        // SAFETY: the pointer is valid, and the system always has this clock.
+        let result = unsafe { libc::clock_gettime(clock, &mut time) };
         assert_eq!(result, 0, "the boot clock is missing");
         Self(Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
     }
