@@ -17,7 +17,7 @@ cargo build --release --locked -p append-proxy -p append-sqlite
 Start the append service. `--allow-retire` lets it clean up data that you have replaced:
 
 ```sh
-target/release/append-proxy --memory --allow-retire --listen 127.0.0.1:8787
+target/release/append-proxy --memory --allow-retire
 ```
 
 This one keeps everything in memory for a first try. To keep your data, [choose where it is saved](storage-modes.md).
