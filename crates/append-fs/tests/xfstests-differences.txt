@@ -1,0 +1,9 @@
+# Tests of xfstests that apply to a FUSE filesystem but that posix.py leaves out, with the
+# reason. docs/filesystem.md explains what they mean for programs.
+
+generic/003  # Reads do not change access times, as on any mount with noatime.
+generic/069  # Makes 3 million appends of 4 bytes. Each is stored on its own, which takes hours.
+generic/192  # As generic/003.
+generic/344  # As generic/346.
+generic/346  # Uses write() and a shared mapping on the same page at the same moment.
+generic/504  # Looks for a lock in /proc/locks. Linux lists none that a FUSE server keeps.

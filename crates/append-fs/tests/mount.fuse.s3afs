@@ -1,0 +1,29 @@
+#!/bin/bash
+# mount.fuse.s3afs VOLUME DIRECTORY [-o OPTIONS]
+# Lets `mount -t fuse.s3afs` start a gateway, as xfstests needs. posix.py installs it in /sbin
+# and sets S3AFS_BIN, S3AFS_LOGS and S3AFS_PROXY.
+set -u
+volume=$1 directory=$2 given=
+shift 2
+while getopts o:nsvft: flag; do
+  if [ "$flag" = o ]; then given+=,$OPTARG; fi
+done
+has() { [[ "$given," == *",$1,"* ]]; }
+
+if has remount; then exec mount -i -o "${given#,}" "$directory"; fi
+# Unlike the gateway, mount(8) allows devices and set-ID programs unless told otherwise.
+flags=()
+has nodev || flags+=(-o dev)
+has nosuid || flags+=(-o suid)
+has ro && flags+=(-o ro)
+has noexec && flags+=(-o noexec)
+setsid "$S3AFS_BIN" serve --volume "$volume" --mount "$directory" --allow-other "${flags[@]}" \
+  >> "$S3AFS_LOGS/$volume.log" 2>&1 < /dev/null &
+for _ in {1..600}; do
+  # The last line is the mount on top.
+  if [ "$(findmnt -rno SOURCE "$directory" | tail -n 1)" = "$volume" ]; then exit 0; fi
+  if ! kill -0 $! 2> /dev/null; then break; fi
+  sleep 0.05
+done
+echo "mount.fuse.s3afs: $volume did not mount, see $S3AFS_LOGS/$volume.log" >&2
+exit 32

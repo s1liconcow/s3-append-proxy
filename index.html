@@ -1,0 +1,211 @@
+---
+layout: null
+home: true
+title: S3 Append Proxy
+description: Add to files in cloud storage, and run shared folders, databases and message streams on the storage you already have.
+---
+<!doctype html>
+<html lang="en">
+<head>{% include head.html %}</head>
+<body class="home">
+{% include header.html %}
+<main id="content" class="home">
+  <section class="hero">
+    <h1>Cloud storage<br>you can add to</h1>
+    <div class="hero-copy">
+      <p>To add one line to a file in ordinary cloud storage, you upload the whole file again. S3 Append Proxy adds just the line. That one ability lets you run shared folders, databases and message streams on storage you already have.</p>
+      <div class="go">
+        <a class="btn" href="guide/getting-started.html">Get started</a>
+        <a class="btn alt" href="guide/how-it-works.html">See how it works</a>
+      </div>
+    </div>
+    <div class="tapes" id="tapes" role="group" aria-label="Examples of things being added to storage. Select one to add to it.">
+      <p class="bucket"><strong>Your cloud storage</strong> <span>Every change is added to the end. Select a row to add one.</span></p>
+    </div>
+  </section>
+
+  <section id="interfaces">
+    <h2>What do you want to run?</h2>
+    <p class="lead">Pick one to see what it does and the commands that start it.</p>
+    <div class="pick">
+      <div role="tablist" aria-label="Things you can run" aria-orientation="vertical">
+        {% for i in site.data.interfaces %}<button type="button" role="tab" id="tab-{{ i.id }}" aria-controls="panel-{{ i.id }}" aria-selected="{% if forloop.first %}true{% else %}false{% endif %}">{{ i.name }}</button>
+        {% endfor %}
+      </div>
+      <div>
+        {% for i in site.data.interfaces %}
+        <div class="panel" role="tabpanel" id="panel-{{ i.id }}" aria-labelledby="tab-{{ i.id }}">
+          <h3>{{ i.name }}</h3>
+          <p>{{ i.what }}</p>
+          <ul>{% for p in i.points %}<li>{{ p }}</li>{% endfor %}</ul>
+          {% if i.lang == "python" %}{% highlight python %}{{ i.code }}{% endhighlight %}{% else %}{% highlight sh %}{{ i.code }}{% endhighlight %}{% endif %}
+          <a class="next" href="guide/{{ i.guide }}.html">Set it up step by step</a>
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+  </section>
+
+  <section class="modes" id="modes">
+    <h2>You choose where your data is saved</h2>
+    <p class="lead">Every time you save something, you get a “saved” reply. The green step shows where your data is at that moment. You pick one when you first start.</p>
+    <div class="mode">
+      <div><h3>In memory</h3></div>
+      <div class="path"><span>You</span><span class="ack">Memory</span></div>
+      <p>For trying things out. Starts in a second and leaves nothing behind.</p>
+    </div>
+    <div class="mode">
+      <div><h3>On one machine</h3></div>
+      <div class="path"><span>You</span><span class="ack">Disk</span><span class="later">Then the cloud</span></div>
+      <p>Fast replies. Your data is on disk first, then copied to the cloud in the background.</p>
+    </div>
+    <div class="mode">
+      <div><h3>On three machines</h3></div>
+      <div class="path"><span>You</span><span class="ack">Two of three disks</span><span class="later">Then the cloud</span></div>
+      <p>Built to keep going. If one machine fails, the other two carry on with all your data.</p>
+    </div>
+    <div class="mode">
+      <div><h3>In the cloud</h3></div>
+      <div class="path"><span>You</span><span class="ack">Cloud storage</span></div>
+      <p>The simplest to run. Every change is in your cloud storage before you get the reply.</p>
+    </div>
+    <div class="mode">
+      <div><h3>In the cloud, grouped</h3></div>
+      <div class="path"><span>Many writers</span><span>Grouped</span><span class="ack">Cloud storage</span></div>
+      <p>For lots of small changes. Saves many of them in one trip.</p>
+    </div>
+    <p style="margin-top:28px"><a class="next" href="guide/storage-modes.html">Help me choose</a></p>
+  </section>
+
+  <section>
+    <div class="duo">
+      <div>
+        <h2>Try it on your computer</h2>
+        <p>Install Git and <a href="https://rustup.rs">Rust</a>, then paste the first block into a terminal. It downloads the program, builds it and starts it.</p>
+        <p>Paste the second block into another terminal. It adds “hello ” and then “world” to a file and shows you the result.</p>
+        <p><a class="next" href="guide/getting-started.html">Continue step by step</a></p>
+      </div>
+      <div>
+{% highlight sh %}git clone {{ site.repo_url }}
+cd s3-append-proxy
+cargo build --release --locked -p append-proxy
+target/release/append-proxy --memory{% endhighlight %}
+{% highlight sh %}url=http://127.0.0.1:8787/v1/objects/logs/example
+curl $url -H 'Idempotency-Key: 1' --data-binary 'hello '
+curl $url -H 'Idempotency-Key: 2' --data-binary 'world'
+curl $url{% endhighlight %}
+      </div>
+    </div>
+  </section>
+
+  <section class="proof">
+    <h2>Faster, and it works with what you have</h2>
+    <div class="figures">
+      <div><strong>5.5×</strong><p>more small changes saved per second when they are grouped</p></div>
+      <div><strong>97%</strong><p>fewer uploads to cloud storage for the same grouped changes</p></div>
+      <div><strong>225</strong><p>Redis commands give the same answers as the original</p></div>
+      <div><strong>77 of 77</strong><p>Kafka request types match the original server</p></div>
+    </div>
+    <div class="duo">
+      <div>
+        <h3>Changes saved per second</h3>
+        <div class="bars">
+          <span>One at a time</span><div><i style="width:11.4%"></i><b>115</b></div>
+          <span>Grouped</span><div><i class="us" style="width:62%"></i><b>626</b></div>
+        </div>
+        <p>32 programs saving small records at the same time. <a href="docs/s2-benchmark.html">Test details</a></p>
+      </div>
+      <div>
+        <h3>Time to save on Cloudflare</h3>
+        <div class="bars">
+          <span>Add to a file</span><div><i class="us" style="width:12.8%"></i><b>61 ms</b></div>
+          <span>Upload a new file</span><div><i style="width:62%"></i><b>296 ms</b></div>
+        </div>
+        <p>Typical time for a 4 KB record. <a href="docs/cloudflare-r2.html#live-results">Test details</a></p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Put it online</h2>
+    <p class="lead">Pick your cloud and run the setup commands. They create the machines, storage and passwords for you.</p>
+    <div class="clouds">
+      {% assign clouds = "AWS,Google Cloud,Hetzner,Fly.io,Cloudflare" | split: "," %}{% for c in clouds %}<a href="guide/deploy.html#{{ c | slugify: "ascii" | replace: "fly-io", "flyio" }}">{{ c }}</a>{% endfor %}
+    </div>
+  </section>
+</main>
+{% include footer.html %}
+<script>
+{
+  const logs = [
+    ["Shared folder", "Save a file", ["report.pdf", "notes.txt", "photo.jpg", "New folder", "budget.xlsx", "Rename file"]],
+    ["Redis", "Add to a cart", ["Cart +1", "New session", "Page view", "Like", "Cart +2", "Sign in"]],
+    ["Kafka", "Send an event", ["Order placed", "Payment", "Shipped", "Click", "Delivered", "Sensor 21°"]],
+    ["Database", "Add a row", ["New customer", "Price change", "New product", "Address", "Stock −1", "Invoice"]],
+    ["Event log", "Write a line", ["Started", "User joined", "Saved", "Build done", "Backup done", "Hello"]],
+  ];
+  const tapes = document.getElementById("tapes");
+  const bucket = tapes.lastElementChild;
+  const add = logs.map(([name, command, records], n) => {
+    const row = document.createElement("div");
+    row.className = "tape";
+    const button = document.createElement("button");
+    button.type = "button";
+    const title = document.createElement("b");
+    title.textContent = name;
+    const code = document.createElement("span");
+    code.textContent = command;
+    button.append(title, code);
+    const log = document.createElement("div");
+    log.className = "log";
+    log.setAttribute("aria-hidden", "true");
+    row.append(button, log);
+    bucket.before(row);
+    let next = n;
+    const append = (fresh) => {
+      const record = document.createElement("i");
+      record.textContent = records[next++ % records.length];
+      record.style.paddingRight = `${10 + (next * 37 + n * 23) % 48}px`;
+      if (fresh) record.className = "new";
+      log.append(record);
+      if (log.children.length > 26) log.firstElementChild.remove();
+    };
+    for (let i = 0; i < 22 + n % 3; i++) append(false);
+    button.addEventListener("click", () => append(true));
+    return append;
+  });
+
+  // Append on its own while the picture is on screen.
+  if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    let timer;
+    let turn = 0;
+    new IntersectionObserver(([entry]) => {
+      clearInterval(timer);
+      if (entry.isIntersecting) timer = setInterval(() => { if (!document.hidden) add[(turn++ * 5 + 2) % add.length](true); }, 1300);
+    }).observe(tapes);
+  }
+
+  const tabs = [...document.querySelectorAll("[role=tab]")];
+  const pick = (tab, focus) => {
+    for (const t of tabs) {
+      const on = t === tab;
+      t.setAttribute("aria-selected", String(on));
+      t.tabIndex = on ? 0 : -1;
+      document.getElementById(t.getAttribute("aria-controls")).hidden = !on;
+    }
+    if (focus) tab.focus();
+  };
+  tabs.forEach((tab, n) => {
+    tab.addEventListener("click", () => pick(tab));
+    tab.addEventListener("keydown", (event) => {
+      const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[event.key];
+      if (!step) return;
+      event.preventDefault();
+      pick(tabs[(n + step + tabs.length) % tabs.length], true);
+    });
+  });
+  pick(tabs[0]);
+}
+</script>
+</body>
+</html>

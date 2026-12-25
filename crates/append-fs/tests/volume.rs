@@ -12,7 +12,7 @@ use append_fs::{
 };
 use bytes::Bytes;
 use common::{Random, Service};
-use s3afs::protocol::{Kind, Lock, LockClass, LockKind, SetAttr};
+use s3afs::protocol::{device, device_parts, Kind, Lock, LockClass, LockKind, SetAttr};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -446,6 +446,202 @@ async fn unlinked_files_stay_readable_until_closed_then_free_their_space() {
     assert_eq!(a.getattr(ino).await, Err(Errno(libc::ESTALE)));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn removed_directories_stay_open_but_take_no_entries() {
+    let service = Service::start().await;
+    let options = Options {
+        lease: Duration::from_millis(600),
+        ..options()
+    };
+    let (a, b) = (
+        service.mount(options.clone()).await,
+        service.mount(options).await,
+    );
+    let cred = Cred::root();
+    let mut open = Vec::new();
+    for name in [b"gone", b"over"] {
+        let dir = a.create(&cred, ROOT, name, New::Dir, 0o755).await.unwrap();
+        open.push(a.open(&cred, dir.ino, 0).await.unwrap());
+    }
+    b.create(&cred, ROOT, b"new", New::Dir, 0o755)
+        .await
+        .unwrap();
+    b.unlink(&cred, ROOT, b"gone", true).await.unwrap();
+    b.rename(&cred, (ROOT, b"new"), (ROOT, b"over"), false)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let missing = Err(Errno(libc::ENOENT));
+    for dir in &open {
+        assert_eq!(a.getattr(dir.ino).await.unwrap().nlink, 0);
+        assert_eq!(a.create(&cred, dir.ino, b"x", New::File, 0).await, missing);
+        let report = append_fs::check::check(&b, false).await.unwrap();
+        assert_eq!(report.problems, [""; 0]);
+    }
+    assert_eq!(a.getattr(ROOT).await.unwrap().nlink, 3);
+    drop(open);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(b.statfs().await.unwrap().inodes, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unlinked_file_opens_again_only_where_it_is_open() {
+    let service = Service::start().await;
+    let (a, b) = (
+        service.mount(options()).await,
+        service.mount(options()).await,
+    );
+    let cred = Cred::root();
+    let flags = libc::O_RDWR | libc::O_CREAT;
+    let first = a.open_name(&cred, ROOT, b"f", flags, 0o600).await.unwrap();
+    first
+        .write(None, Bytes::from_static(b"text"), None, false)
+        .await
+        .unwrap();
+    a.unlink(&cred, ROOT, b"f", false).await.unwrap();
+    let again = a.open(&cred, first.ino, libc::O_RDONLY).await.unwrap();
+    drop(first);
+    assert_eq!(again.read(0, 10).await.unwrap(), "text");
+    let elsewhere = b.open(&cred, again.ino, libc::O_RDONLY).await;
+    assert_eq!(elsewhere.err(), Some(Errno(libc::ENOENT)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn special_files_keep_their_type_and_number() {
+    let service = Service::start().await;
+    let (a, b) = (
+        service.mount(options()).await,
+        service.mount(options()).await,
+    );
+    let (root, user) = (Cred::root(), Cred::new(100, 100, [].into()));
+    let tmp = a.create(&root, ROOT, b"tmp", New::Dir, 0o1777).await;
+    let tmp = tmp.unwrap().ino;
+    let number = device(259, 70_000).unwrap();
+    assert_eq!(device_parts(number), (259, 70_000));
+    assert_eq!(device(1 << 12, 0), None);
+    for (name, kind) in [
+        ("fifo", Kind::Fifo),
+        ("socket", Kind::Socket),
+        ("char", Kind::Char),
+        ("block", Kind::Block),
+    ] {
+        let is_device = matches!(kind, Kind::Char | Kind::Block);
+        let new = || New::Special(kind, number);
+        let made = a.create(&user, tmp, name.as_bytes(), new(), 0o640).await;
+        let made = if is_device {
+            assert_eq!(made, Err(Errno(libc::EPERM)));
+            a.create(&root, tmp, name.as_bytes(), new(), 0o640).await
+        } else {
+            made
+        };
+        let made = made.unwrap();
+        let seen = b.lookup(&root, tmp, name.as_bytes()).await.unwrap();
+        assert_eq!(seen, made);
+        let expected = (kind, 0o640, 1, if is_device { number } else { 0 });
+        assert_eq!((seen.kind, seen.mode, seen.nlink, seen.rdev), expected);
+        let opened = b.open(&root, seen.ino, libc::O_RDWR).await;
+        assert_eq!(opened.err(), Some(Errno(libc::ENXIO)));
+    }
+    let report = append_fs::check::check(&b, true).await.unwrap();
+    assert_eq!((report.special, report.problems.len()), (4, 0));
+    // A new gateway reads the same from a checkpoint.
+    let fresh = service.mount(options()).await;
+    let names = [b"fifo".as_slice(), b"block"];
+    for name in names {
+        let before = b.lookup(&root, tmp, name).await;
+        assert_eq!(fresh.lookup(&root, tmp, name).await, before);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ranges_can_be_allocated_and_cleared() {
+    let service = Service::start().await;
+    let (a, b) = (
+        service.mount(options()).await,
+        service.mount(options()).await,
+    );
+    let cred = Cred::root();
+    let flags = libc::O_RDWR | libc::O_CREAT;
+    let file = a.open_name(&cred, ROOT, b"f", flags, 0o6755).await.unwrap();
+    let mut random = Random(5);
+    let mut model = random.bytes(200_000);
+    let data = model.clone().into();
+    file.write(Some(0), data, None, false).await.unwrap();
+    for round in 0..40 {
+        let start = random.below(250_000);
+        let end = start + 1 + random.below(60_000);
+        let (clear, grow) = (round % 3 > 0, round % 3 < 2);
+        file.allocate((start, end), clear, grow, None)
+            .await
+            .unwrap();
+        let (start, end) = (start as usize, end as usize);
+        if grow {
+            model.resize(model.len().max(end), 0);
+        }
+        if clear {
+            let size = model.len();
+            model[start.min(size)..end.min(size)].fill(0);
+        }
+        let read = b.volume.read(file.ino, 0, 1 << 20, None).await.unwrap();
+        assert!(read == model, "round {round}");
+    }
+    let mode = || async { b.getattr(file.ino).await.unwrap().mode };
+    assert_eq!(mode().await, 0o6755);
+    file.allocate((0, 1), true, false, Some(0)).await.unwrap();
+    assert_eq!(mode().await, 0o755);
+    // Without permission to execute, the group's bit stays for a member of the group.
+    let set = SetAttr {
+        mode: Some(0o2644),
+        ..SetAttr::default()
+    };
+    a.setattr(&cred, file.ino, set, true, None).await.unwrap();
+    file.allocate((0, 1), true, false, Some(0)).await.unwrap();
+    assert_eq!(mode().await, 0o2644);
+    file.allocate((0, 1), true, false, Some(1)).await.unwrap();
+    assert_eq!(mode().await, 0o644);
+    let reader = a.open(&cred, file.ino, libc::O_RDONLY).await.unwrap();
+    let refused = reader.allocate((0, 1), false, true, None).await;
+    assert_eq!(refused, Err(Errno(libc::EBADF)));
+    // The volume holds 1 TiB, so no file can be larger.
+    let size = (1 << 40) + 1;
+    let huge = file.allocate((0, size), false, true, None).await;
+    assert_eq!(huge, Err(Errno(libc::ENOSPC)));
+    let end = write(&b, file.ino, Some(size - 1), vec![1]).await;
+    assert_eq!(end, Err(Errno(libc::EFBIG)));
+    let report = append_fs::check::check(&b, true).await.unwrap();
+    assert_eq!(report.problems, [""; 0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_wait_for_room_in_the_append_service() {
+    let service = Service::start().await;
+    let hasty = Options {
+        deadline: Duration::from_millis(100),
+        ..options()
+    };
+    let (patient, hasty) = (service.mount(options()).await, service.mount(hasty).await);
+    let cred = Cred::root();
+    let flags = libc::O_RDWR | libc::O_CREAT;
+    let file = patient.open_name(&cred, ROOT, b"f", flags, 0o644).await;
+    let ino = file.unwrap().ino;
+    // One travels in the journal and the other in an object of its own.
+    for size in [100, 100_000] {
+        service.faults.full.store(true, Ordering::SeqCst);
+        let refused = write(&hasty, ino, Some(0), vec![1; size]).await;
+        assert_eq!(refused, Err(Errno(libc::ENOSPC)));
+        let writer = tokio::spawn({
+            let patient = patient.clone();
+            async move { write(&patient, ino, Some(0), vec![2; size]).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!writer.is_finished());
+        service.faults.full.store(false, Ordering::SeqCst);
+        writer.await.unwrap().unwrap();
+        let read = hasty.volume.read(ino, 0, size, None).await.unwrap();
+        assert!(read == vec![2; size]);
+    }
+}
+
 fn exclusive(owner: u64) -> Lock {
     Lock {
         class: LockClass::Posix,
@@ -741,6 +937,54 @@ async fn permissions_follow_the_callers_identity() {
         [b".".to_vec(), b"..".to_vec(), b"mine".to_vec()].into()
     );
     assert_eq!(fs.getattr(tmp).await.unwrap().kind, Kind::Dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_id_bits_go_when_others_change_a_file() {
+    let service = Service::start().await;
+    let fs = service.mount(options()).await;
+    let (root, user) = (Cred::root(), Cred::new(100, 100, [].into()));
+    let size = SetAttr {
+        size: Some(0),
+        ..SetAttr::default()
+    };
+    let owner = SetAttr {
+        uid: Some(7),
+        ..SetAttr::default()
+    };
+    // The set-group-ID bit means nothing without permission to execute.
+    for (index, (before, after)) in [(0o6777, 0o777), (0o6767, 0o2767)].into_iter().enumerate() {
+        for change in 0..5 {
+            let name = format!("{index}-{change}");
+            let name = name.as_bytes();
+            let file = fs.create(&root, ROOT, name, New::File, before).await;
+            let ino = file.unwrap().ino;
+            for (cred, expected) in [(&root, before), (&user, after)] {
+                let flags = libc::O_WRONLY | libc::O_TRUNC;
+                match change {
+                    0 => drop(fs.open(cred, ino, flags).await.unwrap()),
+                    1 => {
+                        let flags = flags | libc::O_CREAT;
+                        drop(fs.open_name(cred, ROOT, name, flags, 0).await.unwrap());
+                    }
+                    2 => drop(fs.setattr(cred, ino, size, false, None).await.unwrap()),
+                    3 => {
+                        let file = fs.open(cred, ino, libc::O_WRONLY).await.unwrap();
+                        let data = Bytes::from_static(b"x");
+                        let clear = !cred.keeps_ids;
+                        file.write(None, data, None, clear).await.unwrap();
+                    }
+                    // A new owner is reason enough, whoever sets it.
+                    _ if cred.uid != 0 => {
+                        fs.setattr(&root, ino, owner, false, None).await.unwrap();
+                    }
+                    _ => {}
+                }
+                let mode = fs.getattr(ino).await.unwrap().mode;
+                assert_eq!(mode, expected, "change {change} of {before:o}");
+            }
+        }
+    }
 }
 
 /// Several clients pass a growing file around. Each checks that no gateway

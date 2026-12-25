@@ -29,6 +29,14 @@ pub enum Kind {
     Dir,
     #[n(2)]
     Symlink,
+    #[n(3)]
+    Fifo,
+    #[n(4)]
+    Socket,
+    #[n(5)]
+    Char,
+    #[n(6)]
+    Block,
 }
 
 impl Kind {
@@ -39,6 +47,10 @@ impl Kind {
             Kind::File => libc::S_IFREG as u32,
             Kind::Dir => libc::S_IFDIR as u32,
             Kind::Symlink => libc::S_IFLNK as u32,
+            Kind::Fifo => libc::S_IFIFO as u32,
+            Kind::Socket => libc::S_IFSOCK as u32,
+            Kind::Char => libc::S_IFCHR as u32,
+            Kind::Block => libc::S_IFBLK as u32,
         }
     }
 
@@ -48,8 +60,30 @@ impl Kind {
             Kind::File => libc::DT_REG,
             Kind::Dir => libc::DT_DIR,
             Kind::Symlink => libc::DT_LNK,
+            Kind::Fifo => libc::DT_FIFO,
+            Kind::Socket => libc::DT_SOCK,
+            Kind::Char => libc::DT_CHR,
+            Kind::Block => libc::DT_BLK,
         }
     }
+
+    /// Whether the kernel implements files of this kind, and the volume only
+    /// keeps their names and attributes.
+    pub fn special(self) -> bool {
+        !matches!(self, Kind::File | Kind::Dir | Kind::Symlink)
+    }
+}
+
+/// The 32-bit form in which Linux and volumes store a device number. `None`
+/// if it does not fit.
+pub fn device(major: u32, minor: u32) -> Option<u32> {
+    let fits = major < 1 << 12 && minor < 1 << 20;
+    fits.then_some(minor & 0xff | major << 8 | (minor & !0xff) << 12)
+}
+
+/// The major and minor number in the result of `device`.
+pub fn device_parts(device: u32) -> (u32, u32) {
+    (device >> 8 & 0xfff, device & 0xff | device >> 12 & !0xff)
 }
 
 /// Inode attributes. Times are nanoseconds since the Unix epoch.
@@ -79,6 +113,9 @@ pub struct Attr {
     /// Changes whenever the inode, its bytes or its entries change.
     #[n(10)]
     pub version: u64,
+    /// The number of a character or block device, as `device` encodes it.
+    #[cbor(n(11), default)]
+    pub rdev: u32,
 }
 
 /// A path relative to an open directory, or to the volume root.

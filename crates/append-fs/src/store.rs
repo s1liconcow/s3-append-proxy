@@ -18,11 +18,15 @@ pub struct Store {
 /// The journal had a different length than the append required.
 pub struct Conflict;
 
+/// The append service has no room. A local tier says so while it waits for the
+/// bucket to take older data.
+fn full(error: &Error) -> bool {
+    matches!(error, Error::Status(code) if code.as_u16() == 507)
+}
+
 fn transient(error: &Error) -> bool {
     match error {
-        Error::Status(code) => {
-            code.is_server_error() && code.as_u16() != 507 || matches!(code.as_u16(), 408 | 429)
-        }
+        Error::Status(code) => code.is_server_error() || matches!(code.as_u16(), 408 | 429),
         Error::Transport(_) | Error::Timeout | Error::Response => true,
         _ => false,
     }
@@ -47,16 +51,28 @@ impl Store {
         format!("{}/{name}", self.base)
     }
 
+    /// How long to repeat a call that got this error.
+    fn patience(&self, error: &Error) -> Duration {
+        // The service works, but its bucket may be slow to make room.
+        self.deadline * if full(error) { 4 } else { 1 }
+    }
+
     /// Repeat an idempotent call through transient failures until the deadline.
     async fn retry<T, F: Future<Output = Result<T, Error>>>(
         &self,
         mut call: impl FnMut() -> F,
     ) -> Result<T, Error> {
-        let limit = Instant::now() + self.deadline;
+        let start = Instant::now();
         let mut pause = Duration::from_millis(2);
         loop {
             match call().await {
-                Err(error) if transient(&error) && Instant::now() + pause < limit => {
+                Err(error)
+                    if transient(&error) && start.elapsed() + pause < self.patience(&error) =>
+                {
+                    if full(&error) {
+                        // Newer calls ask more often and would take the room first.
+                        pause = pause.min(Duration::from_millis(100));
+                    }
                     let mut jitter = [0];
                     let _ = getrandom::fill(&mut jitter);
                     tokio::time::sleep(pause * (128 + u32::from(jitter[0])) / 256).await;
@@ -145,6 +161,14 @@ impl Store {
     }
 }
 
+/// The error of a program whose data could not be stored.
+pub fn errno(error: &anyhow::Error) -> i32 {
+    match error.downcast_ref() {
+        Some(error) if full(error) => libc::ENOSPC,
+        _ => libc::EIO,
+    }
+}
+
 pub fn pack_name(id: u128) -> String {
     format!("pack/{id:032x}")
 }
@@ -157,9 +181,9 @@ mod tests {
     use axum::http::StatusCode;
 
     #[test]
-    fn full_storage_is_not_retried() {
+    fn refusals_are_not_retried() {
         let status = |code| transient(&Error::Status(StatusCode::from_u16(code).unwrap()));
-        assert!(status(503) && status(429) && status(500));
-        assert!(!status(507) && !status(409) && !status(401));
+        assert!(status(503) && status(429) && status(500) && status(507));
+        assert!(!status(409) && !status(401));
     }
 }

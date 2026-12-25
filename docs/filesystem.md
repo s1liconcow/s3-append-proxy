@@ -67,7 +67,29 @@ curl -X DELETE "$F/report.csv"
 - **Mappings.** FUSE supports `mmap`, from Linux 6.6 on also shared and writable. A page keeps the contents it had when the mapping first used it, so a mapping does not follow later changes from elsewhere. Changes made through a mapping are stored on `msync`, on close, or when the kernel writes them back.
 - **Appends.** `O_APPEND` writes from different hosts never overlap. NFSv3 has no append operation, so over NFS only one host at a time should append to a file. A file opened with `O_APPEND` bypasses the kernel's page cache, because the cache would split some appends in two.
 - **Locks.** `flock` and `fcntl` locks work between hosts over FUSE and `LD_PRELOAD`. NFS clients must mount with `nolock`, which keeps locks local to the client.
+- **Full storage.** If the local tier of the append service is full until its bucket has taken older data, writes wait for up to 2 minutes and then return `ENOSPC`. Writes beyond the volume's capacity return `EDQUOT`, or `EFBIG` if the file alone would exceed it.
 - **Failures.** A gateway that crashes or hangs while it holds a [read grant](#read-grants) delays the next change by up to 0.4 seconds. It loses its locks after `--lease-seconds`, 60 by default. If a gateway loses contact for longer than that, its open files return `ESTALE`. Damaged or missing data returns an error and never zeros.
+
+## POSIX
+
+A FUSE mount on Linux passes [pjdfstest](https://github.com/pjd/pjdfstest), and the generic tests of [xfstests](https://github.com/kdave/xfstests) that apply to it, except for the differences below. Both run in CI in the default strict mode, as described under [Tests](#tests). xfstests leaves out most of its tests by itself, because they need a block device or an optional feature that volumes lack.
+
+- **Files.** Regular files, directories, symbolic and hard links, fifos, sockets and device files work. An unlinked file and a removed directory stay usable while they are open.
+- **Set-ID bits.** Changing a file's contents or owner clears them, as on a local filesystem.
+- **`fallocate`** extends a file, zeroes a range or punches a hole. It cannot reserve space beyond the end of a file, or insert or remove a range.
+- **File handles** from `name_to_handle_at` stay valid until the file is deleted, also after a restart of the gateway.
+- **Mount options.** `-o dev` lets programs open devices through the volume, and `-o suid` honors set-ID bits of programs. Both are off by default. `-o ro` and `-o noexec` restrict a mount.
+
+Known differences, with the tests that show them:
+
+- Reading does not update access times, as with the mount option `noatime` (generic/003 and generic/192).
+- **Do not write to the same page through `write` and a shared, writable mapping at the same moment.** In strict mode `write` bypasses the page cache, so a program that faults the page in during the call can later store the old contents over it. With `--max-staleness-ms` above 0, both use the page cache and this cannot happen on one host (generic/344 and generic/346).
+- `/proc/locks` does not list locks, because the kernel shows none that a FUSE server keeps (generic/504).
+- Each small append is stored on its own, so millions of them take hours (generic/069).
+- `stat` counts holes as allocated blocks, so `du` shows the size of a sparse file and not what it stores.
+- There are no extended attributes, ACLs, reflinks, `O_TMPFILE` files or atomic exchanges of two names.
+
+**Upgrade all gateways of a volume before creating a fifo, socket or device file.** Older versions cannot read a volume that contains one.
 
 ## Access control
 
@@ -82,7 +104,7 @@ The library handles paths below `S3AFS_ROOT` in dynamically linked glibc program
 - Static programs, Go programs that make their own system calls, and setuid programs bypass it. They see no such path, or get an error on an inherited file.
 - The kernel cannot execute a file from the volume.
 - A private `mmap` reads a copy of the file into memory. A shared one fails with `ENODEV`. Use FUSE for shared mappings.
-- `freopen` onto the volume, `fallocate`, special files and extended attributes are not supported.
+- `freopen` onto the volume, `fallocate`, creating or opening special files, and extended attributes are not supported.
 - An unreachable gateway is an error. The library never falls back to a local path.
 
 ## macOS
@@ -117,6 +139,7 @@ What differs from Linux:
 - **Sleep.** A Mac that sleeps for longer than `--lease-seconds` can lose its locks, and files it had open can return `ESTALE`. Raise that limit on laptops.
 - **Extended attributes.** Volumes have none, so macOS puts those of a file `name` on a mount in a second file, `._name`. Finder tags, download marks and resource forks work this way, and other hosts see the `._*` files. macOS also puts a tag of its own, `com.apple.provenance`, on nearly every file that some apps create. A gateway on macOS does not store a `._*` file that holds only this tag, because such files break git repositories and slow everything down. Start it with `--apple-double keep` to store them too, and give a gateway on Linux `--apple-double filter` if Macs mount it over NFS.
   When several processes give the same file its first extended attribute at the same moment, some of them can get `EPERM`.
+- **Fifos and sockets.** A fifo can be created on a mount and has the right type everywhere, but macOS refuses to open one there. Sockets on a mount have not been tried.
 - **HTTP errors.** The `errno` in an error reply is the Linux number on every system.
 - **Locks.** On a mount, prefer `fcntl` locks, as SQLite takes them, to `flock`. When processes keep opening and closing the same file, the NFS client of macOS can take one process for another and let both hold an exclusive `flock`. The preload library does not have this problem.
 - **Mixed hosts.** Volumes are stored in the same way on macOS and Linux, but no test has shared one between the two yet.
@@ -191,6 +214,11 @@ cargo test --locked -p append-fs -p append-fs-client
 sudo python3 crates/append-fs/tests/frontends.py            # Add --rustfs for an S3 server in Docker.
 sudo python3 crates/append-fs/tests/attributes.py           # Kernels that keep attributes.
 sudo python3 crates/append-fs/tests/frontends.py --embedded # One process, on this disk.
+# Public suites. They need Linux with GNU coreutils, and xfstests also needs Docker.
+sudo apt-get install acl attr automake bc fio fuse3 gawk libacl1-dev libaio-dev libtool \
+  libtool-bin psmisc uuid-dev xfslibs-dev xfsprogs
+sudo python3 crates/append-fs/tests/posix.py pjdfstest
+sudo python3 crates/append-fs/tests/posix.py xfstests       # Or name tests, such as generic/001.
 python3 crates/append-fs/tests/benchmark.py
 # On macOS, without sudo:
 brew install bash coreutils diffutils findutils gnu-sed gnu-tar
@@ -201,3 +229,5 @@ python3 scripts/install-verifier.py
 ```
 
 The Rust tests compare several gateways with a reference model while requests fail or lose their replies. `frontends.py` makes every change through each access method and checks it through all the others on a second gateway. It also runs concurrent appends, unmodified programs, locks and a gateway crash, and ends with a full volume check. With `--embedded`, the second gateway runs the append service, and is killed and restarted before that check. `attributes.py` grows files through two gateways while processes on both mounts check that no size ever goes back. It also changes files over NFS and HTTP behind a mount's back. The verify-local campaign replays seeded sequences of changes with a failed commit, a lost reply, a killed gateway and a gateway paused past its lease. `verify.filesystem-mutant.json` runs it against a store that ignores append offsets, and must fail.
+
+`posix.py` fetches pjdfstest and xfstests at fixed commits, adds the users and the mount helper that xfstests needs, and runs them on strict FUSE mounts. For xfstests it runs the group `quick`, without the tests in [`xfstests-differences.txt`](../crates/append-fs/tests/xfstests-differences.txt), and `--group auto` adds the slower ones.
