@@ -10,6 +10,7 @@
     - {title: Redis, url: /guide/redis.html}
     - {title: Kafka, url: /guide/kafka.html}
     - {title: Small database, url: /guide/key-value-and-sql.html}
+    - {title: SQLite, url: /guide/sqlite.html}
     - {title: Live event log, url: /guide/shared-log.html}
     - {title: Faster S3, url: /guide/s3-gateway.html}
     - {title: Virtual disk, url: /guide/block-disk.html}
@@ -32,6 +33,7 @@
     - {title: Kafka, url: /kafka/}
     - {title: etcd, url: /etcd/}
     - {title: Rust and Python clients, url: /crates/s3-proxy-client/}
+    - {title: SQLite databases, url: /crates/append-sqlite/}
     - {title: NBD disk, url: /crates/append-nbd/}
     - {title: Deployments, url: /deploy/}
     - {title: Cloudflare append Worker, url: /docs/cloudflare-r2.html}

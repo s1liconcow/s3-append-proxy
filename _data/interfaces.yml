@@ -51,6 +51,20 @@
     - Look things up by name, or use SQL.
     - Several programs can share one database.
     - Each change is saved completely or not at all.
+- id: sqlite
+  name: SQLite
+  guide: sqlite
+  what: Open one SQLite database from many computers. Copy it in a moment, or go back to how it was ten minutes ago.
+  lang: sh
+  code: |
+    sqlite3 :memory: '.load target/release/libappend_sqlite' \
+      '.open file:app.db?vfs=s3append' 'SELECT * FROM notes'
+
+    target/release/append-sqlite branch app.db before-that --ago 10m
+  points:
+    - Use the SQL and the SQLite tools you already know.
+    - No database server to run.
+    - Loads only the parts you read.
 - id: log
   name: Live event log
   guide: shared-log

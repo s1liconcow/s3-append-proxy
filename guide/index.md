@@ -16,6 +16,7 @@ S3 Append Proxy is a small program that sits between your software and your clou
 | Store carts, sessions, counters or queues | [Redis](redis.md) |
 | Pass events between systems | [Kafka](kafka.md) |
 | Give a program its own database | [Small database](key-value-and-sql.md) |
+| Open one SQLite database from many computers | [SQLite](sqlite.md) |
 | Collect events and watch them live | [Live event log](shared-log.md) |
 | Speed up apps that already use S3 | [Faster S3](s3-gateway.md) |
 | Give a virtual machine a disk | [Virtual disk](block-disk.md) |
