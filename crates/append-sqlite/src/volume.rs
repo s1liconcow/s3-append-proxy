@@ -245,41 +245,19 @@ impl Volume {
         Ok(())
     }
 
-    /// Forget what was written if it is what was there before, which is how SQLite undoes
-    /// changes that it had to write before the end of a transaction.
+    /// Forget what was written if SQLite has rolled it back, after it had to write pages
+    /// before the end of a transaction.
     pub async fn undo(&mut self) -> Result<()> {
-        // Every other commit has a new change counter in the first page.
+        // Every commit counts up in the first page. The other pages do not tell, because
+        // SQLite does not restore those that were free.
         let mut counters = [[0; 4]; 2];
         self.read_at(24, &mut counters[0]).await?;
         let dirty = std::mem::take(&mut self.dirty);
         let result = self.read_at(24, &mut counters[1]).await;
-        self.dirty = dirty;
-        result?;
-        if counters[0] == counters[1] && self.is_unchanged().await? {
-            self.dirty.clear();
+        if counters[0] != counters[1] || self.size != self.state.size || result.is_err() {
+            self.dirty = dirty;
         }
-        Ok(())
-    }
-
-    /// Whether `commit` would change nothing.
-    async fn is_unchanged(&mut self) -> Result<bool> {
-        if self.size != self.state.size {
-            return Ok(false);
-        }
-        let dirty = std::mem::take(&mut self.dirty);
-        let mut same = true;
-        for (block, bytes) in &dirty {
-            let mut stored = vec![0; BLOCK];
-            let read = self
-                .read_at(u64::from(*block) * BLOCK as u64, &mut stored)
-                .await;
-            if read.is_err() || stored != *bytes {
-                same = false;
-                break;
-            }
-        }
-        self.dirty = dirty;
-        Ok(same)
+        result
     }
 
     /// Store everything written since the last commit, or fail with [`Conflict`] if

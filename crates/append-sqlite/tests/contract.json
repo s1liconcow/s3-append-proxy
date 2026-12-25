@@ -1,0 +1,11 @@
+{
+  "workers": 2,
+  "seed_commits": 70,
+  "properties": {
+    "sqlite.contents": "After every action, each connection and a fresh process read exactly the rows of the confirmed transactions.",
+    "sqlite.atomicity": "Of two overlapping write transactions the second to commit is refused with SQLITE_BUSY_SNAPSHOT and leaves nothing behind.",
+    "sqlite.publication": "A transaction stores one commit, also if a request failed before it took effect or its reply was lost, and a refused one stores none.",
+    "sqlite.recovery": "After a writer is killed, its last transaction is there completely if its commit was stored, and not at all otherwise.",
+    "sqlite.branches": "A branch keeps its rows whatever happens to its parent, changes to it do not reach its parent, and maintenance or deletion of one leaves the other intact."
+  }
+}

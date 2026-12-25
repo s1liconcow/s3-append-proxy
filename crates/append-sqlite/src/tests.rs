@@ -378,12 +378,26 @@ fn transactions_are_serializable() {
 
 #[test]
 fn undoing_written_pages_never_conflicts() {
-    let (_runtime, _client) = database(c"spill", Options::default());
+    let (runtime, client) = database(c"spill", Options::default());
     let mut db = connect("spill", "spill").unwrap();
     let other = connect("spill", "spill").unwrap();
     db.execute_batch("PRAGMA cache_size=2; CREATE TABLE t(id INTEGER PRIMARY KEY, x BLOB);")
         .unwrap();
     db.execute_batch("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<500) INSERT INTO t SELECT i, zeroblob(1000) FROM n").unwrap();
+    // Rolling back does not restore the contents of free pages.
+    db.execute_batch("CREATE TABLE u AS SELECT randomblob(1000) FROM t; DROP TABLE u;")
+        .unwrap();
+    let commits = || {
+        runtime
+            .block_on(crate::info(&client, "spill"))
+            .unwrap()
+            .position
+    };
+    let before = commits();
+    let tx = db.transaction().unwrap();
+    tx.execute("UPDATE t SET x = randomblob(1200)", []).unwrap();
+    tx.rollback().unwrap();
+    assert_eq!(commits(), before);
     for round in 0..3 {
         let tx = db.transaction().unwrap();
         tx.execute("UPDATE t SET x = randomblob(1200)", []).unwrap();
