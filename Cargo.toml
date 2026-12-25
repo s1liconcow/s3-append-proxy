@@ -8,7 +8,7 @@ members = [
     "crates/append-journal",
     "crates/append-nbd",
     "crates/append-nbdkit",
-    "crates/append-pages",
+    "crates/append-sqlite",
     "crates/append-proxy",
     "crates/append-sim",
     "crates/append-verification",

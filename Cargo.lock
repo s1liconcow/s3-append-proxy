@@ -202,25 +202,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "append-pages"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "clap",
- "fuser",
- "futures",
- "getrandom 0.4.3",
- "hex",
- "libc",
- "rusqlite",
- "s3-proxy-client",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "append-proxy"
 version = "0.1.0"
 dependencies = [
@@ -273,6 +254,26 @@ dependencies = [
  "serde",
  "serde_json",
  "verify-protocol",
+]
+
+[[package]]
+name = "append-sqlite"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "append-proxy",
+ "axum",
+ "bytes",
+ "clap",
+ "futures",
+ "getrandom 0.4.3",
+ "hex",
+ "object_store",
+ "rusqlite",
+ "s3-proxy-client",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
