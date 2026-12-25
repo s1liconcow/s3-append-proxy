@@ -1,0 +1,43 @@
+- title: Start here
+  pages:
+    - {title: All guides, url: /guide/}
+    - {title: Get started, url: /guide/getting-started.html}
+    - {title: Choose a storage mode, url: /guide/storage-modes.html}
+- title: Interfaces
+  pages:
+    - {title: Append API, url: /guide/append-api.html}
+    - {title: Shared log and live tail, url: /guide/shared-log.html}
+    - {title: S3 gateway, url: /guide/s3-gateway.html}
+    - {title: Shared filesystem, url: /guide/filesystem.html}
+    - {title: Redis, url: /guide/redis.html}
+    - {title: Kafka, url: /guide/kafka.html}
+    - {title: etcd, url: /guide/etcd.html}
+    - {title: Key-value and SQL, url: /guide/key-value-and-sql.html}
+    - {title: Block disk, url: /guide/block-disk.html}
+- title: Run it
+  pages:
+    - {title: Deploy, url: /guide/deploy.html}
+    - {title: Cloudflare Workers, url: /guide/cloudflare.html}
+    - {title: Operate, url: /guide/operate.html}
+- title: Reference
+  pages:
+    - {title: Append semantics, url: /docs/s3-semantics.html}
+    - {title: Shared WAL, url: /docs/shared-wal.html}
+    - {title: Local and replicated tiers, url: /docs/local-tier.html}
+    - {title: S3 gateway, url: /docs/s3-api.html}
+    - {title: Filesystem, url: /docs/filesystem.html}
+    - {title: Redis, url: /redis/}
+    - {title: Kafka, url: /kafka/}
+    - {title: etcd, url: /etcd/}
+    - {title: Rust and Python clients, url: /crates/s3-proxy-client/}
+    - {title: NBD disk, url: /crates/append-nbd/}
+    - {title: Deployments, url: /deploy/}
+    - {title: Cloudflare append Worker, url: /docs/cloudflare-r2.html}
+    - {title: Cloudflare S3 gateway, url: /docs/cloudflare-native.html}
+- title: Benchmarks and tests
+  pages:
+    - {title: Comparison with S2 Lite, url: /docs/s2-benchmark.html}
+    - {title: Metadata traffic, url: /docs/snapshot-benchmark.html}
+    - {title: Append planner tests, url: /docs/verification.html}
+    - {title: S3 service tests, url: /docs/service-verification.html}
+    - {title: SSD and Raft tests, url: /docs/tier-verification.html}

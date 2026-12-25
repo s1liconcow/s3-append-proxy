@@ -1,0 +1,125 @@
+- id: api
+  name: HTTP append API
+  guide: append-api
+  what: Add bytes to an object from anything that speaks HTTP. Offsets keep writers in order, and a repeated request returns its first receipt and adds nothing.
+  lang: sh
+  code: |
+    curl http://127.0.0.1:8787/v1/objects/logs/example \
+      -H 'Idempotency-Key: record-1' -H 'Append-Offset: 0' \
+      --data-binary 'hello '
+  points:
+    - Read the whole object or a byte range while others append.
+    - Two writers that expect the same offset get one success and one conflict.
+    - Every segment is checked against its SHA-256 before it is returned.
+- id: log
+  name: Shared log
+  guide: shared-log
+  what: Group many small writes from many keys into one storage commit, send batches, and follow new bytes live.
+  lang: sh
+  code: |
+    target/release/append-proxy --shared-wal \
+      --bucket "$APPEND_S3_BUCKET" --prefix events-v1 --max-inflight 128
+
+    curl -N 'http://127.0.0.1:8787/v1/tail/build/42?offset=0'
+  points:
+    - A batch commits all of its records or none.
+    - Tails are server-sent events that resume where a reader stopped.
+    - Optional retention keeps only the last records of each key.
+- id: fs
+  name: Shared filesystem
+  guide: filesystem
+  what: Mount one volume on many hosts. A change made through any access method is visible through all others when the call returns.
+  lang: sh
+  code: |
+    s3afs format --volume team
+    s3afs serve --volume team --mount /tmp/team \
+      --http 127.0.0.1:9000 --nfs 127.0.0.1:2049
+    echo 'ready' >> /tmp/team/status
+  points:
+    - FUSE, NFSv3, LD_PRELOAD, HTTP, C and Rust access to the same files.
+    - Appends from different hosts never overlap, and file locks work between hosts.
+    - Runs on Linux, and on macOS 26 without macFUSE.
+- id: redis
+  name: Redis
+  guide: redis
+  what: The Redis OSS 7.2.17 engine, with its append-only file committed through the append service before each reply.
+  lang: sh
+  code: |
+    S3_REDIS_NAME=orders target/release/s3-redis-server --port 6379 \
+      -- --ssd-dir .local/redis-ssd --allow-retire
+
+    redis-cli RPUSH jobs first second
+  points:
+    - Works with any RESP2 or RESP3 client.
+    - Reads are served from memory.
+    - Background checkpoints keep restarts short.
+- id: kafka
+  name: Kafka
+  guide: kafka
+  what: Kafka 4.4.0 brokers and controllers that keep their logs, offsets and transactions in the append service.
+  lang: sh
+  code: |
+    kafka/serve broker-1 --create --cache-dir .local/kafka-cache \
+      -- --ssd-dir .local/kafka-ssd --allow-retire
+  points:
+    - Ordinary Kafka clients connect over ordinary listeners.
+    - The local cache is disposable. A fresh gateway rebuilds it from the journal.
+    - Topics, compaction, consumer groups and transactions work as in Kafka.
+- id: etcd
+  name: etcd
+  guide: etcd
+  what: etcd 3.7.4 with its Raft log and snapshots in the append service.
+  lang: sh
+  code: |
+    target/release/append-etcd --endpoint http://127.0.0.1:8787 \
+      --allow-http --journal member-a --create
+
+    etcdctl put /example/message hello
+  points:
+    - The gRPC and HTTP/JSON APIs of etcd, with its own flags and TLS setup.
+    - A member can be rebuilt on a new machine from its journal.
+    - Run one member, or a cluster with one journal for each.
+- id: sql
+  name: Key-value and SQL
+  guide: key-value-and-sql
+  what: An ordered key-value tree and SQLite that live in one append log. Your program is the database server.
+  lang: python
+  code: |
+    client = AppendClient("http://127.0.0.1:8787", allow_http=True)
+    with BTree(client, "catalog").transaction() as entries:
+        entries[b"A-100"] = b"Travel mug"
+
+    engine = create_engine("sqlite+append://",
+        connect_args={"client": client, "name": "catalog"})
+  points:
+    - Rust and Python clients, with a SQLAlchemy dialect.
+    - SQL can join its own tables with the key-value tree.
+    - A competing commit raises a conflict and never overwrites.
+- id: disk
+  name: Block disk
+  guide: block-disk
+  what: A sparse disk for a virtual machine or a local filesystem, exported over NBD or opened from Rust.
+  lang: sh
+  code: |
+    nbdkit -f -t 16 -U "$PWD/.local/nbd/disk.sock" \
+      "$PWD/target/release/libappend_nbdkit.so" \
+      endpoint=http://127.0.0.1:8787 allow-http=true \
+      volume=disk-1 create-size=1G
+  points:
+    - Each write completes when the append service has it.
+    - Opening a disk shuts out the host that used it before.
+    - Holes take no space.
+- id: s3
+  name: S3 gateway
+  guide: s3-gateway
+  what: Point an S3 SDK or the AWS CLI at the gateway. It forwards the full S3 API and can cache reads and acknowledge uploads from an SSD.
+  lang: sh
+  code: |
+    target/release/append-proxy \
+      --s3-api-upstream https://s3.us-west-2.amazonaws.com \
+      --region us-west-2 --ssd-dir .local/s3-gateway \
+      --s3-cache-ttl-ms 1000
+  points:
+    - No list of supported operations. Your S3 provider answers what it supports.
+    - Reuse of listings, metadata and objects for a time you choose.
+    - Optional writeback replies once an upload is on the SSD.

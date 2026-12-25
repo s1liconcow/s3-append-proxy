@@ -1,0 +1,4 @@
+---
+layout: null
+---
+{% assign first = true %}[{% for group in site.data.nav %}{% for item in group.pages %}{% assign p = site.pages | where: "url", item.url | first %}{% if p %}{% unless first %},{% endunless %}{% assign first = false %}{"title":{{ item.title | jsonify }},"group":{{ group.title | jsonify }},"url":{{ item.url | relative_url | jsonify }},"text":{{ p.content | markdownify | strip_html | normalize_whitespace | jsonify }}}{% endif %}{% endfor %}{% endfor %}]

@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>{% include head.html %}</head>
+<body>
+{% include header.html %}
+<div class="docs" data-repo="{{ site.repo_url }}/blob/main/" data-root="{{ '/' | relative_url }}">
+  <details class="side" open>
+    <summary>Browse the docs</summary>
+    <nav aria-label="Docs">
+      {% for group in site.data.nav %}
+      <h2>{{ group.title }}</h2>
+      <ul>{% for item in group.pages %}<li><a href="{{ item.url | relative_url }}"{% if item.url == page.url %} aria-current="page"{% endif %}>{{ item.title }}</a></li>{% endfor %}</ul>
+      {% endfor %}
+    </nav>
+  </details>
+  <main id="content" class="prose">
+    {{ content }}
+    <p class="edit"><a href="{{ site.repo_url }}/blob/main/{{ page.path }}">View or edit this page on GitHub</a></p>
+  </main>
+  <aside class="toc" aria-label="On this page" hidden></aside>
+</div>
+{% include footer.html %}
+</body>
+</html>

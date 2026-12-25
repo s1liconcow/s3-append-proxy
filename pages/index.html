@@ -3,22 +3,28 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="An interactive explainer for S3 Append Proxy: idempotent APPEND for S3, a caching S3 gateway, and the B+ tree, SQL, block disk, Redis and Kafka built on top.">
+  <meta name="description" content="An interactive explainer for S3 Append Proxy: idempotent APPEND for S3, a caching S3 gateway, and the B+ tree, SQL, block disk, filesystem, Redis, Kafka and etcd built on top.">
   <meta name="color-scheme" content="light">
-  <title>S3 Append Proxy · Interactive explainer</title>
+  <title>How it works · S3 Append Proxy</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&amp;family=IBM+Plex+Sans:wght@400;500;600;700&amp;display=swap">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;family=Space+Grotesk:wght@500;600&amp;display=swap">
+  <link rel="icon" href="../assets/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="./site.css">
   <script type="module" src="./app.mjs"></script>
 </head>
 <body>
   <header class="masthead">
     <div class="wrap nav">
-      <a class="wordmark" href="./">
-        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 11v6c0 1.7 3.6 3 8 3"/><path d="M18 15v6M15 18h6"/></svg>
-        s3-append-proxy
-      </a>
+      <a class="wordmark" href="../"><img src="../assets/icon.svg" width="26" height="26" alt="">s3-append-proxy</a>
+      <nav aria-label="Main">
+        <a href="../guide/">Docs</a>
+        <a href="./" aria-current="page">How it works</a>
+        <a href="../guide/deploy.html">Deploy</a>
+        <a href="https://github.com/s1liconcow/s3-append-proxy">GitHub</a>
+      </nav>
+    </div>
+    <div class="wrap jump">
       <nav aria-label="Sections">
         <a href="#map">Capabilities</a>
         <a href="#protocol">Protocol</a>
@@ -29,19 +35,17 @@
         <a href="#verification">Verification</a>
         <a href="#limits">Limits</a>
       </nav>
-      <a class="source-link" href="https://github.com/s1liconcow/s3-append-proxy">GitHub</a>
     </div>
   </header>
 
   <main class="wrap">
     <section class="hero" id="overview">
-      <p class="eyebrow">Rust · Apache-2.0</p>
-      <h1>Object storage that can <span class="accent">append</span>.</h1>
-      <p class="lede">S3 Append Proxy sits in front of Amazon S3 or any compatible store. It adds an idempotent, offset-checked APPEND for growing objects, accelerates the native S3 API, and uses that one primitive to run a B+ tree, client-side SQLite, a block disk, Redis and Kafka on object storage.</p>
+      <h1>How an append works</h1>
+      <p class="lede">S3 Append Proxy sits in front of Amazon S3 or any compatible store. It adds an idempotent, offset-checked APPEND for growing objects, accelerates the native S3 API, and uses that one primitive to run a B+ tree, client-side SQLite, a block disk, a shared filesystem, Redis, Kafka and etcd on object storage.</p>
       <div class="stat-grid">
         <div class="stat"><strong>1 CAS</strong><span>conditional manifest PUT is each append's commit point</span></div>
         <div class="stat"><strong>4.2–4.8×</strong><span>faster median ack than a one-shot R2 PUT on Cloudflare</span></div>
-        <div class="stat"><strong>224 / 241</strong><span>Redis 7.2.17 commands matched a stock server</span></div>
+        <div class="stat"><strong>225 / 241</strong><span>Redis 7.2.17 commands matched a stock server</span></div>
         <div class="stat"><strong>77 / 77</strong><span>Kafka 4.4.0 broker API keys matched upstream ranges</span></div>
       </div>
     </section>
@@ -56,7 +60,9 @@
             <button type="button" class="block soft" data-cap="redis">Redis clients (RESP2/3)</button>
             <button type="button" class="block soft" data-cap="kafka">Kafka producers / consumers</button>
             <button type="button" class="block soft" data-cap="client">Rust / Python / SQLAlchemy apps</button>
-            <button type="button" class="block soft" data-cap="nbd">VMs and filesystems</button>
+            <button type="button" class="block soft" data-cap="etcd">etcd clients</button>
+            <button type="button" class="block soft" data-cap="fs">Shared files</button>
+            <button type="button" class="block soft" data-cap="nbd">Virtual machines</button>
             <button type="button" class="block soft" data-cap="gateway">AWS CLI and SDKs</button>
           </div>
         </div>
@@ -65,6 +71,8 @@
           <div class="layer-items mono">
             <button type="button" class="block" data-cap="redis">s3-redis-server</button>
             <button type="button" class="block" data-cap="kafka">Kafka batch journal</button>
+            <button type="button" class="block" data-cap="etcd">append-etcd</button>
+            <button type="button" class="block" data-cap="fs">s3afs</button>
             <button type="button" class="block" data-cap="nbd">append-nbd / nbdkit</button>
             <button type="button" class="block" data-cap="client">B+ tree · SQLite</button>
             <button type="button" class="block key" data-cap="append">/v1/objects append API</button>
@@ -93,15 +101,13 @@
     </section>
 
     <section class="section" id="map" aria-labelledby="map-title">
-      <p class="num">01</p>
       <h2 id="map-title">Capability map</h2>
-      <p class="lede">Nine things live in the repo. Seven run today; the last card covers two proposed specs built on the same append contract.</p>
+      <p class="lede">Eleven parts share the same append contract. Select one to see what it does and how to start it.</p>
       <div class="cap-grid" id="caps" role="group" aria-label="Choose a capability"></div>
       <div class="card cap-detail" id="cap-detail" aria-live="polite"></div>
     </section>
 
     <section class="section" id="protocol" aria-labelledby="protocol-title">
-      <p class="num">02</p>
       <h2 id="protocol-title">How one append commits</h2>
       <p class="lede">A single conditional write publishes the new root. It points to immutable payloads and, once a log passes 64 entries, sealed pages of older receipts. Independent proxies use the same storage precondition to agree on the order of commits.</p>
       <div class="tabs" id="scen-tabs" role="group" aria-label="Scenario"></div>
@@ -131,7 +137,6 @@
     </section>
 
     <section class="section" id="playground" aria-labelledby="playground-title">
-      <p class="num">03</p>
       <h2 id="playground-title">Append playground</h2>
       <p class="lede">A model of the receipt and offset rules on one virtual object, <code>logs/example</code>. Try reusing a key with a new body, sending a stale offset, or losing a reply and retrying.</p>
       <div class="split">
@@ -173,7 +178,6 @@
     </section>
 
     <section class="section" id="modes" aria-labelledby="modes-title">
-      <p class="num">04</p>
       <h2 id="modes-title">Where an append is acknowledged</h2>
       <p class="lede">Every mode accepts the same idempotency keys, offset preconditions, ranges and ETags. What changes is the point at which the proxy says "committed", and what survives a crash.</p>
       <div class="tabs" id="mode-tabs" role="group" aria-label="Storage mode"></div>
@@ -189,7 +193,6 @@
     </section>
 
     <section class="section" id="gateway" aria-labelledby="gateway-title">
-      <p class="num">05</p>
       <h2 id="gateway-title">Native S3 gateway</h2>
       <p class="lede">Run <code>--s3-api-upstream ORIGIN</code> and point any AWS SDK at the proxy with path-style addressing. There is no operation allowlist: the full REST surface passes through, and three policies decide what the gateway does locally.</p>
       <div class="tabs" id="gw-tabs" role="group" aria-label="Gateway policy"></div>
@@ -281,7 +284,6 @@
     </section>
 
     <section class="section" id="numbers" aria-labelledby="numbers-title">
-      <p class="num">06</p>
       <h2 id="numbers-title">Measured results</h2>
       <p class="lede">Choose a workload to see its measurements and test conditions.</p>
       <div class="tabs" id="perf-tabs" role="group" aria-label="Dataset"></div>
@@ -368,7 +370,6 @@
     </section>
 
     <section class="section" id="verification" aria-labelledby="verification-title">
-      <p class="num">07</p>
       <h2 id="verification-title">Verified under deterministic faults</h2>
       <p class="lede">Each layer runs under the verify-local scheduler, which controls ordering, drops and holds replies, kills processes and replays every trace in a fresh process. Independent oracles check linearizability and durable effects. Every campaign also ships a seeded bug to prove the oracle catches it.</p>
       <div class="stat-grid five">
@@ -383,7 +384,6 @@
     </section>
 
     <section class="section" id="limits" aria-labelledby="limits-title">
-      <p class="num">08</p>
       <h2 id="limits-title">Defaults, limits and sharp edges</h2>
       <div class="split">
         <div class="card">
@@ -415,7 +415,6 @@
     </section>
 
     <section class="section last" id="quickstart" aria-labelledby="quickstart-title">
-      <p class="num">09</p>
       <h2 id="quickstart-title">Quick start</h2>
       <pre class="code big"><span class="comment"># build with the pinned toolchain and run an in-memory service</span>
 cargo build --release --locked -p append-proxy
@@ -430,7 +429,7 @@ curl --fail-with-body http://127.0.0.1:8787/v1/objects/logs/example
 
 <span class="comment"># against S3: set APPEND_S3_BUCKET, AWS_REGION (and APPEND_S3_ENDPOINT for R2/RustFS)</span>
 target/release/append-proxy</pre>
-      <p class="note">Source: <a href="https://github.com/s1liconcow/s3-append-proxy">github.com/s1liconcow/s3-append-proxy</a> · README, docs/, FS.md, VECTOR.md and verification/evidence.</p>
+      <p class="note">Continue with <a href="../guide/getting-started.html">Get started</a> or <a href="../guide/">all guides</a>.</p>
     </section>
   </main>
 </body>

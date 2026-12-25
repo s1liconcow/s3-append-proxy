@@ -34,7 +34,7 @@ const capDetail = $("cap-detail");
 
 function renderCaps() {
   $("caps").replaceChildren(...capabilities.map((cap) => h("button", {
-    type: "button", class: cap.id === "specs" ? "cap-btn spec" : "cap-btn",
+    type: "button", class: "cap-btn",
     "aria-pressed": String(cap.id === currentCap), onClick: () => selectCap(cap.id),
   }, h("span", { class: "tag" }, cap.tag), h("span", { class: "title" }, cap.title))));
 
@@ -57,7 +57,7 @@ function renderCaps() {
     h("div", { class: "cap-side" },
       h("div", { class: "metric" }, h("strong", {}, cap.metric), h("span", {}, cap.metricLabel)),
       h("div", {}, h("p", { class: "meta caps" }, "Try it"), h("pre", { class: "code" }, cap.cmd)),
-      h("a", { href: cap.doc }, "Read the source docs")),
+      h("a", { href: cap.doc }, "Read the guide")),
   );
 }
 
