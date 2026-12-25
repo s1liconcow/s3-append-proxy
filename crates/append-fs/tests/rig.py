@@ -171,7 +171,8 @@ class Gateway:
         path = self.rig.directory / f"{self.mount.name}-nfs"
         path.mkdir(exist_ok=True)
         options = f"vers=3,tcp,noac,hard,port={self.nfs},mountport={self.nfs},"
-        options += ("locallocks,nonegnamecache,rsize=1048576,wsize=262144,nobrowse" if MACOS
+        options += ("locallocks,nonegnamecache,nordirplus,rsize=1048576,wsize=262144,nobrowse"
+                    if MACOS
                     else "nolock,lookupcache=none,mountproto=tcp")
         result = subprocess.run(["mount", "-t", "nfs", "-o", options, "127.0.0.1:/", path],
                                 capture_output=True, text=True)

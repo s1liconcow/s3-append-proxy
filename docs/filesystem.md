@@ -94,11 +94,11 @@ Every access method works on macOS 26 and later. Build with the same command. Th
 - **NFSv3.** Mount it with these options. Run `mkdir` for the directory first:
 
   ```bash
-  options=vers=3,tcp,noac,locallocks,nonegnamecache,rsize=1048576,wsize=262144
+  options=vers=3,tcp,noac,locallocks,nonegnamecache,nordirplus,rsize=1048576,wsize=262144
   mount -t nfs -o $options,port=2049,mountport=2049 127.0.0.1:/ /tmp/team-nfs
   ```
 
-  Keep `wsize` at 262144 or less. With larger writes, the NFS client of macOS pauses for up to 30 seconds in files of about 100 MiB or more.
+  Without `nordirplus`, setting the first extended attribute of a file fails with `EPERM` once its directory has been listed. Keep `wsize` at 262144 or less. With larger writes, the NFS client of macOS pauses for up to 30 seconds in files of about 100 MiB or more.
 
 - **Preload library.** macOS has `DYLD_INSERT_LIBRARIES` in place of `LD_PRELOAD`:
 

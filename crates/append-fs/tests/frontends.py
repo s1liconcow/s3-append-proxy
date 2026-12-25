@@ -264,7 +264,9 @@ def preload(gateway):
 def attributes(places):
     """macOS keeps extended attributes in `._*` files, but not for its own tag alone."""
     def call(*command):
-        return subprocess.run(command, check=True, capture_output=True, text=True).stdout
+        result = subprocess.run(command, capture_output=True, text=True)
+        check(result.returncode, 0, f"status of {' '.join(map(str, command))}: {result.stderr}")
+        return result.stdout
 
     def names(directory):
         return sorted(path.name for path in directory.iterdir())

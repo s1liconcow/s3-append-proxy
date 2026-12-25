@@ -236,6 +236,9 @@ impl Mount {
             MountOption::AutoUnmount,
             // The NFS client counts whole seconds.
             MountOption::CUSTOM(format!("actimeo={}", ttl.as_secs())),
+            // With READDIRPLUS, the client refuses to create a `._*` file in a directory that
+            // it has listed, and with that every first extended attribute.
+            MountOption::CUSTOM("nordirplus".into()),
         ]
     }
 
