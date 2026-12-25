@@ -202,6 +202,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "append-pages"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "fuser",
+ "futures",
+ "getrandom 0.4.3",
+ "hex",
+ "libc",
+ "rusqlite",
+ "s3-proxy-client",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "append-proxy"
 version = "0.1.0"
 dependencies = [
