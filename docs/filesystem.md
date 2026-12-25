@@ -83,7 +83,7 @@ A FUSE mount on Linux passes [pjdfstest](https://github.com/pjd/pjdfstest), and 
 Known differences, with the tests that show them:
 
 - Reading does not update access times, as with the mount option `noatime` (generic/003 and generic/192).
-- **Do not write to the same page through `write` and a shared, writable mapping at the same moment.** In strict mode `write` bypasses the page cache, so a program that faults the page in during the call can later store the old contents over it. With `--max-staleness-ms` above 0, both use the page cache and this cannot happen on one host (generic/346).
+- **Do not write to the same page through `write` and a shared, writable mapping at the same moment.** In strict mode `write` bypasses the page cache, so a program that faults the page in during the call can later store the old contents over it. With `--max-staleness-ms` above 0, both use the page cache and this cannot happen on one host (generic/344 and generic/346).
 - `/proc/locks` does not list locks, because the kernel shows none that a FUSE server keeps (generic/504).
 - Each small append is stored on its own, so millions of them take hours (generic/069).
 - `stat` counts holes as allocated blocks, so `du` shows the size of a sparse file and not what it stores.

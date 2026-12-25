@@ -144,6 +144,8 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y fuse3 acl attr automake bc fio gawk
           libacl1-dev libaio-dev libtool libtool-bin psmisc uuid-dev xfslibs-dev xfsprogs
       - run: cargo build --release --locked -p append-proxy -p append-fs
+      - name: Respect the tests' limit on core dumps, which the runner's crash reporter ignores
+        run: sudo sysctl kernel.core_pattern=core
       - name: Run a public suite of POSIX tests on a FUSE mount
         run: sudo python3 crates/append-fs/tests/posix.py ${{ matrix.suite }} --keep .verify/posix
       - name: Retain logs
