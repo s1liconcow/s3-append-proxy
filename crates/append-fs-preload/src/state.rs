@@ -1,9 +1,11 @@
 //! Configuration, the table of managed descriptors, and path routing.
 
+use crate::native;
 use libc::{c_char, c_int};
 use s3afs::{
-    protocol::{At, Kind, Lock, LockClass, LockKind, Request, Response},
-    Client, Errno, Reply, FLOOR,
+    protocol::{At, Attr, Kind, Lock, LockClass, LockKind, Request, Response},
+    sys::{anchor, floor},
+    Client, Errno, Reply,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -27,6 +29,21 @@ pub struct File {
     pub kind: Kind,
     /// Written through this process, so closing must report late failures.
     pub wrote: AtomicBool,
+    #[cfg(target_os = "macos")]
+    pub listing: Mutex<crate::macos::dirs::Listing>,
+}
+
+impl File {
+    pub fn new(handle: u64, attr: &Attr) -> Self {
+        Self {
+            handle,
+            ino: attr.ino,
+            kind: attr.kind,
+            wrote: false.into(),
+            #[cfg(target_os = "macos")]
+            listing: Mutex::default(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -45,11 +62,11 @@ const TRACKED: usize = 4096;
 static MANAGED: [AtomicU64; TRACKED / 64] = [const { AtomicU64::new(0) }; TRACKED / 64];
 
 pub fn set_errno(code: c_int) {
-    unsafe { *libc::__errno_location() = code };
+    unsafe { *native::errno_location() = code };
 }
 
 pub fn errno() -> c_int {
-    unsafe { *libc::__errno_location() }
+    unsafe { *native::errno_location() }
 }
 
 /// Report a failure the way libc functions do.
@@ -79,7 +96,32 @@ fn join(names: &[Vec<u8>]) -> Vec<u8> {
     path
 }
 
+/// Drop `/private` where macOS has a symlink that leaves it out, such as `/tmp`.
+fn logical<T: AsRef<[u8]>>(names: &[T]) -> &[T] {
+    match names {
+        [first, rest @ ..]
+            if cfg!(target_os = "macos")
+                && first.as_ref() == b"private"
+                && rest
+                    .first()
+                    .is_some_and(|name| [&b"tmp"[..], b"var", b"etc"].contains(&name.as_ref())) =>
+        {
+            rest
+        }
+        _ => names,
+    }
+}
+
+/// Set once the process can take part. macOS already calls this library while it
+/// still prepares the C library, before there is an environment to read.
+#[cfg(target_os = "macos")]
+pub static STARTED: AtomicBool = AtomicBool::new(false);
+
 pub fn config() -> Option<&'static Config> {
+    #[cfg(target_os = "macos")]
+    if !STARTED.load(Ordering::Relaxed) {
+        return None;
+    }
     CONFIG
         .get_or_init(|| unsafe {
             let root = components(&variable(c"S3AFS_ROOT")?);
@@ -109,11 +151,13 @@ impl Config {
 
     /// The part of an absolute path below the managed prefix, if it is there.
     fn strip(&self, path: &[u8]) -> Option<Vec<u8>> {
+        let root = logical(&self.root);
         let mut seen: Vec<&[u8]> = Vec::new();
         let mut rest = path;
         loop {
-            let matches = seen.len() == self.root.len()
-                && seen.iter().zip(&self.root).all(|(a, b)| *a == b.as_slice());
+            let seen_as = logical(&seen);
+            let matches = seen_as.len() == root.len()
+                && seen_as.iter().zip(root).all(|(a, b)| *a == b.as_slice());
             if matches {
                 // Keep what follows verbatim, including a trailing slash.
                 let mut inner = b"/".to_vec();
@@ -166,28 +210,6 @@ pub fn file(fd: c_int) -> Option<Arc<File>> {
     None
 }
 
-/// The pipe behind a descriptor that looks like an anchor.
-pub fn anchor(fd: c_int) -> Option<u64> {
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    #[cfg(target_arch = "x86_64")]
-    let result = unsafe { libc::syscall(libc::SYS_fstat, fd, stat.as_mut_ptr()) };
-    #[cfg(not(target_arch = "x86_64"))]
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_newfstatat,
-            fd,
-            c"".as_ptr(),
-            stat.as_mut_ptr(),
-            libc::AT_EMPTY_PATH,
-        )
-    };
-    if result != 0 {
-        return None;
-    }
-    let stat = unsafe { stat.assume_init() };
-    (stat.st_mode & libc::S_IFMT == libc::S_IFIFO).then_some(stat.st_ino)
-}
-
 pub fn remember(fd: c_int, file: Arc<File>) {
     with_table(|table| table.files.insert(fd, file));
     if let Some(word) = MANAGED.get(fd as usize / 64) {
@@ -207,6 +229,7 @@ pub fn forget(fd: c_int) -> Option<Arc<File>> {
     with_table(|table| table.files.remove(&fd))
 }
 
+#[cfg(target_os = "linux")]
 pub fn forget_range(first: c_int, last: c_int) {
     let fds: Vec<_> = with_table(|table| {
         let within = |fd: &&c_int| **fd >= first && **fd <= last;
@@ -254,7 +277,7 @@ pub fn note_lock(ino: u64) {
 
 /// Whether this library uses a descriptor for itself.
 pub fn internal(fd: c_int) -> bool {
-    fd >= FLOOR
+    fd >= floor()
         && config().is_some_and(|config| {
             config.client.owns(fd) || with_table(|t| t.cwd.is_some_and(|(cwd, _)| cwd == fd))
         })
@@ -275,25 +298,6 @@ pub fn set_cwd(cwd: Option<(c_int, u64)>) {
 pub enum Route {
     Managed(At),
     Native,
-}
-
-unsafe fn native_cwd() -> Option<Vec<u8>> {
-    let mut buffer = [0u8; 4096];
-    let count = libc::syscall(libc::SYS_getcwd, buffer.as_mut_ptr(), buffer.len());
-    (count > 0).then(|| buffer[..count as usize - 1].to_vec())
-}
-
-unsafe fn native_dir(fd: c_int) -> Option<Vec<u8>> {
-    let link = format!("/proc/self/fd/{fd}\0");
-    let mut buffer = [0u8; 4096];
-    let count = libc::syscall(
-        libc::SYS_readlinkat,
-        libc::AT_FDCWD,
-        link.as_ptr(),
-        buffer.as_mut_ptr(),
-        buffer.len(),
-    );
-    (count > 0).then(|| buffer[..count as usize].to_vec())
 }
 
 /// Decide who serves a path.
@@ -324,9 +328,9 @@ unsafe fn route_bytes(config: &Config, dirfd: c_int, path: &[u8]) -> Route {
     // A relative path can still lead from an ordinary directory into the prefix.
     let saved = errno();
     let base = if dirfd == libc::AT_FDCWD {
-        native_cwd()
+        native::cwd()
     } else {
-        native_dir(dirfd)
+        native::dir(dirfd)
     };
     set_errno(saved);
     if let (Some(mut full), false) = (base, path.is_empty()) {

@@ -1,12 +1,15 @@
 //! Attributes and namespace changes by path or descriptor.
 
-use crate::{export, next, path_call, state::*};
-use libc::{c_char, c_int, c_uint, c_void, gid_t, mode_t, off_t, size_t, ssize_t, timespec, uid_t};
+use crate::{export, native, next, path_call, state::*};
+#[cfg(target_os = "linux")]
+use libc::c_void;
+use libc::{c_char, c_int, c_uint, gid_t, mode_t, off_t, size_t, ssize_t, timespec, uid_t};
 use s3afs::{
     fill_stat,
     protocol::{Attr, Kind, Request, Response, SetAttr, SetTime, StatFs, Target},
-    BLOCK_SIZE, DEVICE,
 };
+#[cfg(target_os = "linux")]
+use s3afs::{BLOCK_SIZE, DEVICE};
 use std::ffi::CStr;
 
 const FDCWD: c_int = libc::AT_FDCWD;
@@ -30,7 +33,7 @@ unsafe fn lookup(
     flags: c_int,
 ) -> Result<Result<Attr, c_int>, Option<Vec<u8>>> {
     let empty = path.is_null() || *path == 0;
-    if empty && flags & libc::AT_EMPTY_PATH != 0 {
+    if empty && native::empty_allowed(flags) {
         let handle = match file(dirfd) {
             Some(file) => file.handle,
             None => match cwd().filter(|_| dirfd == FDCWD) {
@@ -56,7 +59,12 @@ fn stat_handle(handle: u64) -> Result<Attr, c_int> {
     }
 }
 
-unsafe fn stat_at(dirfd: c_int, path: *const c_char, out: *mut libc::stat, flags: c_int) -> c_int {
+pub unsafe fn stat_at(
+    dirfd: c_int,
+    path: *const c_char,
+    out: *mut libc::stat,
+    flags: c_int,
+) -> c_int {
     match lookup(dirfd, path, flags) {
         Ok(Ok(attr)) => {
             fill_stat(&attr, &mut *out);
@@ -65,12 +73,12 @@ unsafe fn stat_at(dirfd: c_int, path: *const c_char, out: *mut libc::stat, flags
         Ok(Err(code)) => fail(code),
         Err(redirected) => {
             let (dirfd, path) = native_target(dirfd, path, &redirected);
-            libc::syscall(libc::SYS_newfstatat, dirfd, path, out, flags) as c_int
+            native::stat_at(dirfd, path, out, flags)
         }
     }
 }
 
-unsafe fn stat_fd(fd: c_int, out: *mut libc::stat) -> c_int {
+pub unsafe fn stat_fd(fd: c_int, out: *mut libc::stat) -> c_int {
     match file(fd) {
         Some(file) => match stat_handle(file.handle) {
             Ok(attr) => {
@@ -79,10 +87,7 @@ unsafe fn stat_fd(fd: c_int, out: *mut libc::stat) -> c_int {
             }
             Err(code) => fail(code),
         },
-        None => {
-            let empty = c"".as_ptr();
-            libc::syscall(libc::SYS_newfstatat, fd, empty, out, libc::AT_EMPTY_PATH) as c_int
-        }
+        None => native::stat_fd(fd, out),
     }
 }
 
@@ -99,19 +104,24 @@ export!(fstatat | fstatat64(dirfd: c_int, path: *const c_char, out: *mut libc::s
     stat_at(dirfd, path, out, flags)
 });
 // Entry points used by programs built against glibc before 2.33.
+#[cfg(target_os = "linux")]
 export!(__xstat | __xstat64(_version: c_int, path: *const c_char, out: *mut libc::stat) -> c_int {
     stat_at(FDCWD, path, out, 0)
 });
+#[cfg(target_os = "linux")]
 export!(__lxstat | __lxstat64(_version: c_int, path: *const c_char, out: *mut libc::stat) -> c_int {
     stat_at(FDCWD, path, out, NOFOLLOW)
 });
+#[cfg(target_os = "linux")]
 export!(__fxstat | __fxstat64(_version: c_int, fd: c_int, out: *mut libc::stat) -> c_int {
     stat_fd(fd, out)
 });
+#[cfg(target_os = "linux")]
 export!(__fxstatat | __fxstatat64(_version: c_int, dirfd: c_int, path: *const c_char, out: *mut libc::stat, flags: c_int) -> c_int {
     stat_at(dirfd, path, out, flags)
 });
 
+#[cfg(target_os = "linux")]
 export!(statx(dirfd: c_int, path: *const c_char, flags: c_int, mask: c_uint, out: *mut libc::statx) -> c_int {
     let attr = match lookup(dirfd, path, flags) {
         Ok(Ok(attr)) => attr,
@@ -165,6 +175,7 @@ unsafe fn access_at(dirfd: c_int, path: *const c_char, mode: c_int, flags: c_int
 export!(access(path: *const c_char, mode: c_int) -> c_int {
     access_at(FDCWD, path, mode, 0)
 });
+#[cfg(target_os = "linux")]
 export!(euidaccess | eaccess(path: *const c_char, mode: c_int) -> c_int {
     access_at(FDCWD, path, mode, libc::AT_EACCESS)
 });
@@ -172,14 +183,14 @@ export!(faccessat(dirfd: c_int, path: *const c_char, mode: c_int, flags: c_int) 
     access_at(dirfd, path, mode, flags)
 });
 
-unsafe fn set_path(dirfd: c_int, path: *const c_char, follow: bool, set: SetAttr) -> Outcome {
+pub unsafe fn set_path(dirfd: c_int, path: *const c_char, follow: bool, set: SetAttr) -> Outcome {
     request(dirfd, path, |at| Request::SetAttr {
         target: Target::Path(at, follow),
         set,
     })
 }
 
-fn set_handle(handle: u64, set: SetAttr) -> c_int {
+pub fn set_handle(handle: u64, set: SetAttr) -> c_int {
     let request = Request::SetAttr {
         target: Target::Handle(handle),
         set,
@@ -190,13 +201,14 @@ fn set_handle(handle: u64, set: SetAttr) -> c_int {
     }
 }
 
+#[macro_export]
 macro_rules! set_call {
     ($dirfd:expr, $path:expr, $follow:expr, $set:expr, |$fd:ident, $native:ident| $fallback:expr) => {
-        match set_path($dirfd, $path, $follow, $set) {
-            Outcome::Reply(_) => 0,
-            Outcome::Failed(code) => fail(code),
-            Outcome::Native(path) => {
-                let ($fd, $native) = native_target($dirfd, $path, &path);
+        match $crate::paths::set_path($dirfd, $path, $follow, $set) {
+            $crate::state::Outcome::Reply(_) => 0,
+            $crate::state::Outcome::Failed(code) => $crate::state::fail(code),
+            $crate::state::Outcome::Native(path) => {
+                let ($fd, $native) = $crate::state::native_target($dirfd, $path, &path);
                 $fallback
             }
         }
@@ -205,7 +217,7 @@ macro_rules! set_call {
 
 fn mode_change(mode: mode_t) -> SetAttr {
     SetAttr {
-        mode: Some(mode & 0o7777),
+        mode: Some(native::bits(mode) & 0o7777),
         ..SetAttr::default()
     }
 }
@@ -248,7 +260,7 @@ unsafe fn chown_at(
     gid: gid_t,
     flags: c_int,
 ) -> c_int {
-    if flags & libc::AT_EMPTY_PATH != 0 && *path == 0 {
+    if native::empty_allowed(flags) && *path == 0 {
         if let Some(file) = file(dirfd) {
             return set_handle(file.handle, owner_change(uid, gid));
         }
@@ -333,10 +345,10 @@ unsafe fn set_times(
         if let Some(file) = file(dirfd) {
             return set_handle(file.handle, set);
         }
-        return libc::syscall(libc::SYS_utimensat, dirfd, path, spec, flags) as c_int;
+        return native::set_times(dirfd, path, spec, flags);
     }
     set_call!(dirfd, path, flags & NOFOLLOW == 0, set, |dirfd, path| {
-        libc::syscall(libc::SYS_utimensat, dirfd, path, spec, flags) as c_int
+        native::set_times(dirfd, path, spec, flags)
     })
 }
 
@@ -346,7 +358,7 @@ unsafe fn from_timeval(times: *const libc::timeval) -> Option<[timespec; 2]> {
             let time = *times.add(index);
             timespec {
                 tv_sec: time.tv_sec,
-                tv_nsec: time.tv_usec * 1000,
+                tv_nsec: native::micros(&time) * 1000,
             }
         })
     })
@@ -381,7 +393,7 @@ export!(utime(path: *const c_char, times: *const libc::utimbuf) -> c_int {
 });
 
 unsafe fn mkdir_at(dirfd: c_int, path: *const c_char, mode: mode_t) -> c_int {
-    let masked = mode & !crate::process::umask_value() & 0o7777;
+    let masked = native::bits(mode) & !crate::process::umask_value() & 0o7777;
     path_call!(
         dirfd,
         path,
@@ -408,6 +420,7 @@ unsafe fn unlink_at(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
 export!(unlink(path: *const c_char) -> c_int { unlink_at(FDCWD, path, 0) });
 export!(rmdir(path: *const c_char) -> c_int { unlink_at(FDCWD, path, libc::AT_REMOVEDIR) });
 export!(unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int { unlink_at(dirfd, path, flags) });
+#[cfg(target_os = "linux")]
 export!(remove(path: *const c_char) -> c_int {
     match unlink_at(FDCWD, path, 0) {
         -1 if errno() == libc::EISDIR => unlink_at(FDCWD, path, libc::AT_REMOVEDIR),
@@ -434,7 +447,12 @@ macro_rules! pair_call {
     };
 }
 
-unsafe fn rename_at(
+#[cfg(target_os = "linux")]
+const NOREPLACE: c_uint = libc::RENAME_NOREPLACE;
+#[cfg(target_os = "macos")]
+const NOREPLACE: c_uint = libc::RENAME_EXCL;
+
+pub unsafe fn rename_at(
     from: (c_int, *const c_char),
     to: (c_int, *const c_char),
     flags: c_uint,
@@ -443,7 +461,7 @@ unsafe fn rename_at(
         from,
         to,
         |a, b| {
-            if flags & !libc::RENAME_NOREPLACE != 0 {
+            if flags & !NOREPLACE != 0 {
                 return fail(libc::EINVAL);
             }
             Request::Rename {
@@ -452,7 +470,7 @@ unsafe fn rename_at(
                 noreplace: flags != 0,
             }
         },
-        libc::syscall(libc::SYS_renameat2, from.0, from.1, to.0, to.1, flags) as c_int
+        native::rename(from, to, flags)
     )
 }
 export!(rename(from: *const c_char, to: *const c_char) -> c_int {
@@ -461,6 +479,7 @@ export!(rename(from: *const c_char, to: *const c_char) -> c_int {
 export!(renameat(from_fd: c_int, from: *const c_char, to_fd: c_int, to: *const c_char) -> c_int {
     rename_at((from_fd, from), (to_fd, to), 0)
 });
+#[cfg(target_os = "linux")]
 export!(renameat2(from_fd: c_int, from: *const c_char, to_fd: c_int, to: *const c_char, flags: c_uint) -> c_int {
     rename_at((from_fd, from), (to_fd, to), flags)
 });
@@ -475,11 +494,13 @@ unsafe fn link_at(from: (c_int, *const c_char), to: (c_int, *const c_char), flag
             to: b,
             follow
         },
-        libc::syscall(libc::SYS_linkat, from.0, from.1, to.0, to.1, flags) as c_int
+        native::link(from, to, flags)
     )
 }
 export!(link(from: *const c_char, to: *const c_char) -> c_int {
-    link_at((FDCWD, from), (FDCWD, to), 0)
+    // macOS links to what a symlink names, and Linux to the symlink itself.
+    let flags = if cfg!(target_os = "macos") { libc::AT_SYMLINK_FOLLOW } else { 0 };
+    link_at((FDCWD, from), (FDCWD, to), flags)
 });
 export!(linkat(from_fd: c_int, from: *const c_char, to_fd: c_int, to: *const c_char, flags: c_int) -> c_int {
     link_at((from_fd, from), (to_fd, to), flags)
@@ -534,31 +555,37 @@ export!(readlink(path: *const c_char, into: *mut c_char, size: size_t) -> ssize_
 export!(readlinkat(dirfd: c_int, path: *const c_char, into: *mut c_char, size: size_t) -> ssize_t {
     readlink_at(dirfd, path, into, size)
 });
+#[cfg(target_os = "linux")]
 export!(__readlink_chk(path: *const c_char, into: *mut c_char, size: size_t, _limit: size_t) -> ssize_t {
     readlink_at(FDCWD, path, into, size)
 });
+#[cfg(target_os = "linux")]
 export!(__readlinkat_chk(dirfd: c_int, path: *const c_char, into: *mut c_char, size: size_t, _limit: size_t) -> ssize_t {
     readlink_at(dirfd, path, into, size)
 });
 
 export!(mknod(path: *const c_char, mode: mode_t, device: libc::dev_t) -> c_int {
-    mknodat(FDCWD, path, mode, device)
+    match route(FDCWD, path) {
+        Route::Managed(_) => fail(libc::ENOTSUP),
+        Route::Native => next!(mknod(path => *const c_char, mode => mode_t, device => libc::dev_t) -> c_int),
+    }
 });
+#[cfg(target_os = "linux")]
 export!(mknodat(dirfd: c_int, path: *const c_char, mode: mode_t, device: libc::dev_t) -> c_int {
     match route(dirfd, path) {
-        Route::Managed(_) => fail(libc::EOPNOTSUPP),
+        Route::Managed(_) => fail(libc::ENOTSUP),
         Route::Native => next!(mknodat(dirfd => c_int, path => *const c_char, mode => mode_t, device => libc::dev_t) -> c_int),
     }
 });
 export!(mkfifo(path: *const c_char, mode: mode_t) -> c_int {
     match route(FDCWD, path) {
-        Route::Managed(_) => fail(libc::EOPNOTSUPP),
+        Route::Managed(_) => fail(libc::ENOTSUP),
         Route::Native => next!(mkfifo(path => *const c_char, mode => mode_t) -> c_int),
     }
 });
 
 /// `None` if the target is not managed.
-unsafe fn usage(path: *const c_char, fd: c_int) -> Option<Result<StatFs, c_int>> {
+pub unsafe fn usage(path: *const c_char, fd: c_int) -> Option<Result<StatFs, c_int>> {
     if path.is_null() {
         file(fd)?;
     } else {
@@ -575,6 +602,7 @@ unsafe fn usage(path: *const c_char, fd: c_int) -> Option<Result<StatFs, c_int>>
     }))
 }
 
+#[cfg(target_os = "linux")]
 unsafe fn fill_statfs(usage: Result<StatFs, c_int>, out: *mut libc::statfs) -> c_int {
     let usage = match usage {
         Ok(usage) => usage,
@@ -595,6 +623,7 @@ unsafe fn fill_statfs(usage: Result<StatFs, c_int>, out: *mut libc::statfs) -> c
     0
 }
 
+#[cfg(target_os = "linux")]
 unsafe fn fill_statvfs(usage: Result<StatFs, c_int>, out: *mut libc::statvfs) -> c_int {
     let usage = match usage {
         Ok(usage) => usage,
@@ -615,24 +644,28 @@ unsafe fn fill_statvfs(usage: Result<StatFs, c_int>, out: *mut libc::statvfs) ->
     0
 }
 
+#[cfg(target_os = "linux")]
 export!(statfs | statfs64(path: *const c_char, out: *mut libc::statfs) -> c_int {
     match usage(path, -1) {
         Some(usage) => fill_statfs(usage, out),
         None => next!(statfs64(path => *const c_char, out => *mut libc::statfs) -> c_int),
     }
 });
+#[cfg(target_os = "linux")]
 export!(fstatfs | fstatfs64(fd: c_int, out: *mut libc::statfs) -> c_int {
     match usage(std::ptr::null(), fd) {
         Some(usage) => fill_statfs(usage, out),
         None => next!(fstatfs64(fd => c_int, out => *mut libc::statfs) -> c_int),
     }
 });
+#[cfg(target_os = "linux")]
 export!(statvfs | statvfs64(path: *const c_char, out: *mut libc::statvfs) -> c_int {
     match usage(path, -1) {
         Some(usage) => fill_statvfs(usage, out),
         None => next!(statvfs64(path => *const c_char, out => *mut libc::statvfs) -> c_int),
     }
 });
+#[cfg(target_os = "linux")]
 export!(fstatvfs | fstatvfs64(fd: c_int, out: *mut libc::statvfs) -> c_int {
     match usage(std::ptr::null(), fd) {
         Some(usage) => fill_statvfs(usage, out),
@@ -642,21 +675,23 @@ export!(fstatvfs | fstatvfs64(fd: c_int, out: *mut libc::statvfs) -> c_int {
 
 /// Volumes have no extended attributes. Say so rather than touching a local
 /// file with the same path.
+#[cfg(target_os = "linux")]
 macro_rules! xattr {
     ($($name:ident ( $target:ident : $kind:ty $(, $arg:ident : $type:ty)* ) -> $result:ty = $managed:expr;)*) => {
         $(export!($name($target: $kind $(, $arg: $type)*) -> $result {
             if $managed {
-                return fail::<i64>(libc::EOPNOTSUPP) as $result;
+                return fail::<i64>(libc::ENOTSUP) as $result;
             }
             next!($name($target => $kind $(, $arg => $type)*) -> $result)
         });)*
     };
 }
 
-unsafe fn managed(path: *const c_char) -> bool {
+pub unsafe fn managed(path: *const c_char) -> bool {
     matches!(route(FDCWD, path), Route::Managed(_))
 }
 
+#[cfg(target_os = "linux")]
 xattr! {
     getxattr(path: *const c_char, name: *const c_char, value: *mut c_void, size: size_t) -> ssize_t = managed(path);
     lgetxattr(path: *const c_char, name: *const c_char, value: *mut c_void, size: size_t) -> ssize_t = managed(path);
@@ -721,7 +756,7 @@ pub unsafe fn canonical(path: *const c_char) -> Result<Result<Vec<u8>, c_int>, O
         }
     }
     text.push(0);
-    let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    let flags = s3afs::sys::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
     let fd = match crate::files::open_managed(FDCWD, text.as_ptr().cast(), flags, 0) {
         Ok(Ok(fd)) => fd,
         Ok(Err(code)) => return Ok(Err(code)),

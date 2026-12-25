@@ -9,22 +9,31 @@
 //! shared offset and notices when the last copy closes. Calls that bypass this
 //! library fail on such a descriptor instead of reading or writing elsewhere.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 #![allow(clippy::missing_safety_doc)]
 // `open` and similar names are variadic in C. A fixed third argument is passed
 // in the same register on the supported targets.
 #![allow(unknown_lints, invalid_runtime_symbol_definitions)]
 
+#[cfg(target_os = "linux")]
 mod dirs;
 mod files;
+#[cfg(target_os = "macos")]
+mod macos;
+mod native;
 mod paths;
 mod process;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod raw;
 mod state;
+#[cfg(target_os = "linux")]
 mod streams;
 
 /// Resolve and call the next definition of a symbol.
+#[cfg(target_os = "linux")]
 #[macro_export]
 macro_rules! next {
     ($name:ident ( $($arg:expr => $type:ty),* $(,)? ) -> $result:ty) => {{
@@ -47,7 +56,18 @@ macro_rules! next {
     }};
 }
 
+/// Call the function that this library stands in for.
+#[cfg(target_os = "macos")]
+#[macro_export]
+macro_rules! next {
+    ($name:ident ( $($arg:expr => $type:ty),* $(,)? ) -> $result:ty) => {{
+        let function: unsafe extern "C" fn($($type),*) -> $result = $crate::macos::real::$name;
+        function($($arg),*)
+    }};
+}
+
 /// Define several names for one function, such as its large-file variant.
+#[cfg(target_os = "linux")]
 #[macro_export]
 macro_rules! export {
     ($($name:ident)|+ ( $($arg:ident : $type:ty),* $(,)? ) -> $result:ty $body:block) => {
@@ -59,6 +79,16 @@ macro_rules! export {
     };
     (@one $name:ident ($($arg:ident : $type:ty),*) -> $result:ty $body:block) => {
         #[no_mangle]
+        pub unsafe extern "C" fn $name($($arg: $type),*) -> $result $body
+    };
+}
+
+/// Define a function for the table in `macos::table`. Exporting it by name would
+/// hide the original from this library. There are no large-file variants.
+#[cfg(target_os = "macos")]
+#[macro_export]
+macro_rules! export {
+    ($name:ident $(| $other:ident)* ($($arg:ident : $type:ty),* $(,)?) -> $result:ty $body:block) => {
         pub unsafe extern "C" fn $name($($arg: $type),*) -> $result $body
     };
 }

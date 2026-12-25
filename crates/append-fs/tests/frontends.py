@@ -10,14 +10,17 @@ import errno
 import hashlib
 import os
 import select
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
-from rig import PREFIX, ROOT, CApi, Http, LibNfs, Posix, Rig, lock, storage
+from rig import MACOS, PREFIX, ROOT, CApi, Http, LibNfs, Posix, Rig, lock, storage, unmount
 
 LEASE = 4
 # How old, in milliseconds, relaxed gateways may show changes.
@@ -95,6 +98,9 @@ def appends(gateways, name="log"):
     kinds = [make for gateway in gateways for make in (
         lambda g=gateway: Posix(g.mount), lambda g=gateway: Posix(PREFIX, g.preload_env()),
         lambda g=gateway: Http(g.http), lambda g=gateway: CApi(g.socket))]
+    if MACOS:
+        # The system picks the offset of an append to a mount, as over NFS.
+        kinds = [make for index, make in enumerate(kinds) if index % 4]
     count = 40
 
     def run(index):
@@ -116,7 +122,8 @@ def appends(gateways, name="log"):
 
 
 def bash(script, env=None):
-    result = subprocess.run(["bash", "-euo", "pipefail", "-c", script], env=env, text=True,
+    shell = shutil.which("bash", path=env and env["PATH"])
+    result = subprocess.run([shell, "-euo", "pipefail", "-c", script], env=env, text=True,
                             capture_output=True, timeout=60)
     if result.returncode:
         raise AssertionError(f"{script}\nexited with {result.returncode}: {result.stderr}")
@@ -141,7 +148,8 @@ def programs(gateway):
             diff -r {source} {base}/out/tree
             mv {base}/out/tree {base}/moved
             rmdir {base}/out
-            sed -i 's/^/# /' {base}/moved/Cargo.toml
+            sed -i.old 's/^/# /' {base}/moved/Cargo.toml
+            rm {base}/moved/Cargo.toml.old
             ln -s moved/Cargo.toml {base}/link
             sed 's/^/# /' {source}/Cargo.toml | cmp - {base}/link
             cat {base}/link >> {base}/copy
@@ -150,14 +158,16 @@ def programs(gateway):
         reader = None if env else gateway.preload_env()
         listing = "find . -type f | sort | xargs sha256sum"
         check(bash(f"cd {other}/{name}/tree && {listing}", reader), expected, f"{name} tree")
-        check(bash(f"wc -c < {other}/{name}/copy", reader),
-              f"{2 * (len(manifest) + 2 * manifest.count(chr(10)))}\n",
+        check(int(bash(f"wc -c < {other}/{name}/copy", reader)),
+              2 * (len(manifest) + 2 * manifest.count(chr(10))),
               f"{name} redirections")
         bash(f"rm -r {base}", env)
 
 
 PRELOADED = r"""
-import ctypes, errno, fcntl, mmap, os, sqlite3, subprocess, sys, tempfile
+import ctypes, errno, fcntl, mmap, os, shutil, sqlite3, subprocess, sys, tempfile
+macos = sys.platform == 'darwin'
+shell = shutil.which('bash')
 root = os.environ['S3AFS_ROOT']
 os.mkdir(root + '/w'); os.chdir(root + '/w')
 assert os.getcwd() == root + '/w'
@@ -181,7 +191,7 @@ with open(root + '/w/text') as file:
         raise AssertionError('shared mapping')
 # Output of children, from their working directory, through a shared description.
 with open('out', 'w') as out:
-    subprocess.run('pwd; ls; cat < text | wc -l; echo end >&2', shell=True, stdout=out, stderr=out, check=True)
+    subprocess.run('pwd; ls; cat < text | wc -l; echo end >&2', shell=True, executable=shell, stdout=out, stderr=out, check=True)
     subprocess.run([sys.executable, '-c', 'print("python")'], stdout=out, check=True)
 assert open('out').read() == f'{root}/w\nout\ntext\n50000\nend\npython\n', open('out').read()
 pid = os.fork()
@@ -203,11 +213,21 @@ with tempfile.NamedTemporaryFile(dir='.') as file:
 # A call that bypasses the library cannot reach another file by mistake.
 descriptor = os.open('text', os.O_RDWR)
 raw = ctypes.CDLL(None, use_errno=True).syscall
+raw.argtypes = [ctypes.c_long]  # The rest are variable arguments.
 buffer = ctypes.create_string_buffer(10)
-assert raw(ctypes.c_long(0), descriptor, buffer, 10) == -1 and ctypes.get_errno() == errno.EAGAIN
-assert raw(ctypes.c_long(1), descriptor, buffer, 10) == -1 and ctypes.get_errno() == errno.EBADF
-# openat2 confines a path below its directory. GNU tar relies on this.
+SYS_read, SYS_write = map(ctypes.c_long, (3, 4) if macos else (0, 1))
+assert raw(SYS_read, descriptor, buffer, 10) == -1 and ctypes.get_errno() == errno.EAGAIN
+assert raw(SYS_write, descriptor, buffer, 10) == -1 and ctypes.get_errno() == errno.EBADF
+# Some paths are confined below a directory. GNU tar relies on this.
 def beneath(path, resolve=8):
+    if macos:
+        O_RESOLVE_BENEATH, O_NOFOLLOW_ANY, ENOTCAPABLE = 0x1000, 0x20000000, 107
+        flags = {8: O_RESOLVE_BENEATH, 4: O_NOFOLLOW_ANY, 0: 0}[resolve]
+        try:
+            os.close(os.open(path, flags, dir_fd=here))
+        except OSError as error:
+            return 'EXDEV' if error.errno == ENOTCAPABLE else errno.errorcode[error.errno]
+        return 'opened'
     how = (ctypes.c_uint64 * 3)(os.O_RDONLY, 0, resolve)
     result = raw(ctypes.c_long(437), here, path, how, ctypes.c_size_t(24))
     if result < 0:
@@ -219,7 +239,8 @@ os.symlink('/etc/passwd', 'sub/out')
 with open('sub/text', 'w'): pass
 here = os.open('sub', os.O_RDONLY)
 paths = b'text', b'same', b'../sub/text', b'up', b'out', b'/etc/passwd'
-assert [beneath(path) for path in paths] == ['opened'] * 2 + ['EXDEV'] * 4
+found = [beneath(path) for path in paths]
+assert found == ['opened'] * 2 + ['EXDEV'] * 4, found
 assert beneath(b'same', 4) == 'ELOOP' and beneath(b'up', 0) == beneath(b'out', 0) == 'opened'
 os.close(here)
 copy = os.dup(descriptor); os.close(descriptor)
@@ -238,6 +259,55 @@ def preload(gateway):
     result = subprocess.run(["touch", f"{PREFIX}/lost"], env=env, capture_output=True)
     check(result.returncode != 0, True, "an unreachable gateway must not mean a local write")
     check(os.path.exists(PREFIX), False, "a managed path reached the local filesystem")
+
+
+def attributes(places):
+    """macOS keeps extended attributes in `._*` files, but not for its own tag alone."""
+    def call(*command):
+        result = subprocess.run(command, capture_output=True, text=True)
+        check(result.returncode, 0, f"status of {' '.join(map(str, command))}: {result.stderr}")
+        return result.stdout
+
+    def names(directory):
+        return sorted(path.name for path in directory.iterdir())
+
+    for name, place in places.items():
+        place = place / f"attributes-{name}"
+        place.mkdir()
+        file = place / "file"
+        file.write_text("text")
+        check(names(place), ["file"], f"a new file over {name}")
+        call("/usr/bin/xattr", "-w", "user.tag", "value", file)
+        check(call("/usr/bin/xattr", "-p", "user.tag", file), "value\n", f"attribute over {name}")
+        check(names(place), ["._file", "file"], f"a file with an attribute over {name}")
+        with tempfile.TemporaryDirectory() as local:
+            download = Path(local, "download")
+            download.write_text("text")
+            # macOS may change the flags and take the program's name out, but keeps the id.
+            mark = "0081;00000000;test;" + str(uuid.uuid4()).upper()
+            call("/usr/bin/xattr", "-w", "com.apple.quarantine", mark, download)
+            call("/bin/cp", "-p", download, place)
+            check((place / "download").read_text(), "text", f"downloaded file over {name}")
+            kept = call("/usr/bin/xattr", "-p", "com.apple.quarantine", place / "download")
+            check(kept.strip().split(";")[3], mark.split(";")[3], f"mark of a download over {name}")
+        for left in ("file", "download"):
+            (place / left).unlink()
+        check(names(place), [], f"attributes of removed files over {name}")
+        # It has names like `__init__.py`, for which rsync makes files named `.__*`.
+        source = ROOT / "crates/s3-proxy-python"
+        for tool in (["/bin/cp", "-Rp"], ["/usr/bin/ditto"], ["/usr/bin/rsync", "-a"]):
+            copy = place / Path(tool[0]).name
+            call(*tool, f"{source}/", copy)
+            call("/usr/bin/diff", "-r", "-x", "._*", source, copy)
+        call("/usr/bin/git", "init", "-q", place / "git")
+        (place / "git/file").touch()
+        git = ["/usr/bin/git", "-C", place / "git", "-c", "user.name=test", "-c", "user.email=test"]
+        call(*git, "add", "-A")
+        call(*git, "commit", "-qm", "test")
+        call(*git, "fsck")
+        extra = [str(path) for path in (place / "git").rglob("._*")]
+        check(extra, [], f"files for extended attributes over {name}")
+        shutil.rmtree(place)
 
 
 def locks(first, second):
@@ -267,6 +337,49 @@ def locks(first, second):
             for child in (holder, *waiters):
                 for stream in (child.stdin, child.stdout, child.stderr):
                     stream.close()
+
+
+COUNTER = r"""
+import fcntl, os, sys, time
+take = {'posix': fcntl.lockf, 'flock': fcntl.flock}[sys.argv[2]]
+end = time.monotonic() + float(sys.argv[3])
+rounds = 0
+while time.monotonic() < end:
+    # Another file now and then, so that some process always closes the last open of one.
+    file = os.open(f"{sys.argv[1]}/{int(time.monotonic() * 5)}", os.O_RDWR | os.O_CREAT)
+    take(file, fcntl.LOCK_EX)
+    count = int(os.pread(file, 20, 0) or 0)
+    os.pwrite(file, str(count + 1).encode(), 0)
+    if rounds % 2:
+        take(file, fcntl.LOCK_UN)
+    os.close(file)
+    rounds += 1
+print(rounds)
+"""
+
+
+def counters(gateway, seconds):
+    """Processes that open, lock and close the same files at once: no lock is ignored and none
+    hangs. macOS shares one open of a file among them, and miscounts it if the gateway lets two
+    processes create the file."""
+    for name, root, env in (("mount", gateway.mount, None),
+                            ("preload", PREFIX, gateway.preload_env())):
+        for kind in ("posix", "flock"):
+            files = f"counters-{name}-{kind}"
+            (gateway.mount / files).mkdir()
+            children = [subprocess.Popen(
+                [sys.executable, "-c", COUNTER, f"{root}/{files}", kind, str(seconds)], env=env,
+                text=True, stdout=subprocess.PIPE) for _ in range(8)]
+            try:
+                rounds = [int(child.communicate(timeout=seconds + 40)[0]) for child in children]
+            finally:
+                for child in children:
+                    child.kill()
+            counted = sum(int(file.read_text()) for file in (gateway.mount / files).iterdir())
+            # The NFS client of macOS tells flock owners apart by the address of the open file. It
+            # may take a process for one that closed the file before, and lock in that one's name.
+            if not (MACOS and name == "mount" and kind == "flock"):
+                check(counted, sum(rounds), f"rounds counted under {kind} locks over {name}")
 
 
 def crash(rig, first, second):
@@ -329,7 +442,12 @@ def run(proxy_args, env, kernel_nfs, embedded):
             ("programs on a mount and under LD_PRELOAD", lambda: programs(first)),
             ("process features under LD_PRELOAD", lambda: preload(second)),
             ("locks", lambda: locks(first, second)),
+            ("locks of processes that open and close the same files",
+             lambda: counters(first, 3)),
         ]
+        if MACOS:
+            mounts = {"mount": first.mount, "nfs": rig.directory / "first-nfs"}
+            steps.append(("extended attributes and copies with the tools of macOS", lambda: attributes(mounts)))
         for name, step in steps:
             started = time.monotonic()
             step()
@@ -337,7 +455,7 @@ def run(proxy_args, env, kernel_nfs, embedded):
         for client in (*writers.values(), *readers.values()):
             client.close()
         for mounted in [path for path in rig.mounts if path.endswith("-nfs")]:
-            subprocess.run(["umount", "-l", mounted], check=True)
+            check(unmount(mounted), True, f"unmounting {mounted}")
         crash(rig, first, second)
         print("ok  gateway crash", flush=True)
         write_back(rig, second)

@@ -80,7 +80,7 @@ impl IntoResponse for Errno {
             libc::EIO | libc::EHOSTUNREACH => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::BAD_REQUEST,
         };
-        let body = json!({"errno": self.0, "error": self.to_string()});
+        let body = json!({"errno": s3afs::wire::errno_to_wire(self.0), "error": self.to_string()});
         (status, Json(body)).into_response()
     }
 }

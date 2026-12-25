@@ -884,3 +884,148 @@ async fn a_commit_with_an_unknown_outcome_suspends_the_grant() {
         fs.getattr(ROOT).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn files_with_only_the_tag_of_macos_are_not_stored() {
+    let service = Service::start().await;
+    let options = || Options {
+        keep_tags: false,
+        ..options()
+    };
+    let (fs, other) = (
+        service.mount(options()).await,
+        service.mount(options()).await,
+    );
+    let root = Cred::root();
+    let new = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL;
+    let open = async |name: &[u8]| fs.open_new(&root, ROOT, name, new, 0o600).await;
+    let names = async |fs: &Fs| {
+        let entries = fs.list(ROOT).await.unwrap();
+        let names = entries[2..].iter().map(|entry| entry.name.clone());
+        names.collect::<BTreeSet<_>>()
+    };
+    let expect =
+        |names: &[&str]| BTreeSet::from_iter(names.iter().map(|name| name.as_bytes().to_vec()));
+    // An AppleDouble header, a Finder information entry and one attribute.
+    let tagged = |name: &[u8]| {
+        let mut file = vec![0; 4096];
+        file[..8].copy_from_slice(&[0, 5, 0x16, 7, 0, 2, 0, 0]);
+        file[25] = 1;
+        file[29] = 9;
+        file[33] = 50;
+        file[36..38].copy_from_slice(&3760u16.to_be_bytes());
+        file[84..88].copy_from_slice(b"ATTR");
+        file[119] = 1;
+        file[130] = name.len() as u8;
+        file[131..131 + name.len()].copy_from_slice(name);
+        file
+    };
+    let (ours, users) = (tagged(b"com.apple.provenance\0"), tagged(b"user.tag\0"));
+
+    // Without a file that it describes, a name like this is an ordinary one.
+    drop(open(b"._alone").await.unwrap());
+    assert_eq!(names(&other).await, expect(&["._alone"]));
+    fs.unlink(&root, ROOT, b"._alone", false).await.unwrap();
+
+    drop(open(b"a").await.unwrap());
+    let tag = open(b"._a").await.unwrap();
+    assert_eq!(open(b"._a").await.err(), Some(Errno(libc::EEXIST)));
+    tag.write(Some(0), ours.clone().into(), None, false)
+        .await
+        .unwrap();
+    tag.sync().await.unwrap();
+    assert_eq!(tag.read(0, 8192).await.unwrap(), ours);
+    let found = fs.lookup(&root, ROOT, b"._a").await.unwrap();
+    assert_eq!((found.ino, found.size), (tag.ino, 4096));
+    assert_eq!(names(&fs).await, expect(&["a"]));
+    let missing = other.lookup(&root, ROOT, b"._a").await;
+    assert_eq!(missing.err(), Some(Errno(libc::ENOENT)));
+
+    // Another attribute moves the whole file to the volume.
+    tag.write(Some(0), users.clone().into(), None, false)
+        .await
+        .unwrap();
+    tag.write(Some(4096), "value".into(), None, false)
+        .await
+        .unwrap();
+    let whole = [&users[..], b"value"].concat();
+    assert_eq!(names(&other).await, expect(&["._a", "a"]));
+    let found = other.lookup(&root, ROOT, b"._a").await.unwrap();
+    assert_eq!((found.size, found.mode), (4101, 0o600));
+    assert_eq!(other.read(found.ino, 0, 8192, None).await.unwrap(), whole);
+    assert_eq!(tag.read(0, 8192).await.unwrap(), whole);
+    assert_eq!(fs.getattr(tag.ino).await.unwrap().ino, tag.ino);
+
+    // Files follow the one that they describe, as macOS asks for.
+    drop(open(b"b").await.unwrap());
+    drop(open(b"._b").await.unwrap());
+    fs.rename(&root, (ROOT, b"b"), (ROOT, b"a"), false)
+        .await
+        .unwrap();
+    fs.rename(&root, (ROOT, b"._b"), (ROOT, b"._a"), false)
+        .await
+        .unwrap();
+    assert_eq!(names(&other).await, expect(&["a"]));
+    // The tag of a renamed file first comes under its old name.
+    drop(open(b"._b").await.unwrap());
+    assert_eq!(names(&other).await, expect(&["a"]));
+    fs.rename(&root, (ROOT, b"._b"), (ROOT, b"._a"), false)
+        .await
+        .unwrap();
+    drop(open(b"._a").await.unwrap());
+    fs.unlink(&root, ROOT, b"._a", false).await.unwrap();
+    let missing = fs.lookup(&root, ROOT, b"._a").await;
+    assert_eq!(missing.err(), Some(Errno(libc::ENOENT)));
+    // One left behind does not describe the next file of that name.
+    drop(open(b"._a").await.unwrap());
+    fs.unlink(&root, ROOT, b"a", false).await.unwrap();
+    let missing = fs.lookup(&root, ROOT, b"._a").await;
+    assert_eq!(missing.err(), Some(Errno(libc::ENOENT)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn tagged_files_of_many_programs_do_not_block_commits() {
+    let service = Service::start().await;
+    let options = Options {
+        keep_tags: false,
+        ..options()
+    };
+    let fs = service.mount(options).await;
+    let programs = (0..8).map(|program| {
+        let fs = fs.clone();
+        tokio::spawn(async move {
+            let (root, new) = (Cred::root(), libc::O_RDWR | libc::O_CREAT);
+            for step in 0..100 {
+                let (old, name) = (format!("{program}"), format!("{program}-{step}"));
+                let (tag, last) = (format!("._{old}"), format!("._{name}"));
+                for file in [&old, &tag] {
+                    let file = fs.open_new(&root, ROOT, file.as_bytes(), new, 0o600).await;
+                    file.unwrap().sync().await.unwrap();
+                }
+                // A commit of another program often waits for these to end.
+                for _ in 0..200 {
+                    fs.lookup(&root, ROOT, tag.as_bytes()).await.unwrap();
+                }
+                for (from, to) in [(&old, &name), (&tag, &last)] {
+                    let (from, to) = ((ROOT, from.as_bytes()), (ROOT, to.as_bytes()));
+                    fs.rename(&root, from, to, false).await.unwrap();
+                }
+            }
+        })
+    });
+    let programs = programs.collect::<Vec<_>>();
+    // Blocked threads would also keep the timers of the runtime from running.
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let late = std::sync::mpsc::RecvTimeoutError::Timeout;
+        if finished.recv_timeout(Duration::from_secs(60)) == Err(late) {
+            eprintln!("programs that create files block each other");
+            std::process::abort();
+        }
+    });
+    for program in programs {
+        program.await.unwrap();
+    }
+    drop(done);
+    assert_eq!(fs.list(ROOT).await.unwrap().len(), 802);
+}

@@ -74,7 +74,7 @@ impl Readers {
         }
     }
 
-    /// Start to look for waiting requests here.
+    /// Start to look for waiting requests here. Until then, all threads serve.
     pub fn watch(&self, device: OwnedFd) {
         let _ = self.device.set(device);
     }
@@ -119,7 +119,7 @@ impl Readers {
                 self.alone.store(false, Ordering::Relaxed);
                 self.wake.notify_all();
             }
-        } else if share < FEW {
+        } else if share < FEW && self.device.get().is_some() {
             self.alone.store(true, Ordering::Relaxed);
         }
         Handling(self)

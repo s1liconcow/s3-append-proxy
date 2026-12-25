@@ -9,12 +9,12 @@ use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
 use s3afs::protocol::{
-    head, lengths, At, Kind, Lock, LockClass, Request, Response, Target, VERSION,
+    head, lengths, resolve, At, Kind, Lock, LockClass, Request, Response, Target, VERSION,
 };
+use s3afs::sys;
 use std::{
     collections::{HashMap, HashSet},
     io,
-    mem::MaybeUninit,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::Path,
     sync::{atomic::Ordering, Arc},
@@ -62,29 +62,19 @@ pub struct Agent {
 /// A response, its file bytes, and a descriptor to pass along.
 pub type Answer = (Response, Bytes, Option<OwnedFd>);
 
-fn last_error() -> Errno {
-    Errno(
-        io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EIO),
-    )
-}
-
 /// A pipe whose read end stands for an open description in client processes.
-/// Its inode number identifies it, reading it directly fails, and the write end
+/// `sys::anchor` identifies it, reading it directly fails, and the write end
 /// reports when every copy has been closed.
-fn anchor() -> Res<(u64, OwnedFd, OwnedFd)> {
-    let mut fds = [0; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
-        return Err(last_error());
+fn anchor() -> io::Result<(u64, OwnedFd, OwnedFd)> {
+    let (reader, writer) = io::pipe()?;
+    let (reader, writer) = (OwnedFd::from(reader), OwnedFd::from(writer));
+    for end in [&reader, &writer] {
+        // SAFETY: the descriptor is open.
+        if unsafe { libc::fcntl(end.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
-    // SAFETY: both descriptors were just created and have no other owner.
-    let (reader, writer) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    let mut stat = MaybeUninit::<libc::stat>::uninit();
-    if unsafe { libc::fstat(reader.as_raw_fd(), stat.as_mut_ptr()) } < 0 {
-        return Err(last_error());
-    }
-    let id = unsafe { stat.assume_init() }.st_ino;
+    let id = sys::anchor(reader.as_raw_fd()).ok_or(io::ErrorKind::Unsupported)?;
     Ok((id, reader, writer))
 }
 
@@ -93,28 +83,60 @@ fn poll_fd(fd: OwnedFd, interest: Interest) -> io::Result<AsyncFd<OwnedFd>> {
     unsafe { AsyncFd::register_with_interest(fd, interest) }.map_err(Into::into)
 }
 
-async fn wait_closed(writer: OwnedFd) {
-    let Ok(writer) = poll_fd(writer, Interest::ERROR) else {
-        return;
+/// Wait until every copy of an anchor is closed. The pipe goes away with the
+/// result, after which another one may get the same identity.
+async fn wait_closed(writer: OwnedFd) -> Option<AsyncFd<OwnedFd>> {
+    // macOS reports the end of a pipe only to those who want to write.
+    let interest = if cfg!(target_os = "macos") {
+        Interest::WRITABLE
+    } else {
+        Interest::ERROR
     };
-    while let Ok(mut ready) = writer.ready(Interest::ERROR).await {
+    let writer = poll_fd(writer, interest).ok()?;
+    while let Ok(mut ready) = writer.ready(interest).await {
         if ready.ready().is_error() || ready.ready().is_write_closed() {
-            return;
+            break;
         }
         ready.clear_ready();
     }
+    Some(writer)
 }
 
-fn pidfd(pid: u32) -> io::Result<AsyncFd<OwnedFd>> {
+/// A descriptor that becomes readable when the process exits.
+#[cfg(not(target_os = "macos"))]
+fn exit_of(pid: u32) -> io::Result<OwnedFd> {
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: the call above returned a new descriptor.
-    poll_fd(
-        unsafe { OwnedFd::from_raw_fd(fd as i32) },
-        Interest::READABLE,
-    )
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+#[cfg(target_os = "macos")]
+fn exit_of(pid: u32) -> io::Result<OwnedFd> {
+    // SAFETY: the queue is a new descriptor, and the pointers are valid.
+    unsafe {
+        let queue = libc::kqueue();
+        if queue < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let queue = OwnedFd::from_raw_fd(queue);
+        libc::fcntl(queue.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+        let exit = libc::kevent {
+            ident: pid as usize,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let none = std::ptr::null_mut();
+        if libc::kevent(queue.as_raw_fd(), &exit, 1, none, 0, std::ptr::null()) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(queue)
+    }
 }
 
 enum Reach {
@@ -194,7 +216,8 @@ impl Agent {
         drop(processes);
         let agent = self.clone();
         tokio::spawn(async move {
-            if let Ok(exit) = pidfd(pid) {
+            // It fails if the process has already gone.
+            if let Ok(exit) = exit_of(pid).and_then(|exit| poll_fd(exit, Interest::READABLE)) {
                 let _ = exit.readable().await;
             }
             let process = agent.processes.lock().remove(&pid).unwrap_or_default();
@@ -232,19 +255,21 @@ impl Agent {
             anchored,
         };
         if anchored {
-            let (id, reader, writer) = anchor()?;
+            let (id, reader, writer) =
+                anchor().map_err(|error| Errno(error.raw_os_error().unwrap_or(libc::EIO)))?;
             self.open.lock().insert(id, entry);
             let agent = self.clone();
             tokio::spawn(async move {
-                wait_closed(writer).await;
+                let pipe = wait_closed(writer).await;
                 let _ = agent.close(id).await;
+                drop(pipe);
             });
             return Ok((id, Some(reader)));
         }
         entry.pid = peer.pid;
         let mut id = [0; 8];
         getrandom::fill(&mut id).map_err(|_| Errno(libc::EIO))?;
-        // Inode numbers of pipes never have the top bit set.
+        // Anchors never have the top bit set.
         let id = u64::from_le_bytes(id) | 1 << 63;
         self.open.lock().insert(id, entry);
         if let Some(pid) = peer.pid {
@@ -260,15 +285,15 @@ impl Agent {
     /// `rules` are the `RESOLVE_` flags of `openat2`.
     async fn resolve(&self, peer: &Peer, at: &At, follow: bool, rules: u64) -> Res<Reach> {
         // A volume has no magic links or mount points to refuse.
-        let harmless = libc::RESOLVE_NO_MAGICLINKS | libc::RESOLVE_NO_XDEV;
-        let known = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | harmless;
+        let harmless = resolve::NO_MAGICLINKS | resolve::NO_XDEV;
+        let known = resolve::BENEATH | resolve::NO_SYMLINKS | harmless;
         if rules & !known != 0 {
             return fail(libc::EINVAL);
         }
         let scope = Scope {
             linux: peer.linux_paths,
-            beneath: rules & libc::RESOLVE_BENEATH != 0,
-            no_symlinks: rules & libc::RESOLVE_NO_SYMLINKS != 0,
+            beneath: rules & resolve::BENEATH != 0,
+            no_symlinks: rules & resolve::NO_SYMLINKS != 0,
         };
         let base = match at.dir {
             Some(id) => {
@@ -286,7 +311,7 @@ impl Agent {
             .await?;
         Ok(match walk {
             Walk::Found(place) => Reach::At(place),
-            Walk::Outside(_) if rules & libc::RESOLVE_NO_XDEV != 0 => return fail(libc::EXDEV),
+            Walk::Outside(_) if rules & resolve::NO_XDEV != 0 => return fail(libc::EXDEV),
             Walk::Outside(path) => Reach::Outside(path),
         })
     }
@@ -333,11 +358,12 @@ impl Agent {
         fail(libc::EBUSY)
     }
 
-    /// Answer one request. `data` holds the bytes to write.
+    /// Answer one request as it came from the wire. `data` holds the bytes to
+    /// write.
     pub async fn answer(self: &Arc<Self>, peer: &Peer, request: Request, data: Bytes) -> Answer {
-        match self.dispatch(peer, request, data).await {
-            Ok(answer) => answer,
-            Err(Errno(code)) => (Response::Error(code), Bytes::new(), None),
+        match self.dispatch(peer, request.from_wire(), data).await {
+            Ok((response, bytes, fd)) => (response.to_wire(), bytes, fd),
+            Err(Errno(code)) => (Response::Error(code).to_wire(), Bytes::new(), None),
         }
     }
 
@@ -462,7 +488,10 @@ impl Agent {
             Request::Flags { handle, set } => {
                 let handle = self.handle(peer, handle)?;
                 if let Some(set) = set {
+                    #[cfg(not(target_os = "macos"))]
                     let settable = libc::O_APPEND | libc::O_NONBLOCK | libc::O_NOATIME;
+                    #[cfg(target_os = "macos")]
+                    let settable = libc::O_APPEND | libc::O_NONBLOCK;
                     handle
                         .flags
                         .update(Ordering::Relaxed, Ordering::Relaxed, |old| {
@@ -698,6 +727,26 @@ async fn hangup(stream: &UnixStream) {
     let _ = stream.async_io(Interest::READABLE, peek).await;
 }
 
+#[cfg(target_os = "macos")]
+fn peer_groups(stream: &UnixStream) -> Vec<u32> {
+    let mut peer = std::mem::MaybeUninit::<libc::xucred>::zeroed();
+    let mut size = size_of::<libc::xucred>() as libc::socklen_t;
+    // SAFETY: the buffer has the size given, and any contents are valid.
+    let (result, peer) = unsafe {
+        let into = peer.as_mut_ptr().cast();
+        let level = libc::SOL_LOCAL;
+        let option = libc::LOCAL_PEERCRED;
+        let result = libc::getsockopt(stream.as_raw_fd(), level, option, into, &mut size);
+        (result, peer.assume_init())
+    };
+    if result != 0 || peer.cr_version != libc::XUCRED_VERSION {
+        return Vec::new();
+    }
+    let count = usize::try_from(peer.cr_ngroups).unwrap_or(0);
+    peer.cr_groups[..count.min(peer.cr_groups.len())].to_vec()
+}
+
+#[cfg(not(target_os = "macos"))]
 fn peer_groups(stream: &UnixStream) -> Vec<u32> {
     let mut groups = vec![0u32; 256];
     loop {
@@ -741,7 +790,8 @@ fn send_with(stream: &UnixStream, bytes: &[u8], fd: &OwnedFd) -> io::Result<usiz
         (*header).cmsg_type = libc::SCM_RIGHTS;
         (*header).cmsg_len = libc::CMSG_LEN(4) as _;
         std::ptr::write_unaligned(libc::CMSG_DATA(header).cast(), fd.as_raw_fd());
-        libc::sendmsg(stream.as_raw_fd(), &message, libc::MSG_NOSIGNAL)
+        // Rust programs ignore SIGPIPE from the start.
+        libc::sendmsg(stream.as_raw_fd(), &message, 0)
     };
     if sent < 0 {
         return Err(io::Error::last_os_error());

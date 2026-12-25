@@ -27,7 +27,7 @@ pub fn fill_stat(attr: &Attr, stat: &mut libc::stat) {
     *stat = unsafe { std::mem::zeroed() };
     stat.st_dev = DEVICE as _;
     stat.st_ino = attr.ino;
-    stat.st_mode = attr.kind.format() | attr.mode;
+    stat.st_mode = (attr.kind.format() | attr.mode) as _;
     stat.st_nlink = attr.nlink as _;
     stat.st_uid = attr.uid;
     stat.st_gid = attr.gid;
@@ -43,6 +43,13 @@ pub fn fill_stat(attr: &Attr, stat: &mut libc::stat) {
     (stat.st_atime, stat.st_atime_nsec) = split(attr.atime);
     (stat.st_mtime, stat.st_mtime_nsec) = split(attr.mtime);
     (stat.st_ctime, stat.st_ctime_nsec) = split(attr.ctime);
+    #[cfg(target_os = "macos")]
+    {
+        // Volumes do not record when a file was created. It cannot be later
+        // than any of these.
+        let earliest = attr.mtime.min(attr.ctime);
+        (stat.st_birthtime, stat.st_birthtime_nsec) = split(earliest);
+    }
 }
 
 /// `st_dev` reported outside the kernel, chosen above any real device number.

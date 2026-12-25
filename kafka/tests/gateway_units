@@ -10,7 +10,8 @@ tmp=$(mktemp -d "$cache/run.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 artifact() {
   if [ ! -f "$cache/$1" ]; then
-    curl -fsSL --retry 3 "https://repo.maven.apache.org/maven2/$2" -o "$tmp/$1"
+    # Maven Central limits how often shared CI machines may ask: retry for about four minutes.
+    curl -fsSL --retry 8 "https://repo.maven.apache.org/maven2/$2" -o "$tmp/$1"
     printf '%s  %s\n' "$3" "$tmp/$1" | sha256sum -c - >&2
     mv "$tmp/$1" "$cache/$1"
   fi

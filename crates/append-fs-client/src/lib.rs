@@ -3,6 +3,8 @@
 pub mod client;
 mod ffi;
 pub mod protocol;
+pub mod sys;
+pub mod wire;
 
-pub use client::{Client, Errno, Reply, FLOOR};
+pub use client::{Client, Errno, Reply};
 pub use ffi::{fill_stat, BLOCK_SIZE, DEVICE};

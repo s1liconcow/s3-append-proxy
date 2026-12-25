@@ -65,7 +65,7 @@ impl Cred {
         self.checked || self.uid == 0
     }
 
-    fn member(&self, gid: u32) -> bool {
+    pub(crate) fn member(&self, gid: u32) -> bool {
         self.gid == gid || self.groups.contains(&gid)
     }
 

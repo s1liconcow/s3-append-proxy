@@ -2,7 +2,7 @@
  *
  * Connect to the Unix socket of a running `s3afs serve --socket PATH`. Paths
  * are absolute within the volume. Every function is thread-safe. Functions
- * return a nonnegative result, or a negated Linux errno such as -ENOENT.
+ * return a nonnegative result, or a negated errno such as -ENOENT.
  */
 #ifndef S3AFS_H
 #define S3AFS_H
