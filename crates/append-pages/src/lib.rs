@@ -33,7 +33,11 @@ pub const BLOCK: usize = 4096;
 /// Commits per journal object, below the service's limit of entries per object.
 const PAGE: u64 = 64;
 const INLINE: usize = 256 * 1024;
-const PART: usize = 4 * 1024 * 1024;
+/// Size of data objects. The service reads and verifies whole records, so larger ones
+/// make reads of single pages slow.
+const PART: usize = 256 * 1024;
+/// Largest append, within the service's default limit of 8 MiB.
+const FRAME: usize = 7 * 1024 * 1024;
 const CHUNK: u32 = 128 * 1024;
 /// Commits between two checkpoints of the block map.
 const CHECKPOINT: u64 = 1024;
@@ -316,8 +320,8 @@ async fn checkpoint(client: &AppendClient, base: &str, limit: u64) -> Result<Opt
     let Some(seq) = seq else { return Ok(None) };
     let key = format!("{base}/index/{seq:016x}");
     let length = client.length(&key).await?.context("missing checkpoint")?;
-    let ranges = (0..length).step_by(PART).map(|at| {
-        let end = (at + PART as u64).min(length);
+    let ranges = (0..length).step_by(FRAME).map(|at| {
+        let end = (at + FRAME as u64).min(length);
         get(client, &key, at..end)
     });
     let parts: Vec<Bytes> = stream::iter(ranges).buffered(8).try_collect().await?;
@@ -353,8 +357,8 @@ async fn save(client: AppendClient, base: String, writer: String, state: State) 
     }
     let bytes = Bytes::from(bytes);
     let key = format!("{base}/index/{:016x}", state.seq);
-    for at in (0..bytes.len()).step_by(PART) {
-        let part = bytes.slice(at..(at + PART).min(bytes.len()));
+    for at in (0..bytes.len()).step_by(FRAME) {
+        let part = bytes.slice(at..(at + FRAME).min(bytes.len()));
         put(
             &client,
             &key,
@@ -742,7 +746,7 @@ impl Volume {
             frame.extend_from_slice(&payload);
         }
         ensure!(
-            frame.len() < 2 * PART,
+            frame.len() <= FRAME,
             "too many separate pages in one commit"
         );
         let length = frame.len();
@@ -754,7 +758,7 @@ impl Volume {
                     let key = format!("{data}-{}", at / PART);
                     async move { put(&self.client, &key, "payload", part, Some(0)).await }
                 });
-                let parts = stream::iter(parts).buffer_unordered(8);
+                let parts = stream::iter(parts).buffer_unordered(32);
                 parts.try_collect::<()>().await?;
             }
             put(
