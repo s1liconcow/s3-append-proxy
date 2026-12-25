@@ -23,10 +23,10 @@ ACTIONS = {"append": "workload", "blob": "workload", "lost-receipt": "fault",
 
 
 class Worker:
-    def __init__(self, endpoint, create=False):
-        command = [RELEASE / "kafka-journal", "--name", "verification", "--allow-http",
-                   "--endpoint", endpoint]
-        self.p = subprocess.Popen(command + (["--create"] if create else []),
+    def __init__(self, endpoint=None, create=False, service=()):
+        command = [RELEASE / "kafka-journal", "--name", "verification", *(["--create"] if create else [])]
+        command += ["--", *service] if service else ["--allow-http", "--endpoint", endpoint]
+        self.p = subprocess.Popen(command,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                   env={**os.environ, "APPEND_BEARER_TOKEN": TOKEN})
         self.recovered = []
