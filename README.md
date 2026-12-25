@@ -1,5 +1,7 @@
 # S3 Append Proxy
 
+**[Website and documentation](https://s1liconcow.github.io/s3-append-proxy/)** · [Get started](https://s1liconcow.github.io/s3-append-proxy/guide/getting-started.html)
+
 S3 Append Proxy accelerates Amazon S3 and compatible object stores and adds **APPEND** for growing objects. The proxy commits new bytes and metadata without rewriting the entire object. This enables an ordered **B+ tree key-value store** and **SQL-on-S3** through the Rust and Python clients.
 
 **Shared S3 WAL.** Group concurrent keys under one conditional commit, send atomic batches or pipelined requests, and follow committed bytes over SSE. The new storage layout includes exact receipt indexes, background compaction and online collection. [Setup and API](docs/shared-wal.md) · [Head-to-head with S2 Lite](docs/s2-benchmark.md)

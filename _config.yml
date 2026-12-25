@@ -1,0 +1,15 @@
+# GitHub Pages builds this site from the repository root on every push to main.
+title: S3 Append Proxy
+description: Add a safe, ordered append to S3 and run a shared filesystem, Redis, Kafka, etcd, SQL and disks on a bucket.
+url: https://s1liconcow.github.io
+baseurl: /s3-append-proxy
+repository: s1liconcow/s3-append-proxy
+repo_url: https://github.com/s1liconcow/s3-append-proxy
+exclude: [target, vendor, node_modules, third_party, cloudflare/node_modules, Gemfile, Gemfile.lock]
+titles_from_headings:
+  enabled: true
+  strip_title: false
+  collections: false
+defaults:
+  - scope: {path: ""}
+    values: {layout: doc}
