@@ -44,6 +44,9 @@ const RPC_DEADLINE: Duration = Duration::from_secs(5);
 const PEER_ROUTE: &str = "/_raft/message/{group}";
 /// Larger appends would keep a thread that serves connections for too long.
 const MAX_DIRECT_BYTES: usize = 64 * 1024;
+/// Larger appends of a thread that can wait are often chunks sent side by side.
+/// On the threads of their shards, their disk writes overlap.
+const MAX_PATIENT_BYTES: usize = 512 * 1024;
 /// Payload that may join one Raft round, unless a single append is larger.
 const MAX_ROUND_BYTES: usize = 1024 * 1024;
 const IDENTITY_HEADER: &str = "x-append-cluster";
@@ -105,7 +108,8 @@ thread_local! {
 }
 
 /// Let requests of this thread wait for the disk on it, and not only for a
-/// thread that does. Nothing else may depend on this thread in the meantime.
+/// thread that does. This leaves out large appends. Nothing else may depend on
+/// this thread in the meantime.
 pub fn wait_here() {
     PATIENT.set(true);
 }
@@ -123,10 +127,9 @@ struct Group {
 impl Group {
     /// Handle an event here if the shard is free, or else on its thread.
     fn submit(&self, event: Event) -> Result<(), ProxyError> {
+        let patient = PATIENT.get() && (self.in_memory || event.weight() <= MAX_PATIENT_BYTES);
         // Events that already wait go first.
-        if (PATIENT.get() || self.in_memory && event.brief())
-            && self.queued.load(Ordering::SeqCst) == 0
-        {
+        if (patient || self.in_memory && event.brief()) && self.queued.load(Ordering::SeqCst) == 0 {
             if let Ok(mut shard) = self.shard.try_lock() {
                 advance(&mut shard, [event]);
                 return Ok(());
