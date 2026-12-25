@@ -8,7 +8,7 @@ mod service;
 use anyhow::{anyhow, ensure, Context, Result};
 use append_journal::{Cut, Journal};
 use checkpoints::{Status, Worker};
-use s3_proxy_client::append::{AppendClient, Error};
+use s3_proxy_client::append::AppendClient;
 use std::{
     cell::RefCell,
     env,
@@ -16,13 +16,8 @@ use std::{
     os::fd::{BorrowedFd, RawFd},
     slice,
     sync::Arc,
-    thread,
-    time::{Duration, Instant},
 };
 use tokio::runtime::{Builder, Runtime};
-
-/// Longest wait at startup for the Raft peers of a service in this process.
-const ELECTION: Duration = Duration::from_secs(30);
 
 struct State {
     runtime: Arc<Runtime>,
@@ -55,10 +50,6 @@ fn with_state<T>(use_state: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
     })
 }
 
-fn unavailable(error: &anyhow::Error) -> bool {
-    matches!(error.downcast_ref::<Error>(), Some(Error::Status(status)) if status.as_u16() == 503)
-}
-
 fn local_runtime() -> Result<Arc<Runtime>> {
     Ok(Arc::new(
         Builder::new_current_thread().enable_all().build()?,
@@ -77,11 +68,11 @@ unsafe fn duplicate(fd: RawFd) -> Result<File> {
 /// The service in this process, or else the one at the configured endpoint.
 fn open_journal(service: Option<&AppendClient>) -> Result<Journal> {
     let name = env::var("S3_REDIS_NAME").context("set S3_REDIS_NAME to the database namespace")?;
-    let client = match service {
-        Some(client) => client.clone(),
-        None => connect()?,
-    };
-    Journal::new(vec![client], "redis-aof/v1", &name)
+    let open = |client| Journal::new(vec![client], "redis-aof/v1", &name);
+    match service {
+        Some(client) => Ok(open(client.clone())?.wait_for_leader()),
+        None => open(connect()?),
+    }
 }
 
 fn connect() -> Result<AppendClient> {
@@ -125,23 +116,11 @@ pub unsafe extern "C" fn s3_redis_recover(fd: RawFd, checkpoint_bytes: *mut u64)
             replay.metadata()?.len() == 0,
             "replay file must start empty"
         );
-        let started = Instant::now();
-        let checkpoint = loop {
-            let result = runtime.block_on(async {
-                let checkpoint = journal.recover_latest(&mut replay).await?;
-                journal.claim().await?;
-                Ok::<_, anyhow::Error>(checkpoint)
-            });
-            match result {
-                // Raft voters answer only once enough of them have started.
-                Err(error)
-                    if service.is_some() && unavailable(&error) && started.elapsed() < ELECTION =>
-                {
-                    thread::sleep(Duration::from_millis(100));
-                }
-                result => break result?,
-            }
-        };
+        let checkpoint = runtime.block_on(async {
+            let checkpoint = journal.recover_latest(&mut replay).await?;
+            journal.claim().await?;
+            Ok::<_, anyhow::Error>(checkpoint)
+        })?;
         // SAFETY: see the C interface contract above.
         unsafe { checkpoint_bytes.write(checkpoint.as_ref().map_or(0, |c| c.bytes())) };
         // A runtime without threads makes progress only for the thread that waits on it.

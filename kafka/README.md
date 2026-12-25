@@ -46,7 +46,7 @@ kafka/serve broker-1 --create --cache-dir .local/kafka-cache \
 - The service listens at its `--listen` address, 127.0.0.1:8787 by default. Other programs can use the storage there, and a replacement gateway can take over the journal.
 - Kafka and the service start and stop together. Stopping the gateway also takes the storage away from other programs. With `--memory` it discards the data.
 - Data in `--ssd-dir` that is not yet in the bucket stays on the disk when the gateway stops. The next start continues the upload.
-- With `--raft-peers`, the gateway is one of the voters. It waits up to 30 seconds at startup for the others.
+- With `--raft-peers`, the gateway is one of the voters. At startup and after the loss of a leader it waits up to 30 seconds for the voters to elect one. Then it stops.
 - `--checkpoint` and `--collect` take the same options after `--` while the gateway is stopped.
 - An existing journal works in either setup. Stop the separate `append-proxy` before giving its directory to the gateway.
 
@@ -96,7 +96,7 @@ The broker matched all **77** API keys and **285** advertised key/version pairs 
 
 End-to-end Java and librdkafka clients tested commit and abort, read-committed isolation, idempotent writes, binary records, headers, classic and consumer group protocols and committed offsets. A share group accepted one record and released another. After cold recovery it received the released record and a new record, preserving the earlier acknowledgement. Other tests exercised physical compaction, segment roll, large batches, DeleteRecords, replica-directory moves, topic deletion/recreation, authenticated TLS, SASL and read-only Kafka ACLs. A cold restore used a fresh gateway directory after a SIGKILL and restart of the append voters. A separate direct RustFS reader replayed the same journal bytes as the Raft service. The measured coverage establishes release negotiation and these behaviors. Exhaustive behavioral equivalence across all request inputs, timings, configurations and future Kafka releases remains unverified.
 
-The figures below predate appending the partitions of a request together, which raised throughput of the default producer about 1.7 times in local tests and about 3 times with 64 partitions.
+The figures below predate appending the partitions of a request together, which raised throughput of the default producer 1.4 to 1.7 times in local tests and 2.4 to 3.3 times with 64 partitions.
 
 On one Linux host with a four-CPU quota, a single Kafka broker and three append voters shared the host with RustFS. The Java producer used four partitions, Kafka RF 1, idempotence, `acks=all`, 1 KiB uncompressed records, 128 KiB producer batches and 5 ms linger. The first 10% of each producer run was warmup. Latency includes producer queueing. Both topic end-offset totals matched after cold recovery.
 

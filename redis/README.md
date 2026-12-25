@@ -43,7 +43,7 @@ S3_REDIS_NAME=orders target/release/s3-redis-server --bind 127.0.0.1 --port 6379
 - The service still listens at its `--listen` address, 127.0.0.1:8787 by default. Other programs can use the storage there, and a replacement server can take over the database.
 - Redis and the service start and stop together. Stopping Redis also takes the storage away from other programs. With `--memory` it discards the data.
 - Data in `--ssd-dir` that is not yet in the bucket stays on the disk when the server stops. The next start continues the upload. A bucket problem does not delay the stop.
-- With `--raft-peers`, the server is one of the voters. It waits up to 30 seconds at startup for the others. As with a separate service, a commit that finds no leader stops Redis. That also stops this voter.
+- With `--raft-peers`, the server is one of the voters. At startup and after the loss of a leader it waits up to 30 seconds for the voters to elect one. Then it stops. Until then Redis answers no client, because a commit is waiting.
 - An existing database works in either setup. Stop the separate `append-proxy` before giving its directory to the server.
 - `RUST_LOG` sets the log filter of the service. It writes to standard error.
 

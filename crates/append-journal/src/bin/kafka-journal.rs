@@ -1,29 +1,24 @@
 //! Private pipe transport between one gateway JVM and its fenced journal cursor.
 use anyhow::{ensure, Context, Result};
-use append_journal::{Checkpoint, Group, Journal};
+use append_journal::{Group, Journal};
 use append_proxy::{
     server::{self, Embedded},
     tier,
 };
 use clap::Parser;
 use futures::future::Either;
-use s3_proxy_client::append::{AppendClient, Error};
+use s3_proxy_client::append::AppendClient;
 use std::{
     fs::File,
     io::{self, BufReader, BufWriter, Read, Write},
     path::PathBuf,
     time::Duration,
 };
-use tokio::{
-    runtime::{Builder, Runtime},
-    time::Instant,
-};
+use tokio::runtime::{Builder, Runtime};
 
 /// Set in the length of a group if another one follows at once.
 const FOLLOWED: u32 = 1 << 31;
 const TIMEOUT: Duration = Duration::from_secs(30);
-/// Longest wait at startup for the Raft peers of a service in this process.
-const ELECTION: Duration = Duration::from_secs(30);
 
 #[derive(Parser)]
 struct Args {
@@ -103,32 +98,12 @@ fn open_service(options: &[String]) -> Result<(Runtime, Vec<AppendClient>)> {
     Ok((runtime, vec![client]))
 }
 
-/// The first request to the service. Raft voters answer only once enough of
-/// them have started.
-async fn latest_checkpoint(journal: &mut Journal, wait: Duration) -> Result<Option<Checkpoint>> {
-    let limit = Instant::now() + wait;
-    loop {
-        match journal.latest_checkpoint().await {
-            Err(error)
-                if Instant::now() < limit
-                    && matches!(error.downcast_ref::<Error>(),
-                        Some(Error::Status(status)) if status.as_u16() == 503) =>
-            {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            result => return result,
-        }
-    }
-}
-
 async fn run(args: Args, clients: Vec<AppendClient>) -> Result<()> {
     let mut journal = Journal::new(clients, "kafka/gateway/v1", &args.name)?;
-    let wait = if args.append_service.is_empty() {
-        Duration::ZERO
-    } else {
-        ELECTION
-    };
-    let checkpoint = latest_checkpoint(&mut journal, wait).await?;
+    if !args.append_service.is_empty() {
+        journal = journal.wait_for_leader();
+    }
+    let checkpoint = journal.latest_checkpoint().await?;
     if args.collect {
         let checkpoint = checkpoint
             .as_ref()

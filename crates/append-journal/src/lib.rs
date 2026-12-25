@@ -11,7 +11,7 @@ use std::{
     io::{Read, Write},
     ops::Range,
     sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 // These are on-storage format constants. A full part always has exactly this
@@ -55,6 +55,8 @@ impl Cursor {
 struct Endpoints {
     clients: Vec<AppendClient>,
     preferred: AtomicUsize,
+    /// How long to repeat a request while the service has no leader.
+    election: Duration,
 }
 
 pub struct Journal {
@@ -83,11 +85,19 @@ impl Journal {
             endpoints: Endpoints {
                 clients,
                 preferred: AtomicUsize::new(0),
+                election: Duration::ZERO,
             },
             prefix: format!("{namespace}/{name}"),
             cursor: Cursor::default(),
             collected: 0,
         })
+    }
+
+    /// Wait for a leader of the append service. A service in this process can be
+    /// one of its voters, and giving up would take that voter from the others.
+    pub fn wait_for_leader(mut self) -> Self {
+        self.endpoints.election = Duration::from_secs(30);
+        self
     }
 
     fn part_key(&self, part: u64) -> String {
@@ -388,7 +398,8 @@ where
     } else {
         clients.len().max(8)
     };
-    for attempt in 0..attempts {
+    let started = Instant::now();
+    for attempt in 0.. {
         let index = (start + attempt) % clients.len();
         match request(&clients[index]).await {
             Ok(value) => {
@@ -403,7 +414,10 @@ where
                     Error::Timeout | Error::Transport(_) | Error::Response => true,
                     _ => false,
                 };
-                if !transient || attempt + 1 == attempts {
+                let leaderless = matches!(&error, Error::Status(status) if status.as_u16() == 503);
+                let last = attempt + 1 >= attempts
+                    && !(leaderless && started.elapsed() < endpoints.election);
+                if !transient || last {
                     return Err(error);
                 }
                 tokio::time::sleep(Duration::from_millis(25 << attempt.min(5))).await;

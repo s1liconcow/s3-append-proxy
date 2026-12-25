@@ -105,6 +105,14 @@ def exercise(run, s3_endpoint, name, checkpoints):
             assert c.call("INCR", "rotation") == 136
 
 
+def relative_disk():
+    """The path of the disk starts where Redis starts, not in its data directory."""
+    with tempfile.TemporaryDirectory() as data:
+        service = ["--listen", f"127.0.0.1:{free_port()}", "--ssd-dir", "disk"]
+        with server(name="relative", extra=["--dir", data], service=service) as (path, _):
+            assert (path.parent / "disk").is_dir() and not (Path(data) / "disk").exists()
+
+
 def orphan():
     """Restart at once, on the same port and disk, while a checkpoint's child survives."""
     with tempfile.TemporaryDirectory() as directory:
@@ -145,5 +153,6 @@ if __name__ == "__main__":
             exercise(run, origin, f"{run.__name__}-checkpoints", True)
     if not args.rustfs:
         orphan()
+        relative_disk()
     print("Cold recovery, checkpoint and concurrent pipeline checks passed on " +
           ("direct S3 via RustFS" if args.rustfs else "the SSD append tier") + ", in its own process and in the server's.")

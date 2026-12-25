@@ -15,7 +15,10 @@ use axum::{
     Router,
 };
 use bytes::Bytes;
-use clap::Parser;
+use clap::{
+    builder::{PathBufValueParser, TypedValueParser},
+    Parser,
+};
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt};
 use object_store::{
     aws::{AmazonS3Builder, AmazonS3ConfigKey, S3ConditionalPut},
@@ -85,7 +88,9 @@ pub struct Args {
         help = "Stage and read appends in memory until archived"
     )]
     memory: bool,
-    #[arg(long, value_name = "DIRECTORY", help = "Durable local staging on SSD")]
+    // Redis changes its working directory before the service opens.
+    #[arg(long, value_name = "DIRECTORY", help = "Durable local staging on SSD",
+        value_parser = PathBufValueParser::new().try_map(std::path::absolute))]
     ssd_dir: Option<PathBuf>,
     #[arg(long, default_value_t = 1)]
     node_id: u64,

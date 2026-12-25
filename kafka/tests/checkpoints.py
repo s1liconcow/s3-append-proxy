@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise checkpoint publication, interrupted uploads and repeated collection on a real SSD tier."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 import hashlib
 import json
@@ -150,6 +151,32 @@ def in_process(root):
         assert writer.recovered == expected
 
 
+def replicated(root):
+    """Workers that are voters start together, and outlive the loss of one of them."""
+    ports = [free_port() for _ in range(3)]
+    peers = ",".join(f"{i}=http://127.0.0.1:{port}" for i, port in enumerate(ports, 1))
+    env = {"APPEND_RAFT_TOKEN": "peers", "AWS_ACCESS_KEY_ID": "unused", "AWS_SECRET_ACCESS_KEY": "unused"}
+    # The voters need no bucket until they drain.
+    bucket = ["--bucket", "unused", "--allow-http", "--endpoint", f"http://127.0.0.1:{free_port()}"]
+    services = [["--listen", f"127.0.0.1:{port}", "--ssd-dir", str(root / f"voter-{i}"), "--node-id", str(i),
+                 "--raft-peers", peers, *bucket] for i, port in enumerate(ports, 1)]
+    with ThreadPoolExecutor(3) as pool:
+        workers = list(pool.map(lambda i: Worker(create=True, service=services[i], name=f"node-{i}", env=env), range(3)))
+        try:
+            assert all(pool.map(lambda worker: worker.put(b"before"), workers))
+            for lost in range(3):
+                # Whichever voters lead, some journals lose their leader here.
+                workers[lost].close()
+                rest = [worker for worker in workers if worker is not workers[lost]]
+                for _ in range(3):
+                    assert all(pool.map(lambda worker: worker.put(b"after"), rest))
+                workers[lost] = Worker(service=services[lost], name=f"node-{lost}", env=env)
+                assert workers[lost].recovered[0] == b"before"
+        finally:
+            for worker in workers:
+                worker.close()
+
+
 def main():
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
@@ -222,7 +249,8 @@ def main():
         with proxy(root, extra=options) as (endpoint, _), closing(Worker(endpoint)) as writer:
             assert writer.recovered == [b"second"] and writer.put(b"after restart")
         in_process(root)
-        print("PASS stale checkpoint, interrupted upload and collection, two checkpoints, SSD reclamation, restart and storage in the worker")
+        replicated(root)
+        print("PASS stale checkpoint, interrupted upload and collection, two checkpoints, SSD reclamation, restart, and storage and voters in the workers")
 
 
 if __name__ == "__main__":
