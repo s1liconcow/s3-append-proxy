@@ -1,0 +1,543 @@
+//! What a volume stores, and how its state is read back.
+//!
+//! Every commit is a frame in the volume's journal: the length of a JSON header, the
+//! header, and the changed blocks, unless they are in data objects of their own. A
+//! journal object holds a fixed number of commits. A checkpoint is a copy of the state
+//! after some commit, so that nobody has to read the journal from its beginning.
+use anyhow::{bail, ensure, Context, Result};
+use bytes::Bytes;
+use futures::{stream, StreamExt, TryStreamExt};
+use s3_proxy_client::append::{AppendClient, Error};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt,
+    future::Future,
+    ops::Range,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+pub const BLOCK: usize = 4096;
+/// Commits per journal object, below the service's limit of entries per object.
+pub const PAGE: u64 = 64;
+/// Size of data objects. The service reads and verifies whole records, so larger ones
+/// make reads of single pages slow.
+pub const PART: usize = 256 * 1024;
+/// Largest append, within the service's default limit of 8 MiB.
+pub const FRAME: usize = 7 * 1024 * 1024;
+/// Entries per object of a list.
+const ENTRIES: usize = 1000;
+
+/// Another writer committed first. Nothing of this commit was stored.
+#[derive(Debug)]
+pub struct Conflict;
+
+impl fmt::Display for Conflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("another writer committed first")
+    }
+}
+
+impl std::error::Error for Conflict {}
+
+/// The object was removed, because no state that is still kept needs it.
+#[derive(Debug)]
+pub struct Gone;
+
+impl fmt::Display for Gone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("this part of the history is no longer stored")
+    }
+}
+
+impl std::error::Error for Gone {}
+
+#[derive(Serialize, Deserialize)]
+pub struct Format {
+    pub version: u32,
+    pub parent: Option<(String, u64)>,
+    /// The checkpoint that a branch starts from. It is named here and not in the list of
+    /// checkpoints because creating this object decides which of several wins a name.
+    pub start: Option<Entry>,
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+/// Precedes the blocks of a commit in the journal.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Header {
+    pub seq: u64,
+    pub time_ms: u64,
+    pub size: u64,
+    /// First block and number of blocks, in the order of the payload.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub runs: Vec<(u32, u32)>,
+    /// Key prefix of the data objects. Without it, the blocks follow in the journal.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub data: Option<String>,
+    /// Maintenance, which leaves the contents of the volume as they were.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub upkeep: bool,
+    /// States before this position cannot be opened from now on.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub floor: Option<u64>,
+    /// Objects from before this position are removed, except those in use and `kept`.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub collected: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub kept: Vec<String>,
+    /// The volume was deleted.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub deleted: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Place {
+    pub object: u32,
+    pub offset: u32,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Object {
+    pub key: String,
+    pub length: u32,
+    /// The last commit that added to it.
+    pub born: u64,
+}
+
+/// The contents of a volume after `seq` commits.
+#[derive(Clone, Default)]
+pub struct State {
+    pub seq: u64,
+    /// Where the next commit goes in its journal object.
+    pub offset: u64,
+    pub size: u64,
+    pub floor: u64,
+    pub collected: u64,
+    pub deleted: bool,
+    /// Every object that may still exist, whether in use or not.
+    pub objects: Vec<Object>,
+    pub map: BTreeMap<u32, Place>,
+    /// The position of the checkpoint that this state was read from.
+    pub checkpoint: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    offset: u64,
+    size: u64,
+    floor: u64,
+    collected: u64,
+    deleted: bool,
+    objects: Vec<Object>,
+}
+
+/// An entry in the list of a volume's checkpoints.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Entry {
+    pub seq: u64,
+    pub time_ms: u64,
+    pub key: String,
+}
+
+/// An entry in the list of a volume's branches.
+#[derive(Serialize, Deserialize)]
+pub struct Branch {
+    pub name: String,
+    pub seq: u64,
+    pub time_ms: u64,
+    /// The branch came too late. Replaces an equal entry without this.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub cancelled: bool,
+}
+
+/// Which state to read.
+#[derive(Clone, Copy, Debug)]
+pub enum At {
+    Latest,
+    /// After this many commits.
+    Commit(u64),
+    /// After the last commit before this time, in milliseconds since 1970.
+    Time(u64),
+}
+
+impl State {
+    /// Apply a commit whose frame has this length, with its blocks at `payload`.
+    pub fn apply(&mut self, base: &str, header: &Header, payload: usize, frame: usize) {
+        if header.size < self.size {
+            self.map.split_off(&blocks(header.size));
+        }
+        self.size = header.size;
+        let end = self.offset + frame as u64;
+        let key = page(base, self.seq);
+        // Commits of one object need not follow each other in the list.
+        let current = self.objects.iter().rposition(|o| o.key == key);
+        let current = current.filter(|_| self.offset > 0).unwrap_or_else(|| {
+            self.objects.push(Object {
+                key,
+                length: 0,
+                born: 0,
+            });
+            self.objects.len() - 1
+        });
+        self.objects[current].length = end as u32;
+        self.objects[current].born = self.seq;
+        let changed = header.runs.iter().flat_map(|&(first, n)| first..first + n);
+        if let Some(data) = &header.data {
+            let total = header.runs.iter().map(|r| r.1 as usize).sum::<usize>() * BLOCK;
+            for at in (0..total).step_by(PART) {
+                let key = format!("{data}-{}", at / PART);
+                let length = PART.min(total - at) as u32;
+                self.objects.push(Object {
+                    key,
+                    length,
+                    born: self.seq,
+                });
+            }
+            let first = self.objects.len() - total.div_ceil(PART);
+            for (i, block) in changed.enumerate() {
+                let object = (first + i * BLOCK / PART) as u32;
+                let offset = (i * BLOCK % PART) as u32;
+                self.map.insert(block, Place { object, offset });
+            }
+        } else {
+            for (i, block) in changed.enumerate() {
+                let object = current as u32;
+                let offset = (self.offset as usize + payload + i * BLOCK) as u32;
+                self.map.insert(block, Place { object, offset });
+            }
+        }
+        self.floor = self.floor.max(header.floor.unwrap_or(0));
+        self.deleted |= header.deleted;
+        if let Some(collected) = header.collected {
+            self.collected = self.collected.max(collected);
+            let kept: HashSet<&str> = header.kept.iter().map(String::as_str).collect();
+            let used = self.used();
+            self.retain(|i, object| {
+                used.contains(&i) || object.born >= collected || kept.contains(&*object.key)
+            });
+        }
+        self.seq += 1;
+        self.offset = if self.seq.is_multiple_of(PAGE) {
+            0
+        } else {
+            end
+        };
+    }
+
+    /// The objects that hold current blocks.
+    pub fn used(&self) -> HashSet<u32> {
+        self.map.values().map(|place| place.object).collect()
+    }
+
+    /// Forget objects. Those that hold current blocks must stay.
+    pub fn retain(&mut self, keep: impl Fn(u32, &Object) -> bool) {
+        let mut renumbered = vec![u32::MAX; self.objects.len()];
+        let mut objects = Vec::new();
+        for (i, object) in std::mem::take(&mut self.objects).into_iter().enumerate() {
+            if keep(i as u32, &object) {
+                renumbered[i] = objects.len() as u32;
+                objects.push(object);
+            }
+        }
+        self.objects = objects;
+        for place in self.map.values_mut() {
+            place.object = renumbered[place.object as usize];
+        }
+    }
+}
+
+pub fn blocks(size: u64) -> u32 {
+    size.div_ceil(BLOCK as u64) as u32
+}
+
+pub fn base(name: &str) -> String {
+    format!("sqlite/v1/{name}")
+}
+
+pub fn page(base: &str, seq: u64) -> String {
+    format!("{base}/journal/{:016x}", seq / PAGE)
+}
+
+pub fn now() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |now| now.as_millis() as u64)
+}
+
+pub fn unique() -> String {
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).expect("system randomness");
+    hex::encode(nonce)
+}
+
+/// Repeat a request that is safe to repeat unchanged until its outcome is known.
+async fn retry<T, F: Future<Output = Result<T, Error>>>(request: impl Fn() -> F) -> Result<T> {
+    let mut attempt = 0;
+    loop {
+        let error = match request().await {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        match &error {
+            Error::Status(code) => match code.as_u16() {
+                409 | 412 => bail!(Conflict),
+                410 => bail!(Gone),
+                // A full SSD tier makes room as it drains to its bucket.
+                408 | 429 | 500.. => {}
+                _ => return Err(error.into()),
+            },
+            Error::Transport(_) | Error::Timeout | Error::Response => {}
+            _ => return Err(error.into()),
+        }
+        if attempt == 7 {
+            return Err(error).context("the append service does not answer");
+        }
+        tokio::time::sleep(Duration::from_millis(20 << attempt)).await;
+        attempt += 1;
+    }
+}
+
+/// Append at an offset, or anywhere. Use an ID only for these bytes.
+pub async fn put(
+    client: &AppendClient,
+    key: &str,
+    id: &str,
+    body: Bytes,
+    offset: Option<u64>,
+) -> Result<()> {
+    retry(|| client.append(key, id, body.clone(), offset)).await?;
+    Ok(())
+}
+
+pub async fn get(client: &AppendClient, key: &str, range: Range<u64>) -> Result<Bytes> {
+    let bytes = retry(|| client.read_range(key, range.clone())).await;
+    bytes.with_context(|| format!("read {key}"))
+}
+
+pub async fn length(client: &AppendClient, key: &str) -> Result<Option<u64>> {
+    retry(|| client.length(key)).await
+}
+
+/// Whether the service removes objects at all. It needs `--allow-retire`.
+pub async fn retire(client: &AppendClient, key: &str) -> Result<bool> {
+    for _ in 0..5 {
+        let validator = match client.validator(key).await {
+            Ok(tag) => Some(tag),
+            Err(Error::Status(code)) if code == 404 => None,
+            Err(Error::Status(code)) if code == 410 => return Ok(true),
+            Err(error) => return Err(error).context("remove an object"),
+        };
+        match retry(|| client.retire(key, validator.as_deref())).await {
+            Ok(()) => return Ok(true),
+            Err(error) if error.is::<Gone>() => return Ok(true),
+            Err(error) if error.is::<Conflict>() => {}
+            Err(error) => match error.downcast_ref::<Error>() {
+                Some(Error::Status(code)) if matches!(code.as_u16(), 400 | 404 | 405) => {
+                    return Ok(false)
+                }
+                _ => return Err(error).context("remove an object"),
+            },
+        }
+    }
+    bail!("{key} kept changing while it was removed")
+}
+
+/// Add to a list that nobody has to read in one piece.
+pub async fn add(client: &AppendClient, list: &str, entry: &impl Serialize) -> Result<()> {
+    let mut part = 0;
+    while length(client, &format!("{list}/{}", part + 1))
+        .await?
+        .is_some()
+    {
+        part += 1;
+    }
+    let key = format!("{list}/{part}");
+    if let Some(length) = length(client, &key).await? {
+        let bytes = get(client, &key, 0..length).await?;
+        if bytes.iter().filter(|&&b| b == b'\n').count() >= ENTRIES {
+            part += 1;
+        }
+    }
+    let mut line = serde_json::to_vec(entry)?;
+    line.push(b'\n');
+    let key = format!("{list}/{part}");
+    put(client, &key, &unique(), line.into(), None).await
+}
+
+pub async fn list<T: DeserializeOwned>(client: &AppendClient, list: &str) -> Result<Vec<T>> {
+    let mut entries = Vec::new();
+    for part in 0.. {
+        let key = format!("{list}/{part}");
+        let Some(length) = length(client, &key).await? else {
+            break;
+        };
+        let bytes = get(client, &key, 0..length).await?;
+        for line in bytes.split(|&b| b == b'\n').filter(|line| !line.is_empty()) {
+            entries.push(serde_json::from_slice(line)?);
+        }
+    }
+    Ok(entries)
+}
+
+pub async fn format(client: &AppendClient, base: &str) -> Result<Option<Format>> {
+    let key = format!("{base}/format");
+    let Some(length) = length(client, &key).await? else {
+        return Ok(None);
+    };
+    let format: Format = serde_json::from_slice(&get(client, &key, 0..length).await?)?;
+    ensure!(format.version == 1, "unknown volume format");
+    Ok(Some(format))
+}
+
+/// Read the commits after `state`. Returns whether any changed the contents.
+pub async fn replay(client: &AppendClient, base: &str, state: &mut State, at: At) -> Result<bool> {
+    let mut changed = false;
+    loop {
+        let wanted = |seq| !matches!(at, At::Commit(end) if seq >= end);
+        if !wanted(state.seq) {
+            return Ok(changed);
+        }
+        let key = page(base, state.seq);
+        let end = length(client, &key).await?.unwrap_or(0);
+        if end <= state.offset {
+            return Ok(changed);
+        }
+        let bytes = get(client, &key, state.offset..end).await?;
+        let mut rest = bytes.as_ref();
+        while !rest.is_empty() && wanted(state.seq) {
+            let head = rest.get(..8).context("short journal frame")?;
+            let head = u64::from_le_bytes(head.try_into()?) as usize;
+            let json = rest.get(8..).and_then(|rest| rest.get(..head));
+            let header: Header = serde_json::from_slice(json.context("short journal header")?)?;
+            ensure!(header.seq == state.seq, "journal out of order");
+            if matches!(at, At::Time(end) if header.time_ms > end) {
+                return Ok(changed);
+            }
+            let inline = match header.data {
+                Some(_) => 0,
+                None => header.runs.iter().map(|r| r.1 as usize).sum::<usize>() * BLOCK,
+            };
+            let frame = 8 + head + inline;
+            rest = rest.get(frame..).context("short journal payload")?;
+            state.apply(base, &header, 8 + head, frame);
+            changed |= !header.upkeep;
+        }
+        if !state.seq.is_multiple_of(PAGE) {
+            return Ok(changed);
+        }
+    }
+}
+
+pub async fn checkpoints(client: &AppendClient, base: &str) -> Result<Vec<Entry>> {
+    let name = format!("{base}/checkpoints");
+    let (format, entries) = tokio::join!(format(client, base), list(client, &name));
+    let mut entries: Vec<Entry> = entries?;
+    entries.extend(format?.and_then(|format| format.start));
+    entries.sort_by_key(|entry| entry.seq);
+    Ok(entries)
+}
+
+/// Read a state, without checking that it is still kept.
+async fn load_once(client: &AppendClient, base: &str, at: At) -> Result<State> {
+    let entries = checkpoints(client, base).await?;
+    let entry = entries.iter().rfind(|entry| match at {
+        At::Latest => true,
+        At::Commit(seq) => entry.seq <= seq,
+        At::Time(time) => entry.time_ms <= time,
+    });
+    let mut state = match entry {
+        Some(entry) => restore(client, entry).await?,
+        None => State::default(),
+    };
+    replay(client, base, &mut state, at).await?;
+    if let At::Commit(seq) = at {
+        ensure!(state.seq == seq, "there is no commit {seq} yet");
+    }
+    Ok(state)
+}
+
+/// Read a state of a volume. Fails with [`Gone`] if it is no longer kept.
+pub async fn load(client: &AppendClient, base: &str, at: At) -> Result<State> {
+    let mut attempt = 0;
+    loop {
+        match load_once(client, base, at).await {
+            // Maintenance can remove an old checkpoint while it is being read.
+            Err(error) if error.is::<Gone>() && attempt < 3 => attempt += 1,
+            result => return result,
+        }
+    }
+}
+
+async fn restore(client: &AppendClient, entry: &Entry) -> Result<State> {
+    let end = length(client, &entry.key).await?;
+    let end = end.context("missing checkpoint")?;
+    let ranges = (0..end).step_by(FRAME).map(|at| {
+        let range = at..(at + FRAME as u64).min(end);
+        get(client, &entry.key, range)
+    });
+    let parts: Vec<Bytes> = stream::iter(ranges).buffered(8).try_collect().await?;
+    let bytes = parts.concat();
+    let head = bytes.get(..8).context("short checkpoint")?;
+    let head = u64::from_le_bytes(head.try_into()?) as usize;
+    let json = bytes.get(8..).and_then(|rest| rest.get(..head));
+    let saved: Saved = serde_json::from_slice(json.context("short checkpoint")?)?;
+    let word = |c: &[u8]| u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+    let (rows, rest) = bytes[8 + head..].as_chunks::<12>();
+    ensure!(rest.is_empty(), "short checkpoint");
+    let rows = rows.iter().map(|row| {
+        let (object, offset) = (word(&row[4..8]), word(&row[8..]));
+        (word(&row[..4]), Place { object, offset })
+    });
+    Ok(State {
+        seq: entry.seq,
+        offset: saved.offset,
+        size: saved.size,
+        floor: saved.floor,
+        collected: saved.collected,
+        deleted: saved.deleted,
+        objects: saved.objects,
+        map: rows.collect(),
+        checkpoint: entry.seq,
+    })
+}
+
+/// Store a checkpoint of a state for others to start from.
+pub async fn save(client: &AppendClient, base: &str, state: &State) -> Result<()> {
+    let entry = upload(client, base, state).await?;
+    add(client, &format!("{base}/checkpoints"), &entry).await
+}
+
+/// Store a checkpoint that nobody knows of yet.
+pub async fn upload(client: &AppendClient, base: &str, state: &State) -> Result<Entry> {
+    let saved = Saved {
+        offset: state.offset,
+        size: state.size,
+        floor: state.floor,
+        collected: state.collected,
+        deleted: state.deleted,
+        objects: state.objects.clone(),
+    };
+    let mut bytes = vec![0; 8];
+    serde_json::to_writer(&mut bytes, &saved)?;
+    let head = bytes.len() as u64 - 8;
+    bytes[..8].copy_from_slice(&head.to_le_bytes());
+    for (block, place) in &state.map {
+        for word in [*block, place.object, place.offset] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    let bytes = Bytes::from(bytes);
+    let key = format!("{base}/checkpoint/{:016x}-{}", state.seq, unique());
+    for at in (0..bytes.len()).step_by(FRAME) {
+        let part = bytes.slice(at..(at + FRAME).min(bytes.len()));
+        put(client, &key, &at.to_string(), part, Some(at as u64)).await?;
+    }
+    Ok(Entry {
+        seq: state.seq,
+        time_ms: now(),
+        key,
+    })
+}

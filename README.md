@@ -12,6 +12,8 @@ S3 Append Proxy accelerates Amazon S3 and compatible object stores and adds **AP
 - **Append service.** Add bytes with idempotent retries, optional expected offsets, and snapshot reads. Appends can commit directly to object storage or stage locally and drain in the background. [Append semantics](docs/s3-semantics.md) · [SSD staging and Raft replication](docs/local-tier.md)
 - **Client interfaces.** The B+ tree supports indexed point lookups and ordered range scans. SQLite runs in the client and persists changed pages through APPEND. SQL can query the same tree through `shared_btree`. [Rust client](crates/s3-proxy-client/README.md)
 
+- **SQLite databases.** Open a database that lives in the append service from any program that can load a SQLite extension. It reads only the pages it needs, commits atomically from many hosts, and can be branched or restored to an earlier time without a copy. [Setup, guarantees, limits and performance](crates/append-sqlite/README.md)
+
 - **NBD disk.** Open a sparse block volume from Rust or export it to a VM or filesystem with nbdkit. [Standalone disk and Rust API](crates/append-nbd/README.md)
 
 - **Shared filesystem.** Mount one volume on many hosts with FUSE or NFS, open it from unmodified programs with `LD_PRELOAD`, or use the HTTP, C and Rust APIs. Changes through any of them are visible to all others at once. [Setup, guarantees, limits and performance](docs/filesystem.md)

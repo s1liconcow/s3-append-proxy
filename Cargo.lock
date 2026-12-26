@@ -257,6 +257,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "append-sqlite"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "append-proxy",
+ "axum",
+ "bytes",
+ "clap",
+ "futures",
+ "getrandom 0.4.3",
+ "hex",
+ "object_store",
+ "rusqlite",
+ "s3-proxy-client",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "append-verification"
 version = "0.1.0"
 dependencies = [

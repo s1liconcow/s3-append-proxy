@@ -1,0 +1,71 @@
+{
+  "version": 1,
+  "name": "s3-append SQLite",
+  "adapter": [
+    "python3",
+    "crates/append-sqlite/tests/verify_sqlite.py"
+  ],
+  "identity_files": [
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    "verification/toolchain.json",
+    "target/release/append-proxy",
+    "target/release/append-sqlite",
+    "target/release/libappend_sqlite.so",
+    "crates/append-sqlite/tests/contract.json",
+    "crates/append-sqlite/tests/verify_sqlite.py",
+    "crates/append-sqlite/Cargo.toml",
+    "crates/append-sqlite/README.md",
+    "crates/append-sqlite/src/extension.rs",
+    "crates/append-sqlite/src/journal.rs",
+    "crates/append-sqlite/src/lib.rs",
+    "crates/append-sqlite/src/main.rs",
+    "crates/append-sqlite/src/upkeep.rs",
+    "crates/append-sqlite/src/vfs.rs",
+    "crates/append-sqlite/src/volume.rs",
+    "crates/s3-proxy-client/src/append.rs",
+    "crates/s3-proxy-client/src/lib.rs",
+    "crates/append-core/src/lib.rs",
+    "crates/append-proxy/src/gc.rs",
+    "crates/append-proxy/src/snapshots.rs",
+    "crates/append-proxy/src/lib.rs"
+  ],
+  "contract_files": [
+    "crates/append-sqlite/tests/contract.json",
+    "crates/append-sqlite/tests/verify_sqlite.py"
+  ],
+  "required_properties": [
+    "sqlite.contents",
+    "sqlite.atomicity",
+    "sqlite.publication",
+    "sqlite.recovery",
+    "sqlite.branches"
+  ],
+  "require_terminal": true,
+  "required_witnesses": [
+    "retry-before",
+    "retry-after",
+    "refused",
+    "large",
+    "crash-before",
+    "crash-after",
+    "moved",
+    "removed",
+    "commit-across-upkeep",
+    "branch-written",
+    "branch-deleted"
+  ],
+  "boundary": {
+    "controlled": [
+      "Up to twelve ordered actions per trace, with reads by both writers, a fresh process and every branch after each action.",
+      "Transactions from two processes, overlapping commits, rollbacks after pages were written, maintenance, and writes to and deletion of branches.",
+      "HTTP failures before and after a commit took effect, and writers killed on either side of a commit.",
+      "The release extension, command and append proxy, running locally."
+    ],
+    "uncontrolled": [
+      "The append service keeps its data in memory and stays up. Object storage, its latency and host failures are outside this campaign.",
+      "Simultaneous maintenance and OS scheduling. The crate's own tests run maintenance, branches and commits at the same time."
+    ]
+  }
+}
