@@ -114,8 +114,8 @@ Without `--url`, only programs on the same host can reach it, and no other host 
 - If it stops with SIGINT or SIGTERM, everybody goes on without it at once. If it dies, readers go on at once. Writers wait until its lease is over, for which `--lease` is the limit. They look up in the journal whether their last commit was stored, and otherwise store it themselves, once.
 - A second coordinator for the same database waits, and takes over if the first does not answer.
 - A host that cannot reach a standalone coordinator that is alive can read. Its commits fail with `SQLITE_IOERR`. So do those of a program in the mode `none`.
-- A process that cannot ask the coordinator reads the journal itself. If its last commit is new, it waits for up to 250 ms before it uses it, because the coordinator may not know of that commit yet.
-- A coordinator that has waited for more than 200 ms for the append service to confirm a commit answers nobody until it knows whether it was stored. So all processes see commits in the same order, whomever they ask.
+- A process that cannot ask the coordinator reads the journal itself. If the last commit there is new, it waits before it uses it, because the coordinator may not know of that commit yet. The wait is 250 ms, or two and a half times as long as commits take on slower storage, up to 2.5 seconds. Set `S3_APPEND_SQLITE_HOST` to let processes on other hosts ask the coordinator instead.
+- While a commit takes unusually long (over 200 ms, and over twice as long as the ones before), a coordinator looks at the end of the journal before it answers a reader, with one look for all who wait. So all processes see commits in the same order, whomever they ask.
 
 ## Transactions
 

@@ -67,11 +67,12 @@ const AWAY: Duration = Duration::from_secs(60);
 /// Time before a client tries again to become the coordinator.
 const AGAIN: Duration = Duration::from_secs(5);
 /// A commit can be in the journal before its coordinator knows. Once it has waited for the
-/// answer for this long, it does not tell anybody what the latest state is.
-const DOUBT: Duration = Duration::from_millis(200);
-/// Whoever reads such a commit in the journal waits for this long, so that nobody who asks
-/// the coordinator afterwards misses it. Clocks may run at different speeds.
-const CERTAIN: Duration = Duration::from_millis(250);
+/// answer for twice as long as commits usually take, but within these limits, it looks
+/// there before it tells anybody what the latest state is. Whoever reads such a commit in
+/// the journal waits for that long, so that nobody who asks the coordinator afterwards
+/// misses it.
+const DOUBT: std::ops::RangeInclusive<Duration> =
+    Duration::from_millis(200)..=Duration::from_secs(2);
 /// Hosts' clocks may differ by this much before an old lease is mistaken.
 const SKEW: u64 = 60_000;
 
@@ -145,6 +146,11 @@ struct Held {
 }
 
 impl Held {
+    /// Whether a lease in the journal is still this one.
+    fn keeps(&self, lease: &Lease) -> bool {
+        lease.term == self.lease.term && lease.ms > 0
+    }
+
     /// For how much longer nobody else commits.
     fn left(&self) -> Duration {
         let left = self.until.saturating_duration_since(Instant::now());
@@ -174,6 +180,8 @@ pub struct Tip {
     known: u64,
     /// The position of the last commit that was sent to be stored, and when that began.
     sent: Option<(u64, Instant)>,
+    /// How long commits take to be stored.
+    pace: Duration,
     /// When a check began that found nothing newer.
     checked: Option<Instant>,
     /// Counts everything that changed the contents, stored or not.
@@ -221,6 +229,7 @@ impl Tip {
             seen: Instant::now(),
             known: 0,
             sent: None,
+            pace: Duration::ZERO,
             checked: None,
             order: 0,
             last: HashMap::new(),
@@ -389,14 +398,17 @@ impl Tip {
 
     /// Whether this coordinator may have stored a commit without knowing.
     fn doubtful(&self) -> bool {
-        let sent = self.sent.as_ref();
-        sent.is_some_and(|(seq, at)| *seq >= self.state.seq && at.elapsed() >= DOUBT)
+        let doubt = self.held.as_ref().map_or(0, |held| held.lease.doubt);
+        let sent = self.sent.filter(|&(seq, _)| seq >= self.state.seq);
+        sent.is_some_and(|(_, at)| at.elapsed() >= Duration::from_millis(doubt))
     }
 
     /// Until when a coordinator could tell others of an older state than this one.
     fn uncertain(&self) -> Option<Instant> {
-        let ask = self.foreign().is_some() && self.state.seq > self.known;
-        ask.then_some(self.seen + CERTAIN)
+        let lease = self.foreign().filter(|_| self.state.seq > self.known)?;
+        let doubt = Duration::from_millis(lease.doubt).max(*DOUBT.start());
+        // Clocks may run at different speeds.
+        Some(self.seen + doubt * 5 / 4)
     }
 
     /// The client that coordinates should end its lease.
@@ -623,7 +635,7 @@ impl Hub {
             tip.leased = Instant::now();
             let lost = tip
                 .held
-                .take_if(|held| Some(&held.lease) != header.lease.as_ref());
+                .take_if(|held| !header.lease.as_ref().is_some_and(|lease| held.keeps(lease)));
             if lost.is_some() {
                 // Whoever took over counts on nothing being stored from here any more.
                 tip.drop_pending(|| Outcome::Moved);
@@ -745,11 +757,11 @@ impl Hub {
                         let (order, upkeep) = (tip.order, tip.upkeep.take());
                         let (epoch, publishing) = (tip.epoch, tip.publishing);
                         let (held, leaving) = (tip.held.take(), tip.leaving.take());
-                        let sent = tip.sent;
+                        let (sent, pace) = (tip.sent, tip.pace);
                         let election = std::mem::take(&mut tip.election);
                         *tip = Tip::new(state);
                         tip.election = election;
-                        (tip.leaving, tip.sent) = (leaving, sent);
+                        (tip.leaving, tip.sent, tip.pace) = (leaving, sent, pace);
                         (tip.epoch, tip.publishing, tip.upkeep) = (epoch, publishing, upkeep);
                         // Whoever still has an older state cannot be checked.
                         (tip.order, tip.rest) = (order, order);
@@ -840,6 +852,18 @@ impl Hub {
             tokio::time::sleep_until(until.into()).await;
         }
         snapshot
+    }
+
+    /// Make sure, as the coordinator, that nothing newer than the tip was stored.
+    pub async fn assure(self: &Arc<Self>) -> Result<(), Refusal> {
+        self.hold().await?;
+        if self.tip().doubtful() {
+            // Everybody who waits here is served by one look at the journal.
+            let looked = self.sync(Instant::now()).await;
+            looked.map_err(|_| Refusal::Busy)?;
+            self.hold().await?;
+        }
+        Ok(())
     }
 
     /// Everything accepted so far, for the one whose turn it is.
@@ -1154,6 +1178,12 @@ impl Hub {
                     return;
                 }
                 tip.renew = false;
+                let doubt = (2 * tip.pace).clamp(*DOUBT.start(), *DOUBT.end());
+                let again = tip.sent.is_some_and(|(seq, _)| seq == tip.state.seq);
+                // An attempt before this one may still turn out to be stored.
+                if let Some(held) = tip.held.as_mut().filter(|_| !again) {
+                    held.lease.doubt = doubt.as_millis() as u64;
+                }
                 let mut contents = BTreeMap::new();
                 let mut header = Header {
                     size: tip.state.size,
@@ -1188,9 +1218,14 @@ impl Hub {
             match publish(client, base, at, header, &contents, INLINE, sending).await {
                 Ok(frame) => {
                     let mut tip = self.tip();
+                    if let Some((_, sent)) = tip.sent {
+                        // Follow at once if it takes longer.
+                        let took = sent.elapsed().min(*DOUBT.end());
+                        tip.pace = took.max((3 * tip.pace + took) / 4);
+                    }
                     self.step(&mut tip, Arc::new(frame), Some(&contents));
                     if let (Some(lease), Some(held)) = (lease, &mut tip.held) {
-                        if lease == held.lease {
+                        if held.keeps(&lease) {
                             // Count from before others can have learned of it, and allow
                             // for clocks that run at different speeds.
                             held.until = started + Duration::from_millis(lease.ms / 10 * 9);
@@ -1371,13 +1406,12 @@ impl Hub {
                 tip.renew = true;
                 self.kick(tip);
             }
-            let doubtful = tip.doubtful();
-            if doubtful && !tip.renew {
+            if tip.doubtful() && !tip.publishing {
                 // The next commit tells what became of the last.
                 tip.renew = true;
                 self.kick(tip);
             }
-            if left.is_zero() || doubtful {
+            if left.is_zero() {
                 return None;
             }
             Some(Ok(()))

@@ -89,6 +89,10 @@ pub struct Lease {
     /// that. Who knows the term may use it, so nobody has to send it a token.
     #[serde(default, skip_serializing_if = "is_default")]
     pub client: bool,
+    /// A commit under this lease can be in the journal for this many milliseconds before
+    /// the coordinator knows or looks there.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub doubt: u64,
 }
 
 /// Precedes the blocks of a commit in the journal.

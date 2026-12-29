@@ -1300,6 +1300,7 @@ fn a_transaction_is_not_in_its_own_way_after_a_lease() {
             ms: 300,
             host: Some("another host".into()),
             client: true,
+            doubt: 0,
         };
         assert!(b.hub.claim(lease).await.unwrap());
         // The first process accepts this, learns of the lease only when it stores it, and
