@@ -20,7 +20,7 @@ kafka/serve broker-1 --create --cache-dir .local/kafka-cache \
   --endpoint http://127.0.0.1:8787 --endpoint http://127.0.0.1:8788 --allow-http
 ```
 
-The first conditional journal append creates the node. To reopen it, repeat the command without `--create`. Supply HTTPS origins for network deployments. A single append endpoint also works. Its configured storage mode determines the durability of receipts. For example, an unreplicated development instance can run with `target/release/append-proxy --ssd-dir .local/dev-ssd --listen 127.0.0.1:8787`.
+The first conditional journal append creates the node. To reopen it, repeat the command without `--create`. Supply HTTPS origins for network deployments. With several endpoints, the gateway waits up to 30 seconds for the voters to elect a leader after they lose theirs. Then it stops. A single append endpoint also works. Its configured storage mode determines the durability of receipts. For example, an unreplicated development instance can run with `target/release/append-proxy --ssd-dir .local/dev-ssd --listen 127.0.0.1:8787`.
 
 Use a standard client against the default loopback listener.
 
