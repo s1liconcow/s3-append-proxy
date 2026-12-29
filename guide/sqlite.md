@@ -169,7 +169,14 @@ Each read asks for the latest data. If a moment old is fine, such as for a dashb
 export S3_APPEND_SQLITE_STALENESS=500ms
 ```
 
-A program always sees its own changes.
+A program always sees its own changes. To make sure that another program sees a change you just saved, pass it the change's timestamp:
+
+```sql
+-- After you save. Gives a number:
+PRAGMA s3append_hlc;
+-- In the other program, before it reads:
+PRAGMA s3append_after = 117870357428109312;
+```
 
 ## Keep it tidy
 

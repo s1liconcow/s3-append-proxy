@@ -977,7 +977,8 @@ fn stale_reads_end_where_asked() {
     let stamp = token(&writer);
     assert!(token(&reader) < stamp);
     let after = format!("PRAGMA s3append_after = '{stamp}'");
-    reader.execute_batch(&after).unwrap();
+    let answer: String = reader.query_row(&after, [], |row| row.get(0)).unwrap();
+    assert_eq!(answer, stamp);
     assert_eq!(number(&reader, count), 1);
     // A writer that began with an old state is refused, and then sees the new one.
     writer.execute("INSERT INTO t VALUES (2)", []).unwrap();

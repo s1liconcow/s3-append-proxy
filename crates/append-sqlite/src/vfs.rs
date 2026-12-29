@@ -843,21 +843,25 @@ unsafe extern "C" fn control(
             if refused.contains(&(word(1).as_str(), word(2).as_str())) {
                 return ffi::SQLITE_ERROR;
             }
+            let answer = |database: &Database, hlc: u64| {
+                let text = CString::new(hlc.to_string()).expect("digits");
+                let result = argument.cast::<*mut c_char>();
+                // SAFETY: SQLite takes the result from the first word, and frees it.
+                unsafe { *result = (database.context.print)(c"%s".as_ptr(), text.as_ptr()) };
+                ffi::SQLITE_OK
+            };
             match word(1).as_str() {
-                "s3append_hlc" => {
-                    let hlc = database.view.snapshot.state.hlc.0.max(database.stamp.0);
-                    let text = CString::new(hlc.to_string()).expect("digits");
-                    let result = argument.cast::<*mut c_char>();
-                    // SAFETY: SQLite takes the result from the first word, and frees it.
-                    unsafe { *result = (database.context.print)(c"%s".as_ptr(), text.as_ptr()) };
-                    ffi::SQLITE_OK
-                }
+                "s3append_hlc" => answer(
+                    database,
+                    database.view.snapshot.state.hlc.0.max(database.stamp.0),
+                ),
                 "s3append_after" => {
                     let Ok(hlc) = word(2).trim_matches('\'').parse() else {
                         return ffi::SQLITE_ERROR;
                     };
                     database.wait_for(hlc::Timestamp(hlc));
-                    ffi::SQLITE_OK
+                    // Python takes a result without a name for a lack of memory.
+                    answer(database, hlc)
                 }
                 _ => ffi::SQLITE_NOTFOUND,
             }
