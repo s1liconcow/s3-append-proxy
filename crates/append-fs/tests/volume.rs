@@ -1039,6 +1039,58 @@ async fn reads_under_a_grant_never_miss_a_change() {
     }
 }
 
+/// A read finds that the journal went on in a new epoch, while a write through
+/// the same gateway already moves the replica there.
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_miss_nothing_when_a_write_enters_the_next_epoch_first() {
+    let service = Service::start().await;
+    let without_grants = || Options {
+        grant: GrantOptions {
+            term: Duration::ZERO,
+            ..GrantOptions::default()
+        },
+        ..options()
+    };
+    let near = service.mount(without_grants()).await;
+    let far = service.mount(without_grants()).await;
+    let cred = Cred::root();
+    let mut inodes = Vec::new();
+    for name in [b"log", b"own"] {
+        let file = near.create(&cred, ROOT, name, New::File, 0o644).await;
+        inodes.push(file.unwrap().ino);
+    }
+    let own = near.open(&cred, inodes[1], libc::O_RDWR).await.unwrap();
+    near.volume.refresh().await.unwrap();
+    let (epoch, _) = near.volume.position();
+    let mut size = 0;
+    let mut entered = false;
+    while !entered {
+        // The last of these writes is in the next epoch.
+        entered = far.volume.position().0 > epoch;
+        write(&far, inodes[0], None, vec![7; 10]).await.unwrap();
+        size += 10;
+    }
+    assert_eq!(near.volume.position().0, epoch, "the replica is not behind");
+
+    let object = |epoch: u64| format!("{epoch:016x}");
+    let read = service.faults.hold(&object(epoch));
+    let reader = tokio::spawn({
+        let (near, ino) = (near.clone(), inodes[0]);
+        async move { near.getattr(ino).await.unwrap().size }
+    });
+    service.faults.holding(0).await;
+    let catch_up = service.faults.hold(&object(epoch + 1));
+    let writer = tokio::spawn(async move { own.write(None, vec![1].into(), None, false).await });
+    service.faults.holding(0).await;
+    let behind = near.cached_attr(inodes[0]).unwrap().size;
+    assert!(near.volume.position().0 > epoch && behind < size);
+    read.add_permits(1);
+    let seen = reader.await.unwrap();
+    catch_up.add_permits(1);
+    writer.await.unwrap().unwrap();
+    assert_eq!(seen, size, "the read missed a change");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dead_gateway_with_a_grant_delays_others_only_briefly() {
     let service = Service::start().await;

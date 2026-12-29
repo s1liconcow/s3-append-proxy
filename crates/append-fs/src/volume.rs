@@ -798,7 +798,10 @@ impl Volume {
                 bytes = rest.to_vec();
             }
             ensure!(bytes.is_empty(), "journal ends inside a frame");
-            if self.state.read().sealed.is_none() {
+            // Another caller may have entered the next epoch meanwhile. Then the
+            // end sampled above says nothing about what that one holds.
+            let state = self.state.read();
+            if state.epoch == epoch && state.sealed.is_none() {
                 return Ok(());
             }
         }
