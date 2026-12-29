@@ -1208,3 +1208,25 @@ fn a_coordinator_catches_up_with_those_who_have_read_further() {
         assert!(matches!(outcome, Outcome::Stored { .. }), "{outcome:?}");
     });
 }
+
+#[test]
+fn the_first_change_by_another_process_refuses_nothing() {
+    let (runtime, client) = service(true);
+    runtime.block_on(async {
+        create(&client, "f").await.unwrap();
+        let mut a = Volume::open(&client, "f", 1 << 20).await.unwrap();
+        a.write_at(0, &[1; 3 * BLOCK]).await.unwrap();
+        assert!(a.commit().await.unwrap());
+        let mut b = Volume::open(&client, "f", 1 << 20).await.unwrap();
+        // Both count up in the first block, as SQLite does.
+        for (volume, block) in [(&mut a, 1), (&mut b, 2)] {
+            volume.write_at(24, &[0, 0, 0, 9]).await.unwrap();
+            let offset = block * BLOCK as u64;
+            volume.write_at(offset, &[7; BLOCK]).await.unwrap();
+        }
+        assert!(a.commit().await.unwrap());
+        // Another connection of the second process asks for the latest state.
+        b.hub.sync(Instant::now()).await.unwrap();
+        assert!(b.commit().await.unwrap());
+    });
+}

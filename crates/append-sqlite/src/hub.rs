@@ -21,7 +21,7 @@ use crate::{
     map::Blocks,
     remote::{Refusal, Remote},
     serve,
-    store::Store,
+    store::{Piece, Store},
     upkeep,
     vfs::{Coordination, Options},
 };
@@ -425,6 +425,11 @@ impl Hub {
         ensure!(!state.deleted, "this database was deleted");
         let mut tip = Tip::new(state);
         tip.checked = Some(started);
+        if tip.first.is_none() {
+            // To tell what the next change by another process does to it. SQLite reads it
+            // first anyway, and then it is in the cache.
+            tip.first = first(&store, &tip.state).await.ok();
+        }
         Ok(Arc::new(Self {
             name: name.to_owned(),
             store,
@@ -986,23 +991,16 @@ impl Hub {
                 }
                 tip.state.clone()
             };
-            let mut first = vec![0; BLOCK];
-            let piece = crate::store::Piece {
-                source: 0,
-                target: 0,
-                length: BLOCK,
+            let first = match first(&self.store, &missing).await {
+                Ok(first) => first,
+                Err(error) => {
+                    eprintln!("append-sqlite: {error:#}");
+                    return Outcome::Conflict;
+                }
             };
-            if let Err(error) = self
-                .store
-                .read(&missing, vec![(0, piece)], &mut first)
-                .await
-            {
-                eprintln!("append-sqlite: {error:#}");
-                return Outcome::Conflict;
-            }
             let mut tip = self.tip();
             if tip.state.seq == missing.seq {
-                tip.first = Some(first.into());
+                tip.first = Some(first);
             }
         };
         // The next writer can start from this transaction while it is being stored.
@@ -1285,6 +1283,18 @@ impl Hub {
             }
         }
     }
+}
+
+/// The first block of a state.
+async fn first(store: &Store, state: &Arc<State>) -> Result<Bytes> {
+    let mut first = vec![0; BLOCK];
+    let piece = Piece {
+        source: 0,
+        target: 0,
+        length: BLOCK,
+    };
+    store.read(state, vec![(0, piece)], &mut first).await?;
+    Ok(first.into())
 }
 
 fn ensure_exists(state: &State) -> Result<()> {
