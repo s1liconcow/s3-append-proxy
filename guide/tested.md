@@ -1,134 +1,127 @@
 ---
 title: How we tested it
-description: Every test that checks your data stays safe, where it ran and what it found.
+description: Deterministic simulation, Jepsen, xfstests, upstream suites and crash tests, with where each ran and what it found.
 ---
 # How we tested it
 
-A storage system has one job: when it says "saved", your data is there. We test that with the tools that database and file system developers trust, and by breaking things on purpose. We force-stop programs in the middle of saving, cut the connection, lose replies and corrupt data. Then we read everything back and compare it with what was saved.
+A storage system makes one promise: once a write is acknowledged, it is durable, in order, and visible to every later read. We test that promise with the methods used on serious databases and file systems, from Antithesis-style simulation to Jepsen.
 
-Most of these tests are in the repository and run again on every change to the code.
+Most of this runs in CI on every change to the code.
 
-## Tests you may know
-
-| Test | What it checked | Result |
+| Strategy | What we ran it on | Result |
 | --- | --- | --- |
-| [Jepsen](https://jepsen.io) | SQLite on five simulated hosts, with crashes, cut networks and wrong clocks | About 33,700 transactions, all in one correct order |
-| [xfstests](https://github.com/kdave/xfstests) | The shared folder, with the tests that Linux file system developers use | All 143 tests that we ran passed |
-| [pjdfstest](https://github.com/pjd/pjdfstest) | The shared folder, against the POSIX rules for files | All 8,798 checks passed |
-| [Redis's own tests](https://github.com/redis/redis/tree/7.2/tests) | Eight of its test suites, against our Redis | All 391 cases passed |
-| [Apache Kafka's own tests](https://github.com/apache/kafka) | Its message format tests, against our Kafka | All 137 tests passed |
+| [Deterministic simulation](#deterministic-simulation) | Direct S3 path, shared WAL, SSD and Raft tiers | 568 seeded schedules, no acknowledged write lost or reordered |
+| [Jepsen](#jepsen) | SQLite with many hosts | About 33,700 transactions, strictly serializable |
+| [Conformance suites](#conformance-suites) | Shared file system | 143 xfstests and 8,798 pjdfstest checks pass |
+| [Upstream and differential tests](#upstream-and-differential-tests) | Redis, Kafka, etcd | 391 Redis cases and 137 Kafka tests pass |
+| [Crash recovery](#crash-recovery) | Shared WAL, Raft, Redis, Kafka, etcd | 310,035 acknowledged records verified after SIGKILL |
+| [Fault injection on real processes](#fault-injection-on-real-processes) | Everything that runs on top | Every acknowledged change recovered |
+| [Mutation testing](#testing-the-tests) | The checkers themselves | Every seeded bug caught |
 
-## Our crash and failure tests
+## Deterministic simulation
 
-| What we did | Where | Result |
+This is the approach that FoundationDB pioneered, TigerBeetle uses, and [Antithesis](https://antithesis.com/docs/resources/deterministic_simulation_testing/) offers as a platform. The production code runs against a simulated world. One seeded scheduler decides the order of every event, virtual time replaces the clock, and the simulator injects faults at the worst moments. A failure replays exactly from its trace.
+
+Ours is [verify-local](https://github.com/s1liconcow/verify-local), an open-source controller. It repeats each run in a fresh process, checks that the result is identical, and shrinks a failing trace to the few steps that matter, as QuickCheck and Hypothesis do.
+
+| Target | Faults it injects | What the checker requires |
 | --- | --- | --- |
-| Force-stopped the program and its storage after each of 39 speed runs | RustFS | All 310,035 records were there, in the right place |
-| Ran 384 different orders of crashes, lost replies and stalled storage against grouped saving | Simulated storage | No saved record was lost or changed |
-| Ran 14,400 steps of crashes, cut-off machines and restarts on groups of three machines | Simulated machines and storage | No saved record was lost or changed |
-| Stopped the lead machine of three while cloud storage was stuck | RustFS | The other two took over, and all 24 records were in the bucket afterwards |
-| Force-stopped one of two programs while both were saving, three times | Cloudflare R2 | A fresh program found every saved record |
+| [Direct S3](../docs/service-verification.md): 64 schedules, 10,656 actions | Failed and partial uploads, lost and delayed replies, cancelled requests, compare-and-swap races | Linearizable history, and every committed byte still in the bucket |
+| [Shared WAL](../docs/shared-wal.md#fault-verification): 384 schedules | Process death at any storage request, lost replies, stalls past the deadline, abandoned writes that land later | Linearizable history, durability, and garbage collection that never removes live data |
+| [SSD and Raft tiers](../docs/tier-verification.md): 120 schedules, 14,400 actions | Message reordering, leader isolation, elections, restarts, lost upload replies, corrupt local payloads | Committed history, linearizable reads (ReadIndex), ordered archive, exact retries |
+| [B+ tree and SQL clients](../crates/s3-proxy-client/README.md): 96 schedules, 1,546 actions | Dropped and stale writes, lost replies, overlapping commits from four clients | Snapshot reads, one winner per race, exact retries, cold reopen |
 
-## Where the tests ran
+The linearizability checker works like Knossos or Porcupine: it searches for one sequential order that explains every response and respects real time. The object store in these runs is a model with strong consistency and atomic conditional writes, which is what S3 documents.
 
-The tests use four kinds of storage:
+## Jepsen
 
-- **Simulated storage.** A test program plays the part of the cloud. It decides when each request arrives, fails or loses its reply, so it can try the rare moments that are hard to hit by chance.
-- **The test machine itself.** Its memory or its own disk, for tests of the programs that run on top.
-- **RustFS.** A real storage server that speaks the same language as Amazon S3, running on the test machine.
-- **Cloudflare R2.** Real cloud storage, over the internet.
+[Jepsen](https://jepsen.io) tests SQLite with many concurrent readers and writers. Five nodes run as network namespaces on one Linux machine, with [RustFS](https://rustfs.com) as the S3 bucket.
 
-## How we look for mistakes
+- **Workload.** List-append transactions over eight keys, checked by [Elle](https://arxiv.org/abs/2003.10554) for strict serializability, the strongest standard isolation level.
+- **Faults.** Killed and paused processes, network partitions (single nodes, majorities and majority rings), nodes cut off from storage, and, in two of the setups, clocks up to 20 seconds wrong that run at different speeds.
+- **Setups.** In-process coordination, a standalone coordinator, no coordination, a mix of them, and all processes on one host.
+- **Result.** Two CI runs of all five setups committed about 33,700 transactions. Every history was strictly serializable.
+- **Control.** A sixth setup allows stale reads on purpose. Elle reported the violation both times.
 
-**We try many orders of events.** Our tool, [verify-local](https://github.com/s1liconcow/verify-local), picks what happens next: a save, a crash, a lost reply. A separate checker keeps its own list of what was saved and compares. Each run is then repeated in a fresh process to confirm the result.
+Jepsen found a real bug on the way: a read-only transaction could see changes of a commit that was refused later. It is fixed. [Details](../crates/append-sqlite/README.md#verification)
 
-**We test the tests.** We put a known mistake into a copy of the storage or the program, such as skipping the check that protects against overwriting. The tests have to catch it.
+## Conformance suites
 
-**We compare with the original.** For Redis, Kafka and etcd, we send the same requests to the original server and to ours, and compare the answers.
+The shared file system runs the suites that Linux file systems are held to, on a FUSE mount in its default strict mode.
 
-**We use tests written by others.** They know nothing about how our code works, so they catch what we would not think of.
+- **[xfstests](https://github.com/kdave/xfstests)**, the regression suite behind XFS, ext4 and Btrfs. All 143 tests that we ran from the `quick` group pass. The others in that group skip themselves, because they need a block device or optional features such as reflinks.
+- **[pjdfstest](https://github.com/pjd/pjdfstest)**, the POSIX semantics suite. All 8,798 checks in 238 files pass.
 
-## Where your data is saved
+The [file system reference](../docs/filesystem.md#posix) lists the six xfstests that we leave out, with the reason for each. A separate test makes every change through one access method (FUSE, NFS, `LD_PRELOAD`, HTTP and the C library) and reads it back through all the others on a second gateway. It runs on Linux and macOS.
 
-### In the cloud
+## Upstream and differential tests
 
-- 64 runs with 10,656 steps on simulated storage: competing writers, failed uploads, lost replies and cancelled requests. Every answer fitted one correct order, and every saved record stayed. [Details](../docs/service-verification.md)
-- On RustFS, two copies of the program took turns writing 129 records. A third, started fresh, read them all back.
+Differential testing sends the same requests to the original server and to ours, and compares the replies.
 
-### In the cloud, grouped
+| System | Compared with | Differential result | The project's own tests |
+| --- | --- | --- | --- |
+| [Redis](../redis/README.md#compatibility) | Redis 7.2.17 | 225 of 241 commands match | 391 cases from eight suites pass |
+| [Kafka](../kafka/README.md#compatibility-and-performance) | Apache Kafka 4.4.0 | 77 of 77 broker APIs and 285 versions match | 137 protocol tests pass |
+| [etcd](../etcd/README.md#compatibility-and-verification) | etcd 3.7.4 | 52 of 52 RPC methods match | |
 
-- 384 runs on simulated storage with two programs and a cold replacement. Programs were stopped at any point of a save. [Details](../docs/shared-wal.md#fault-verification)
-- 39 speed runs on RustFS. After each one we force-stopped the program and then the storage, restarted both and checked all 310,035 records. [Details](../docs/s2-benchmark.md)
-- Three runs on Cloudflare R2, on December 24, 2026. Two programs wrote 192 records per run and one was force-stopped on the way. A fresh program then found every saved record. [Details](../docs/shared-wal.md#real-bucket-qualification)
+## Crash recovery
 
-### On three machines
+These tests run the release binaries and end them with SIGKILL, so nothing gets a chance to flush or clean up. Then a fresh process recovers, and we compare every acknowledged write.
 
-- 120 runs with 14,400 steps on simulated machines and storage: new leaders, a leader cut off from the rest, restarts, late messages and corrupted data. [Details](../docs/tier-verification.md)
-- With RustFS, we force-stopped the leader while uploads were stuck. The other two elected a new leader and carried on. Then we stopped everything and read all 24 records from the bucket alone. [Details](../docs/s2-benchmark.md#separate-raft-recovery-test)
-- We ran the same three-machine package that our cloud setups install, as three containers with RustFS. With one stopped, the other two continued and it caught up later. A machine whose disk was erased refused to join, so it could not spread missing data.
+- **Shared WAL on RustFS.** After each of 39 benchmark trials we killed the proxy and then RustFS, restarted both on ext4 and checked 310,035 records and their positions. [Details](../docs/s2-benchmark.md)
+- **Shared WAL on Cloudflare R2.** Two proxies wrote 192 records while one was killed. Three runs on December 24, 2026, and a cold recovery matched every acknowledged receipt. [Details](../docs/shared-wal.md#real-bucket-qualification)
+- **Raft failover.** We killed the leader of three voters while uploads to the bucket were blocked. The survivors elected a new leader and kept accepting writes. A new proxy then recovered all 24 records from the bucket alone. [Details](../docs/s2-benchmark.md#separate-raft-recovery-test)
+- **Deployment image.** Three voters run from the container image that our cloud setups install. With one stopped, the others continue and it catches up later. A voter whose disk was erased refuses to start.
+- **Redis.** We kill Redis and the append service together and replay the journal from SSD and from RustFS. Another test kills Redis before and after every single storage write of a checkpoint.
+- **Kafka.** With three voters and RustFS, we kill one voter and producing continues. With two gone, `acks=all` is refused. A fresh broker then restores records, transactions and consumer offsets.
+- **etcd.** With three members, three voters and RustFS, we kill members and voters. A fresh member recovers keys, revisions, compaction and permissions from the bucket.
+- **Cloudflare Worker on R2.** All 918 appended records drained to R2, and the finished objects matched byte for byte. Receipts and data survived a redeploy. [Details](../docs/cloudflare-r2.md#durability-checks)
 
-### On Cloudflare
+## Fault injection on real processes
 
-- The live service on Cloudflare R2 stored 918 records. We compared the finished files byte for byte. Receipts and data were still there after we installed a new version. [Details](../docs/cloudflare-r2.md#durability-checks)
-- In Cloudflare's local test environment, we force-stopped the service with a saved record still waiting for upload. After the restart it was uploaded intact.
-- The Cloudflare S3 gateway ran 192 timed requests on R2, and every file it stored was compared byte for byte. [Details](../docs/cloudflare-native.md)
+Here the operating system schedules real processes, and verify-local chooses the operations and faults from a seed. A proxy in between fails requests before they take effect, or loses the reply after they did. An independent model tracks what must be there.
 
-## What you run on top
+| System | Faults | Runs in CI |
+| --- | --- | --- |
+| Shared file system | Failed commit, lost reply, killed gateway, gateway paused past its lease | 12 |
+| SQLite | The same, plus writers and coordinators killed on either side of a commit, during maintenance and branching | 16 |
+| Redis | Failed commit, lost reply, restarts, a displaced primary | 12 |
+| Kafka | Failed commit, lost reply, two competing writers, cold open after each step | 12 |
+| etcd | Held, lost and refused receipts, member death, a competing writer | 8 |
+| NBD disk | Failed commit, lost reply, killed exporter, a stale writer after takeover | 24 |
 
-### Shared folder
+These campaigns keep the append service in memory, so that they test the layer on top.
 
-- [pjdfstest](https://github.com/pjd/pjdfstest), a public suite for file system rules: all 8,798 checks pass on Linux.
-- [xfstests](https://github.com/kdave/xfstests), the suite that Linux file system developers use: all 143 tests that we run from its quick group pass. The [reference](../docs/filesystem.md#posix) lists the six we leave out and why.
-- Every way of opening the folder is checked against every other on a second gateway, and one gateway is force-stopped. This runs on Linux and macOS, and on Linux with RustFS too.
-- 12 runs with failed saves, lost replies, a force-stopped gateway and one that was frozen for too long.
+## Testing the tests
 
-### SQLite
+A checker that never fails proves nothing. So we plant known bugs, as in mutation testing, and require the same checkers to find them:
 
-- Jepsen ran five hosts on one Linux machine with RustFS as the bucket. It stopped and froze programs, cut the network between hosts and set clocks wrong by up to 20 seconds. In ten runs, about 33,700 transactions all fitted one correct order. That is the strictest rule there is for databases, called strict serializability.
-- As a check of the test itself, we allowed old data on purpose. Jepsen reported it both times.
-- 16 more runs stop programs and coordinators in the middle of a save, and mix in copies and cleanup. [Details](../crates/append-sqlite/README.md#verification)
+- Publishing without compare-and-swap, which loses a concurrent append.
+- Reading from an isolated former leader without ReadIndex. Found, and shrunk from 58 steps to 2.
+- Evicting the SSD copy before the bucket confirmed the upload. Found, and shrunk from 45 steps to 3.
+- A store that ignores the expected offset, for the file system, SQLite and the B+ tree and SQL clients.
 
-### Small database
+## Bugs this found
 
-- 96 runs with 1,546 steps on simulated storage. Four programs, two using keys and two using SQL, changed the same database at once. [Details](../crates/s3-proxy-client/README.md)
-- The same programs also race each other on RustFS.
+| Bug | Found by | Status |
+| --- | --- | --- |
+| A payload corrupted on the SSD could be uploaded to the bucket | Deterministic simulation, shrunk from 73 steps to 3 | Fixed: SHA-256 is checked before upload |
+| Acknowledged appends could be lost on an SSD shard after a 30-second S3 outage and then `kill -9` | Crash testing during a separate review | Fixed, with a regression test |
+| A read-only SQLite transaction could see changes that were refused later | Jepsen | Fixed |
+| A SQLite commit could be lost when the coordinator changed in the middle of a transaction | Unit test, before release | Fixed |
+| The Kafka broker stopped if electing a new Raft leader took more than about 2 seconds | Voter kill test in CI | Fixed: it waits up to 30 seconds |
+| 1 of 477 acknowledged Kafka transactions stayed invisible to `read_committed` consumers after a single broker was killed | Crash testing | Open: the logs point to Kafka's own transaction coordinator, not confirmed yet |
 
-### Redis
+## Where it ran
 
-- 225 of the 241 Redis commands gave the same answers as Redis 7.2.17, and 391 of Redis's own test cases passed. [Details](../redis/README.md#compatibility)
-- We force-stop Redis and the storage service together and read everything back, on a local disk and on RustFS.
-- While Redis writes a checkpoint, we stop it before and after every single write to storage. No saved change was lost.
+- **Simulated object store:** the deterministic simulations.
+- **RustFS,** a real S3-compatible server, on one machine: Jepsen, crash recovery and integration tests.
+- **Cloudflare R2:** the shared WAL runs, the append Worker and the [S3 gateway Worker](../docs/cloudflare-native.md).
+- **Memory or a local SSD:** conformance, differential and fault injection runs.
 
-### Kafka
+## Run it yourself
 
-- All 77 request types match Kafka 4.4.0, and 137 of Kafka's own tests pass. [Details](../kafka/README.md#compatibility-and-performance)
-- With three storage machines and RustFS, we stop one and Kafka carries on. With two gone, it stops saying "saved". A fresh Kafka then restores records, transactions and reading positions from storage.
-- 24 runs with 288 steps of failed saves, lost replies and crashes, on storage in memory.
-- **Still open:** in one of our crash tests of a single Kafka server, 1 of 477 confirmed transactions stayed hidden from programs that read only finished transactions. The logs point to Kafka's own code. The cause is not confirmed yet.
-
-### etcd
-
-- All 52 request types give matching answers next to etcd 3.7.4. [Details](../etcd/README.md#compatibility-and-verification)
-- With three members, three storage machines and RustFS, we stop a member and a storage machine. A fresh member then restores data, history and permissions from the bucket.
-
-### Virtual disk
-
-- 24 runs with failed saves, lost replies, a disk program that dies, and an old one that tries to keep writing after another took over. On storage in memory. [Details](../crates/append-nbd/README.md#verify-the-standalone-disk)
-
-## Real problems the tests found
-
-These were in our own code. Each was fixed, and a test now guards against it.
-
-| Problem | Found by |
-| --- | --- |
-| A record damaged on the local disk could be uploaded to the cloud | Simulated crashes. Now every record's fingerprint is checked before upload |
-| Saved records could be lost on a local disk after a long cloud outage followed by a crash | A separate review that tried to break the shared folder |
-| A SQLite read could show a change that was refused later | Jepsen |
-| A SQLite change could be lost when the coordinator was replaced | Our own tests, before release |
-| Kafka could stop itself when three storage machines needed long to choose a new lead machine | The automatic Kafka test that stops a storage machine |
-
-## Run them yourself
-
-After [Get started](getting-started.md), install the test tool and start with grouped saving. It tries all 384 runs:
+After [Get started](getting-started.md), this runs the 384 shared WAL schedules and the planted bug:
 
 ```sh
 cargo build --release --locked -p append-verification
@@ -136,4 +129,4 @@ python3 scripts/install-verifier.py
 python3 scripts/wal-demo.py
 ```
 
-The [list of automatic tests]({{ site.repo_url }}/blob/main/.github/workflows/ci.yml) has the commands for everything else, and [this page]({{ site.repo_url }}/actions/workflows/ci.yml) shows the latest results.
+The [CI workflow]({{ site.repo_url }}/blob/main/.github/workflows/ci.yml) has the commands for everything else, and its [latest runs]({{ site.repo_url }}/actions/workflows/ci.yml) are public. The [interactive walkthrough](../pages/index.html#verification) shows some of the shrunk traces.
