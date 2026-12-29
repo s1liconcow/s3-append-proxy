@@ -127,32 +127,37 @@ curl $url{% endhighlight %}
   </section>
 
   <section class="tested" id="tested">
-    <h2>We break it so you don’t lose data</h2>
-    <p class="lead">When it says “saved”, your data has to be there. So we force-stop programs, cut connections and lose replies in the middle of saving. Then we read everything back.</p>
+    <h2>How we tested it</h2>
+    <p class="lead">When it says “saved”, your data has to be there. So we ran the tests that database and file system developers trust, and broke things on purpose in the middle of saving.</p>
     <div class="mode">
-      <h3>Crashes</h3>
+      <h3><a href="https://jepsen.io">Jepsen</a></h3>
+      <p>The best-known test for lost and mixed-up data. It ran SQLite on five simulated hosts with crashes, cut networks and wrong clocks.</p>
+      <p><strong>About 33,700 transactions, all in one correct order.</strong></p>
+    </div>
+    <div class="mode">
+      <h3><a href="https://github.com/kdave/xfstests">xfstests</a> and <a href="https://github.com/pjd/pjdfstest">pjdfstest</a></h3>
+      <p>Linux developers use xfstests to check file systems, and pjdfstest checks the POSIX rules. Both ran on the shared folder.</p>
+      <p><strong>All 143 xfstests that we ran and all 8,798 pjdfstest checks passed.</strong></p>
+    </div>
+    <div class="mode">
+      <h3>Redis and Kafka’s own tests</h3>
+      <p>We ran test cases from the Redis and Apache Kafka projects against our versions.</p>
+      <p><strong>All 391 Redis cases and all 137 Kafka tests passed.</strong></p>
+    </div>
+    <div class="mode">
+      <h3>Crash tests</h3>
       <p>We force-stopped the program and its storage after each of 39 speed runs, using a local storage server.</p>
       <p><strong>All 310,035 records were still there.</strong></p>
     </div>
     <div class="mode">
-      <h3>Failing machines</h3>
-      <p>A simulator put groups of three machines through 14,400 steps of crashes, cut-off machines and restarts.</p>
+      <h3>Simulated failures</h3>
+      <p>Our simulator put groups of three machines through 14,400 steps of crashes, cut-off machines and restarts.</p>
       <p><strong>No saved record was lost or changed.</strong></p>
     </div>
     <div class="mode">
       <h3>Real cloud storage</h3>
       <p>Two programs wrote to Cloudflare R2 while we force-stopped one of them. We did this three times.</p>
       <p><strong>A fresh program found every saved record.</strong></p>
-    </div>
-    <div class="mode">
-      <h3>Shared folder</h3>
-      <p>We ran a public test suite that checks the rules a file system has to follow.</p>
-      <p><strong>All 8,798 checks passed.</strong></p>
-    </div>
-    <div class="mode">
-      <h3>SQLite</h3>
-      <p>Jepsen, a well-known tool for finding lost data, ran five simulated hosts with crashes, cut networks and wrong clocks.</p>
-      <p><strong>About 33,700 transactions, all in one correct order.</strong></p>
     </div>
     <p style="margin-top:28px"><a class="next" href="guide/tested.html">See every test and what it found</a></p>
   </section>
