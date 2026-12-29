@@ -138,7 +138,7 @@ curl $url{% endhighlight %}
     <div class="mode">
       <h3><a href="https://jepsen.io">Jepsen</a></h3>
       <p>SQLite on five nodes with kills, pauses, network partitions and clock skew, checked by Elle.</p>
-      <p><strong>About 33,700 transactions, all strictly serializable.</strong></p>
+      <p><strong>About 33,700 transactions strictly serializable in two runs. A later run found a stale read, <a href="guide/tested.html#bugs-this-found">still open</a>.</strong></p>
     </div>
     <div class="mode">
       <h3><a href="https://github.com/kdave/xfstests">xfstests</a> and <a href="https://github.com/pjd/pjdfstest">pjdfstest</a></h3>
