@@ -86,7 +86,7 @@ Many programs can change one database at the same moment. A coordinator collects
 
 - **`in-process`** is on already, and the right choice for most. One of your programs coordinates. If it closes, another takes over.
 - **`standalone`** is for hundreds of programs on several computers. You start a separate coordinator.
-- **`none`** is for programs that rarely write at the same time. Each one saves its own changes. Choose it too if every read must include the newest change.
+- **`none`** is for programs that rarely write at the same time. Each one saves its own changes. Choose it in all your programs if every read must include the newest change.
 
 Saved data is equally safe in all three. A coordinator makes it faster.
 
