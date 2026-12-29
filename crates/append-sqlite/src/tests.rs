@@ -687,6 +687,14 @@ fn check_history(vfs: &[&str], name: &str, workers: u64, rounds: u64, during: im
         let mut random = Random(worker + 77);
         let mut done = Vec::new();
         for round in 0..rounds {
+            if vfs.len() as u64 >= workers && round % 20 == 19 {
+                // Whoever coordinates stops with its last connection.
+                drop(std::mem::replace(
+                    &mut db,
+                    Connection::open_in_memory().unwrap(),
+                ));
+                db = connect(vfs[worker as usize], name).unwrap();
+            }
             let txn = (worker * 1_000_000 + round + 1) as i64;
             let rows: Vec<i64> = (0..1 + random.below(3))
                 .map(|_| random.below(ROWS) as i64)
@@ -1144,4 +1152,43 @@ fn histories_have_an_order_whoever_coordinates() {
         running.stop.send(()).unwrap();
         _leader.block_on(running.task).unwrap().unwrap();
     });
+}
+
+/// The coordinator can change between the beginning and the commit of a transaction. The
+/// next one must not mistake what it saw for something of its own.
+#[test]
+fn what_one_process_accepted_means_nothing_to_another() {
+    let (runtime, client) = service(true);
+    runtime.block_on(async {
+        create(&client, "t").await.unwrap();
+        let mut a = Volume::open(&client, "t", 1 << 20).await.unwrap();
+        a.write_at(0, &[1; 3 * BLOCK]).await.unwrap();
+        assert!(a.commit().await.unwrap());
+        let mut b = Volume::open(&client, "t", 1 << 20).await.unwrap();
+        let (turn, _) = a.hub.turn(&a.view.snapshot.base).await.unwrap();
+        a.view.reset(a.hub.speculate(&turn).await.unwrap());
+        // Both have accepted equally many by now.
+        for value in 2..5 {
+            b.write_at(BLOCK as u64, &[value; BLOCK]).await.unwrap();
+            assert!(b.commit().await.unwrap());
+        }
+        a.write_at(BLOCK as u64, &[9; BLOCK]).await.unwrap();
+        let mut txn = a.view.txn(&a.hub.store).await.unwrap().unwrap();
+        for order in 0..8 {
+            let (epoch, _) = txn.base.accepted.unwrap();
+            txn.base.accepted = Some((epoch, order));
+            let outcome = b.hub.accept(txn.clone(), None, None).await;
+            assert!(matches!(outcome, Outcome::Conflict), "{outcome:?}");
+        }
+    });
+}
+
+#[test]
+fn histories_have_an_order_while_coordinators_come_and_go() {
+    let (runtime, client) = service(true);
+    let vfs = ["go-a", "go-b", "go-c", "go-d", "go-e"];
+    for vfs in vfs {
+        process(&runtime, &client, vfs, &Options::default());
+    }
+    check_history(&vfs, "g", 5, 200, || {});
 }

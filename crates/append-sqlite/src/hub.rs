@@ -87,7 +87,8 @@ pub fn compare(old: &[u8], new: &[u8]) -> (bool, bool) {
 pub struct Base {
     pub seq: u64,
     /// It also saw accepted transactions that were not stored yet: those up to the second
-    /// number. The first changes when such transactions are dropped.
+    /// number. The first changes when such transactions are dropped, and never is the same
+    /// in two processes. The coordinator can change before the transaction commits.
     pub accepted: Option<(u64, u64)>,
 }
 
@@ -208,7 +209,7 @@ impl Tip {
             rest: 0,
             pending: VecDeque::new(),
             overlay: HashMap::new(),
-            epoch: 0,
+            epoch: random(),
             epochs: VecDeque::new(),
             publishing: false,
             renew: false,
@@ -319,7 +320,7 @@ impl Tip {
     fn end_epoch(&mut self) {
         self.overlay.clear();
         self.epochs.push_back((self.epoch, self.stored()));
-        self.epoch += 1;
+        self.epoch = self.epoch.wrapping_add(1);
         if self.epochs.len() > 1000 {
             self.epochs.pop_front();
         }
@@ -370,6 +371,12 @@ impl Tip {
             .find(|f| f.header.ids.iter().any(|i| i == id))
             .cloned()
     }
+}
+
+fn random() -> u64 {
+    let mut bytes = [0; 8];
+    getrandom::fill(&mut bytes).expect("system randomness");
+    u64::from_le_bytes(bytes)
 }
 
 fn zeros() -> Bytes {
