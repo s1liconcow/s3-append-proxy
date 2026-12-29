@@ -812,6 +812,17 @@ impl Hub {
         Ok(snapshot.await)
     }
 
+    /// Read the journal if somebody else has read further. They can see a commit there
+    /// before this process gets the answer that it is stored.
+    async fn catch_up(&self, base: &Base) {
+        if base.accepted.is_none() && self.tip().state.seq < base.seq {
+            // Otherwise the transaction is refused.
+            if let Err(error) = self.refresh().await {
+                eprintln!("append-sqlite: {error:#}");
+            }
+        }
+    }
+
     /// Wait for a turn. Also tells whether nothing was accepted since `base`.
     pub async fn turn(self: &Arc<Self>, base: &Base) -> Option<(Turn, bool)> {
         if let Some(remote) = self.answering() {
@@ -827,6 +838,7 @@ impl Hub {
         let waiting = self.turns.available_permits() == 0;
         let turn = timeout(TURN, self.turns.clone().acquire_owned()).await;
         let turn = turn.ok()?.ok()?;
+        self.catch_up(base).await;
         let mut tip = self.tip();
         if waiting {
             tip.heat();
@@ -952,6 +964,7 @@ impl Hub {
                 Err(_) => None,
             },
         };
+        self.catch_up(&txn.base).await;
         let result = loop {
             let missing = {
                 let mut tip = self.tip();
