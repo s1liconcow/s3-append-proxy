@@ -2,6 +2,7 @@
   name: Shared folder
   guide: filesystem
   what: Open the same folder on many computers. Save a file on one and it is there on all the others right away.
+  tech: "POSIX shared filesystem with FUSE, NFS, LD_PRELOAD and HTTP entry points, and strict read-after-write consistency between hosts."
   lang: sh
   code: |
     s3afs format --volume team
@@ -15,6 +16,7 @@
   name: Redis
   guide: redis
   what: A fast in-memory database for carts, sessions, counters and queues, with every change saved before you get a reply.
+  tech: "The real Redis 7.2 engine, with its append-only file replaced by a fenced remote journal that commits before every reply."
   lang: sh
   code: |
     S3_REDIS_NAME=orders target/release/s3-redis-server --port 6379 \
@@ -29,6 +31,7 @@
   name: Kafka
   guide: kafka
   what: A message stream that carries events between your systems, such as orders, clicks or sensor readings.
+  tech: "Apache Kafka 4.4 in KRaft mode, with log segments and metadata committed to a remote journal and rebuilt from it on any host."
   lang: sh
   code: |
     kafka/serve broker-1 --create --cache-dir .local/kafka-cache \
@@ -41,6 +44,7 @@
   name: Small database
   guide: key-value-and-sql
   what: A database that lives inside your Python or Rust program. There is no database server to run.
+  tech: "Embedded B+ tree and SQL for Rust and Python, including SQLAlchemy, with snapshot reads and optimistic commits."
   lang: python
   code: |
     client = AppendClient("http://127.0.0.1:8787", allow_http=True)
@@ -55,6 +59,7 @@
   name: SQLite
   guide: sqlite
   what: Open one SQLite database from many computers. Copy it in a moment, or go back to how it was ten minutes ago.
+  tech: "SQLite VFS over a remote commit log, with serializable multi-writer transactions, copy-on-write branches and point-in-time restore."
   lang: sh
   code: |
     sqlite3 :memory: '.load target/release/libappend_sqlite' \
@@ -64,11 +69,13 @@
   points:
     - Use the SQL and the SQLite tools you already know.
     - No database server to run.
+    - Many programs can read and write at once.
     - Loads only the parts you read.
 - id: log
   name: Live event log
   guide: shared-log
   what: Collect events from many places in order, and watch new ones arrive live.
+  tech: "Shared write-ahead log on object storage, with group commit, idempotent appends and live tails over server-sent events."
   lang: sh
   code: |
     target/release/append-proxy --shared-wal \
@@ -83,6 +90,7 @@
   name: Faster S3
   guide: s3-gateway
   what: Put it in front of the S3 storage your apps already use. Repeated reads come from a nearby copy.
+  tech: "S3-compatible reverse proxy with SigV4, a read cache in memory or on SSD, and optional write-back."
   lang: sh
   code: |
     target/release/append-proxy \
@@ -97,6 +105,7 @@
   name: Virtual disk
   guide: block-disk
   what: A disk for a virtual machine, stored through the append service. Move it to another machine whenever you like.
+  tech: "Network block device (NBD) with a thin-provisioned, journaled volume, TRIM and single-writer fencing."
   lang: sh
   code: |
     nbdkit -f -t 16 -U "$PWD/.local/nbd/disk.sock" \
@@ -111,6 +120,7 @@
   name: etcd
   guide: etcd
   what: The settings store that Kubernetes and many other systems rely on, with its data kept safe in the append service.
+  tech: "etcd 3.7 with its Raft log, hard state and snapshots in a remote journal, and the full gRPC and HTTP/JSON API."
   lang: sh
   code: |
     target/release/append-etcd --endpoint http://127.0.0.1:8787 \
@@ -125,6 +135,7 @@
   name: Your own app
   guide: append-api
   what: Add to a file from any programming language with a simple web request.
+  tech: "HTTP append API for S3 objects, with compare-and-swap commits, idempotency keys, expected offsets and range reads."
   lang: sh
   code: |
     curl http://127.0.0.1:8787/v1/objects/logs/example \

@@ -1,5 +1,19 @@
 name: verify
-on: [push, pull_request]
+# Changes to the website alone need no tests. It is published from main by GitHub Pages.
+on:
+  push:
+    paths-ignore: &website
+      - index.html
+      - search.json
+      - _config.yml
+      - _data/**
+      - _includes/**
+      - _layouts/**
+      - assets/**
+      - guide/**
+      - pages/**
+  pull_request:
+    paths-ignore: *website
 permissions:
   contents: read
 jobs:

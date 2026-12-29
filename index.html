@@ -37,6 +37,7 @@ description: Add to files in cloud storage, and run shared folders, databases an
         <div class="panel" role="tabpanel" id="panel-{{ i.id }}" aria-labelledby="tab-{{ i.id }}">
           <h3>{{ i.name }}</h3>
           <p>{{ i.what }}</p>
+          <blockquote>{{ i.tech }}</blockquote>
           <ul>{% for p in i.points %}<li>{{ p }}</li>{% endfor %}</ul>
           {% if i.lang == "python" %}{% highlight python %}{{ i.code }}{% endhighlight %}{% else %}{% highlight sh %}{{ i.code }}{% endhighlight %}{% endif %}
           <a class="next" href="guide/{{ i.guide }}.html">Set it up step by step</a>
@@ -127,34 +128,39 @@ curl $url{% endhighlight %}
   </section>
 
   <section class="tested" id="tested">
-    <h2>We break it so you don’t lose data</h2>
-    <p class="lead">When it says “saved”, your data has to be there. So we force-stop programs, cut connections and lose replies in the middle of saving. Then we read everything back.</p>
+    <h2>How we tested it</h2>
+    <p class="lead">Once a write is acknowledged, it has to survive. We check that with the methods used on serious databases and file systems, from Antithesis-style simulation to Jepsen.</p>
     <div class="mode">
-      <h3>Crashes</h3>
-      <p>We force-stopped the program and its storage after each of 39 speed runs, using a local storage server.</p>
-      <p><strong>All 310,035 records were still there.</strong></p>
+      <h3>Deterministic simulation</h3>
+      <p>Antithesis-style testing: production code runs in a simulated world where a seeded scheduler reorders events, kills processes and loses replies. Every run replays exactly.</p>
+      <p><strong>568 schedules of the S3, shared WAL and Raft paths. No acknowledged write lost or reordered.</strong></p>
     </div>
     <div class="mode">
-      <h3>Failing machines</h3>
-      <p>A simulator put groups of three machines through 14,400 steps of crashes, cut-off machines and restarts.</p>
-      <p><strong>No saved record was lost or changed.</strong></p>
+      <h3><a href="https://jepsen.io">Jepsen</a></h3>
+      <p>SQLite on five nodes with kills, pauses, network partitions and clock skew, checked by Elle.</p>
+      <p><strong>About 33,700 transactions strictly serializable in two runs. A later run found a stale read, <a href="guide/tested.html#bugs-this-found">still open</a>.</strong></p>
     </div>
     <div class="mode">
-      <h3>Real cloud storage</h3>
-      <p>Two programs wrote to Cloudflare R2 while we force-stopped one of them. We did this three times.</p>
-      <p><strong>A fresh program found every saved record.</strong></p>
+      <h3><a href="https://github.com/kdave/xfstests">xfstests</a> and <a href="https://github.com/pjd/pjdfstest">pjdfstest</a></h3>
+      <p>The regression suite behind XFS, ext4 and Btrfs, and the POSIX semantics suite, on our FUSE mount.</p>
+      <p><strong>143 xfstests and 8,798 pjdfstest checks pass.</strong></p>
     </div>
     <div class="mode">
-      <h3>Shared folder</h3>
-      <p>We ran a public test suite that checks the rules a file system has to follow.</p>
-      <p><strong>All 8,798 checks passed.</strong></p>
+      <h3>Upstream suites</h3>
+      <p>Redis and Apache Kafka’s own tests, plus differential tests against stock Redis, Kafka and etcd.</p>
+      <p><strong>391 Redis cases and 137 Kafka tests pass.</strong></p>
     </div>
     <div class="mode">
-      <h3>SQLite</h3>
-      <p>Jepsen, a well-known tool for finding lost data, ran five simulated hosts with crashes, cut networks and wrong clocks.</p>
-      <p><strong>About 33,700 transactions, all in one correct order.</strong></p>
+      <h3>Crash recovery</h3>
+      <p><code>kill -9</code> on the proxy and then on its S3 server (RustFS) after each of 39 benchmark trials, followed by a cold recovery.</p>
+      <p><strong>All 310,035 acknowledged records verified.</strong></p>
     </div>
-    <p style="margin-top:28px"><a class="next" href="guide/tested.html">See every test and what it found</a></p>
+    <div class="mode">
+      <h3>Real object storage</h3>
+      <p>Two proxies write to Cloudflare R2 while one of them is killed, three times over.</p>
+      <p><strong>Cold recovery matched every acknowledged write.</strong></p>
+    </div>
+    <p style="margin-top:28px"><a class="next" href="guide/tested.html">See every test, the faults and the bugs it found</a></p>
   </section>
 
   <section>
