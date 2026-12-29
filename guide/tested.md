@@ -116,7 +116,7 @@ These were in our own code. Each was fixed, and a test now guards against it.
 | Saved records could be lost on a local disk after a long cloud outage followed by a crash | A separate review that tried to break the shared folder |
 | A SQLite read could show a change that was refused later | Jepsen |
 | A SQLite change could be lost when the coordinator was replaced | Our own tests, before release |
-| Kafka could stop itself when three storage machines needed long to choose a new lead machine. No data was lost | The automatic Kafka test that stops a storage machine |
+| Kafka could stop itself when three storage machines needed long to choose a new lead machine | The automatic Kafka test that stops a storage machine |
 
 ## Run them yourself
 
