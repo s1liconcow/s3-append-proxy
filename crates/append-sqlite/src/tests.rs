@@ -36,10 +36,10 @@ fn service(allow_retire: bool) -> (Runtime, AppendClient) {
 }
 
 /// The requests of this one take as long as in a remote bucket.
-fn slow_service() -> (Runtime, AppendClient) {
+fn slow_service(get: u64, put: u64) -> (Runtime, AppendClient) {
     let config = ThrottleConfig {
-        wait_get_per_call: Duration::from_millis(20),
-        wait_put_per_call: Duration::from_millis(40),
+        wait_get_per_call: Duration::from_millis(get),
+        wait_put_per_call: Duration::from_millis(put),
         ..ThrottleConfig::default()
     };
     service_on(Arc::new(ThrottledStore::new(InMemory::new(), config)), true)
@@ -1255,7 +1255,7 @@ fn the_first_change_by_another_process_refuses_nothing() {
 
 #[test]
 fn histories_have_an_order_on_a_slow_store() {
-    let (runtime, client) = slow_service();
+    let (runtime, client) = slow_service(20, 40);
     let vfs = ["slow-a", "slow-b"];
     for vfs in vfs {
         process(&runtime, &client, vfs, &Options::default());
@@ -1265,7 +1265,7 @@ fn histories_have_an_order_on_a_slow_store() {
 
 #[test]
 fn a_slow_store_does_not_slow_down_scans_and_groups() {
-    let (runtime, client) = slow_service();
+    let (runtime, client) = slow_service(100, 100);
     for vfs in ["fast-a", "fast-b"] {
         process(&runtime, &client, vfs, &with(Coordination::None));
     }
@@ -1276,16 +1276,16 @@ fn a_slow_store_does_not_slow_down_scans_and_groups() {
          INSERT INTO t SELECT i, randomblob(3000) FROM i;",
     )
     .unwrap();
-    // 12 MB, which are about 90 chunks that would take 40 ms or more each.
+    // 12 MB, which are about 90 chunks that would take 200 ms or more each.
     let cold = connect("fast-b", "s").unwrap();
     let started = Instant::now();
     assert_eq!(number(&cold, "SELECT sum(length(pad)) FROM t"), 12_000_000);
     assert!(
-        started.elapsed() < Duration::from_millis(2500),
+        started.elapsed() < Duration::from_secs(9),
         "{:?}",
         started.elapsed()
     );
-    // Each commit takes 80 ms or more, and one for each change would take 13 s.
+    // Each commit takes 200 ms or more, and one for each change would take 32 s.
     let started = Instant::now();
     thread::scope(|scope| {
         for id in 0..16 {
@@ -1303,7 +1303,7 @@ fn a_slow_store_does_not_slow_down_scans_and_groups() {
         }
     });
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < Duration::from_secs(16),
         "{:?}",
         started.elapsed()
     );
@@ -1311,7 +1311,7 @@ fn a_slow_store_does_not_slow_down_scans_and_groups() {
 
 #[test]
 fn a_query_of_the_first_page_is_not_stale() {
-    let (runtime, client) = slow_service();
+    let (runtime, client) = slow_service(20, 40);
     for vfs in ["page-a", "page-b"] {
         process(&runtime, &client, vfs, &with(Coordination::None));
     }
