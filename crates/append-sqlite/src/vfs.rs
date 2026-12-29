@@ -9,8 +9,8 @@
 //! has changed since then what it has read.
 use crate::{
     hlc,
-    hub::{Hub, Outcome, Snapshot, Turn},
-    journal::unique,
+    hub::{compare, Hub, Outcome, Snapshot, Turn},
+    journal::{unique, BLOCK},
     upkeep,
     view::View,
     AppendClient,
@@ -18,20 +18,52 @@ use crate::{
 use anyhow::{bail, ensure, Context as _, Result};
 use rusqlite::ffi;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ffi::{c_char, c_int, c_void, CStr, CString},
+    net::IpAddr,
     ptr, slice,
-    sync::{Arc, Mutex, PoisonError, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, PoisonError, Weak,
+    },
     time::{Duration, Instant},
 };
 use tokio::runtime::Handle;
 
 pub type Find = unsafe extern "C" fn(*const c_char) -> *mut ffi::sqlite3_vfs;
 pub type Register = unsafe extern "C" fn(*mut ffi::sqlite3_vfs, c_int) -> c_int;
+pub type UriParameter = unsafe extern "C" fn(*const c_char, *const c_char) -> *const c_char;
 pub type Print = unsafe extern "C" fn(*const c_char, ...) -> *mut c_char;
 
 /// A writer that has got its turn and has to start again must do so within this time.
 const AGAIN: Duration = Duration::from_millis(50);
+
+/// Who puts the transactions of several processes in order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Coordination {
+    /// The append service alone. This process asks no coordinator, and makes one that is a
+    /// client stop. It cannot write while `append-sqlite serve` runs.
+    None,
+    /// One of the processes that write, whenever there are several. While `append-sqlite
+    /// serve` runs, they use that.
+    #[default]
+    InProcess,
+    /// `append-sqlite serve` or another client. This process never does it itself.
+    Standalone,
+}
+
+impl std::str::FromStr for Coordination {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        Ok(match text {
+            "none" => Self::None,
+            "in-process" => Self::InProcess,
+            "standalone" => Self::Standalone,
+            _ => bail!("the coordination is none, in-process or standalone, not {text}"),
+        })
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -43,6 +75,10 @@ pub struct Options {
     /// How long replaced data stays available for `branch` and for transactions that
     /// are still reading it. `None` disables maintenance by connections.
     pub keep: Option<Duration>,
+    pub coordination: Coordination,
+    /// Where to listen as the coordinator, so that other hosts can reach this process.
+    /// Without it, only processes of one host coordinate among themselves.
+    pub listen: Option<IpAddr>,
 }
 
 impl Default for Options {
@@ -52,13 +88,16 @@ impl Default for Options {
             cache: 64 << 20,
             staleness: Duration::ZERO,
             keep,
+            coordination: Coordination::default(),
+            listen: None,
         }
     }
 }
 
 impl Options {
     /// Read `S3_APPEND_SQLITE_CACHE`, in MiB, and `S3_APPEND_SQLITE_KEEP`, such as
-    /// `7d`, or `forever` for no maintenance, and `S3_APPEND_SQLITE_STALENESS`.
+    /// `7d`, or `forever` for no maintenance, `S3_APPEND_SQLITE_STALENESS`,
+    /// `S3_APPEND_SQLITE_COORDINATION`, and `S3_APPEND_SQLITE_HOST`, an IP address.
     pub fn from_env() -> Result<Self> {
         let mut options = Self::default();
         if let Ok(cache) = std::env::var("S3_APPEND_SQLITE_CACHE") {
@@ -68,6 +107,18 @@ impl Options {
         if let Ok(staleness) = std::env::var("S3_APPEND_SQLITE_STALENESS") {
             let staleness = duration(&staleness).context("S3_APPEND_SQLITE_STALENESS")?;
             options.staleness = staleness;
+        }
+        if let Ok(coordination) = std::env::var("S3_APPEND_SQLITE_COORDINATION") {
+            let coordination = coordination.parse();
+            options.coordination = coordination.context("S3_APPEND_SQLITE_COORDINATION")?;
+        }
+        if let Ok(host) = std::env::var("S3_APPEND_SQLITE_HOST") {
+            let host: IpAddr = host.parse().context("S3_APPEND_SQLITE_HOST")?;
+            ensure!(
+                !host.is_unspecified(),
+                "S3_APPEND_SQLITE_HOST must be an address that other hosts reach"
+            );
+            options.listen = Some(host).filter(|host| !host.is_loopback());
         }
         match std::env::var("S3_APPEND_SQLITE_KEEP") {
             Ok(keep) if keep == "forever" => options.keep = None,
@@ -111,7 +162,10 @@ struct Context {
     options: Options,
     /// Makes strings that SQLite can free.
     print: Print,
-    hubs: Mutex<HashMap<String, Slot>>,
+    parameter: Option<UriParameter>,
+    hubs: Mutex<HashMap<(String, Coordination), Slot>>,
+    /// Open databases, by the address of their names.
+    names: Mutex<BTreeMap<usize, Arc<AtomicBool>>>,
 }
 
 struct Database {
@@ -134,14 +188,18 @@ struct Database {
     since: Option<Instant>,
     /// The timestamp of the last own commit.
     stamp: hlc::Timestamp,
-    /// What a transaction has read turned out never to be stored.
-    lost: bool,
+    /// What the transaction has seen is stored by now, or was from the beginning.
+    certain: bool,
+    /// SQLite has opened or written its journal, so the transaction changes something.
+    changes: Arc<AtomicBool>,
+    /// Where SQLite keeps the name of the file.
+    name: usize,
 }
 
 enum Contents {
     Database(Box<Database>),
-    /// A journal or temporary file.
-    Memory(Vec<u8>),
+    /// A journal or temporary file, and what to tell when it is written.
+    Memory(Vec<u8>, Option<Arc<AtomicBool>>),
 }
 
 #[repr(C)]
@@ -185,6 +243,7 @@ pub fn register(
         find: ffi::sqlite3_vfs_find,
         register: ffi::sqlite3_vfs_register,
         print: ffi::sqlite3_mprintf,
+        parameter: Some(ffi::sqlite3_uri_parameter),
     };
     // SAFETY: all belong to the same SQLite.
     unsafe { install(sqlite, name, runtime, client, options) }
@@ -195,6 +254,7 @@ pub struct Sqlite {
     pub find: Find,
     pub register: Register,
     pub print: Print,
+    pub parameter: Option<UriParameter>,
 }
 
 /// # Safety
@@ -216,7 +276,9 @@ pub unsafe fn install(
             client,
             options,
             print: sqlite.print,
+            parameter: sqlite.parameter,
             hubs: Mutex::default(),
+            names: Mutex::default(),
         };
         let vfs = Box::leak(Box::new(ffi::sqlite3_vfs {
             iVersion: 1,
@@ -237,18 +299,41 @@ pub unsafe fn install(
     Ok(())
 }
 
+/// Remember that a journal was written.
+fn tell(changes: &Option<Arc<AtomicBool>>) {
+    if let Some(changes) = changes {
+        changes.store(true, Ordering::Relaxed);
+    }
+}
+
 impl Context {
-    async fn hub(&self, name: &str, make: bool) -> Result<Arc<Hub>> {
+    /// The database of a journal. SQLite keeps the names of both in one piece of memory,
+    /// that of the journal behind the other. If this finds nothing, commits take longer.
+    ///
+    /// # Safety
+    /// SQLite passed this name to `open`, for a journal.
+    unsafe fn journaled(&self, name: *const c_char) -> Option<Arc<AtomicBool>> {
+        let journal = unsafe { CStr::from_ptr(name) }.to_bytes();
+        let names = self.names.lock().unwrap_or_else(PoisonError::into_inner);
+        let (&at, changes) = names.range(..name as usize).next_back()?;
+        // SAFETY: a name in the list belongs to a database that is open.
+        let database = unsafe { CStr::from_ptr(at as *const c_char) }.to_bytes();
+        let same = journal.strip_suffix(b"-journal") == Some(database);
+        same.then(|| changes.clone())
+    }
+
+    async fn hub(&self, name: &str, make: bool, options: &Options) -> Result<Arc<Hub>> {
         let slot = {
             let mut hubs = self.hubs.lock().unwrap_or_else(PoisonError::into_inner);
-            if !hubs.contains_key(name) && hubs.len() >= 1000 {
+            let key = (name.to_owned(), options.coordination);
+            if !hubs.contains_key(&key) && hubs.len() >= 1000 {
                 // Names that nobody uses now.
                 hubs.retain(|_, slot| {
                     Arc::strong_count(slot) > 1
                         || slot.try_lock().is_ok_and(|hub| hub.strong_count() > 0)
                 });
             }
-            hubs.entry(name.to_owned()).or_default().clone()
+            hubs.entry(key).or_default().clone()
         };
         let mut slot = slot.lock().await;
         if let Some(hub) = slot.upgrade() {
@@ -262,15 +347,25 @@ impl Context {
                 ensure!(upkeep::exists(client, name).await?, error);
             }
         }
-        let hub = Hub::open(client, name, &self.options).await?;
+        let hub = Hub::open(client, name, options).await?;
         *slot = Arc::downgrade(&hub);
         Ok(hub)
     }
 }
 
 impl Database {
-    fn open(context: &'static Context, name: &str, make: bool) -> Result<Self> {
-        let hub = context.runtime.block_on(context.hub(name, make))?;
+    fn open(
+        context: &'static Context,
+        name: &str,
+        make: bool,
+        coordination: Option<Coordination>,
+    ) -> Result<Self> {
+        let mut options = context.options.clone();
+        options.coordination = coordination.unwrap_or(options.coordination);
+        let hub = context
+            .runtime
+            .block_on(context.hub(name, make, &options))?;
+        hub.join();
         let snapshot = hub.snapshot();
         Ok(Self {
             context,
@@ -285,16 +380,16 @@ impl Database {
             after: 0,
             since: None,
             stamp: hlc::Timestamp::default(),
-            lost: false,
+            certain: true,
+            changes: Arc::default(),
+            name: 0,
         })
     }
 
     /// Start a transaction.
     async fn begin(&mut self) -> Result<()> {
         self.refused = false;
-        if std::mem::take(&mut self.lost) {
-            bail!("what the last transaction has read was never stored");
-        }
+        self.changes.store(false, Ordering::Relaxed);
         let kept = self
             .kept
             .lock()
@@ -304,7 +399,12 @@ impl Database {
         if let Some(turn) = kept {
             match self.hub.speculate(&turn).await {
                 Ok(state) => {
-                    snapshot = Some(state);
+                    // SQLite reads the first page before anything tells what for.
+                    let certain = match self.reveals(&state).await? {
+                        true => self.hub.settle(Some(&turn), &state.base).await,
+                        false => Ok(()),
+                    };
+                    snapshot = certain.is_ok().then_some(state);
                     self.turn = Some(turn);
                 }
                 Err(error) => eprintln!("append-sqlite: {error:#}"),
@@ -315,6 +415,7 @@ impl Database {
             None => self.latest().await?,
         };
         let seq = snapshot.state.seq;
+        self.certain = snapshot.base.accepted.is_none();
         if snapshot.state.changed > self.known || snapshot.base.accepted.is_some() {
             self.forget = true;
         }
@@ -373,17 +474,37 @@ impl Database {
         ffi::SQLITE_BUSY
     }
 
-    /// After a transaction. If it did not commit, what it saw must be stored first.
-    async fn end(&mut self) {
-        let turn = self.turn.take();
-        if let Err(error) = self
-            .hub
-            .settle(turn.as_ref(), &self.view.snapshot.base)
-            .await
-        {
-            eprintln!("append-sqlite: {error:#}");
-            self.lost = true;
+    /// Whether transactions that are not stored yet have changed something in the first
+    /// page that a query can show, such as the schema.
+    async fn reveals(&self, snapshot: &Snapshot) -> Result<bool> {
+        let Some(new) = snapshot.layer.get(&0) else {
+            return Ok(false);
+        };
+        let mut stored = snapshot.clone();
+        stored.layer = Arc::default();
+        let mut old = [0; BLOCK];
+        let stored = View::new(stored);
+        stored.read_at(&self.hub.store, 0, &mut old).await?;
+        Ok(compare(&old, new).1)
+    }
+
+    /// Wait until what a transaction has seen is stored. A writer need not do this,
+    /// because it can only be stored after that. But nothing else may leave a transaction
+    /// that could turn out never to have been.
+    async fn ascertain(&mut self) -> c_int {
+        if !self.certain {
+            let base = &self.view.snapshot.base;
+            if let Err(error) = self.hub.settle(self.turn.as_ref(), base).await {
+                eprintln!("append-sqlite: {error:#}");
+                return ffi::SQLITE_BUSY_SNAPSHOT;
+            }
+            self.certain = true;
         }
+        ffi::SQLITE_OK
+    }
+
+    fn end(&mut self) {
+        self.turn = None;
         self.view.snapshot.base.accepted = None;
     }
 
@@ -395,7 +516,7 @@ impl Database {
         let store = &self.hub.store;
         self.view.undo(store).await?;
         let Some(txn) = self.view.txn(store).await? else {
-            return Ok(ffi::SQLITE_OK);
+            return Ok(self.ascertain().await);
         };
         match self.hub.commit(txn, self.turn.take()).await {
             Outcome::Stored { frame, alone } => {
@@ -455,6 +576,25 @@ fn code(result: Result<()>, failure: c_int) -> c_int {
     }
 }
 
+/// A parameter of the URI by which a database was opened.
+///
+/// # Safety
+/// SQLite passed this name to `open`.
+unsafe fn parameter<'a>(
+    context: &Context,
+    name: ffi::sqlite3_filename,
+    key: &CStr,
+) -> Result<Option<&'a str>> {
+    let Some(parameter) = context.parameter else {
+        return Ok(None);
+    };
+    let value = unsafe { parameter(name, key.as_ptr()) };
+    if value.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(unsafe { CStr::from_ptr(value) }.to_str()?))
+}
+
 unsafe extern "C" fn open(
     vfs: *mut ffi::sqlite3_vfs,
     name: ffi::sqlite3_filename,
@@ -466,14 +606,29 @@ unsafe extern "C" fn open(
         // Without methods, SQLite does not call `close` for a file that failed to open.
         (*file).pMethods = ptr::null();
         let opened = if flags & ffi::SQLITE_OPEN_MAIN_DB == 0 || name.is_null() {
-            Contents::Memory(Vec::new())
+            let context: &'static Context = &*(*vfs).pAppData.cast::<Context>();
+            let journal = flags & ffi::SQLITE_OPEN_MAIN_JOURNAL != 0 && !name.is_null();
+            let changes = journal.then(|| context.journaled(name)).flatten();
+            tell(&changes);
+            Contents::Memory(Vec::new(), changes)
         } else {
             let context: &'static Context = &*(*vfs).pAppData.cast::<Context>();
             let make = flags & ffi::SQLITE_OPEN_CREATE != 0;
             let database = CStr::from_ptr(name).to_str();
             let database = database.context("the name is not UTF-8");
-            match database.and_then(|name| Database::open(context, name, make)) {
-                Ok(database) => Contents::Database(Box::new(database)),
+            let opened = database.and_then(|database| {
+                let coordination = parameter(context, name, c"coordination")?;
+                let coordination = coordination.map(str::parse).transpose()?;
+                Database::open(context, database, make, coordination)
+            });
+            match opened {
+                Ok(mut database) => {
+                    database.name = name as usize;
+                    let names = context.names.lock();
+                    let mut names = names.unwrap_or_else(PoisonError::into_inner);
+                    names.insert(database.name, database.changes.clone());
+                    Contents::Database(Box::new(database))
+                }
                 Err(error) => return code(Err(error), ffi::SQLITE_CANTOPEN),
             }
         };
@@ -489,13 +644,16 @@ unsafe extern "C" fn open(
 unsafe extern "C" fn close(file: *mut ffi::sqlite3_file) -> c_int {
     let contents = unsafe { Box::from_raw((*file.cast::<File>()).contents) };
     if let Contents::Database(mut database) = *contents {
-        let last = Arc::strong_count(&database.hub) == 1;
+        let names = database.context.names.lock();
+        names
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&database.name);
         let runtime = &database.context.runtime;
         runtime.block_on(async {
             database.turn.take();
             let kept = database.kept.lock();
             kept.unwrap_or_else(PoisonError::into_inner).take();
-            if last {
+            if database.hub.quit() {
                 database.hub.close().await;
             }
         });
@@ -515,7 +673,7 @@ unsafe extern "C" fn read(
     let output = unsafe { slice::from_raw_parts_mut(buffer.cast::<u8>(), length as usize) };
     let offset = offset as u64;
     let size = match unsafe { contents(file) } {
-        Contents::Memory(bytes) => {
+        Contents::Memory(bytes, _) => {
             output.fill(0);
             let rest = bytes.get(offset as usize..).unwrap_or_default();
             let n = rest.len().min(output.len());
@@ -523,6 +681,14 @@ unsafe extern "C" fn read(
             bytes.len() as u64
         }
         Contents::Database(database) => {
+            if database.lock < ffi::SQLITE_LOCK_RESERVED && offset >= BLOCK as u64 {
+                // This may be all that the transaction does.
+                let runtime = &database.context.runtime;
+                let result = runtime.block_on(database.ascertain());
+                if result != ffi::SQLITE_OK {
+                    return result;
+                }
+            }
             let result = database.view.read_at(&database.hub.store, offset, output);
             if let Err(error) = database.context.runtime.block_on(result) {
                 return code(Err(error), ffi::SQLITE_IOERR_READ);
@@ -549,7 +715,8 @@ unsafe extern "C" fn write(
 ) -> c_int {
     let source = unsafe { slice::from_raw_parts(buffer.cast::<u8>(), length as usize) };
     match unsafe { contents(file) } {
-        Contents::Memory(bytes) => {
+        Contents::Memory(bytes, changes) => {
+            tell(changes);
             let end = offset as usize + source.len();
             if bytes.len() < end {
                 bytes.resize(end, 0);
@@ -568,7 +735,7 @@ unsafe extern "C" fn write(
 
 unsafe extern "C" fn truncate(file: *mut ffi::sqlite3_file, size: ffi::sqlite3_int64) -> c_int {
     match unsafe { contents(file) } {
-        Contents::Memory(bytes) => {
+        Contents::Memory(bytes, _) => {
             bytes.truncate(size as usize);
             ffi::SQLITE_OK
         }
@@ -591,14 +758,14 @@ fn publish(database: &mut Database) -> c_int {
 
 unsafe extern "C" fn sync(file: *mut ffi::sqlite3_file, _: c_int) -> c_int {
     match unsafe { contents(file) } {
-        Contents::Memory(_) => ffi::SQLITE_OK,
+        Contents::Memory(..) => ffi::SQLITE_OK,
         Contents::Database(database) => publish(database),
     }
 }
 
 unsafe extern "C" fn file_size(file: *mut ffi::sqlite3_file, size: *mut i64) -> c_int {
     let length = match unsafe { contents(file) } {
-        Contents::Memory(bytes) => bytes.len() as u64,
+        Contents::Memory(bytes, _) => bytes.len() as u64,
         Contents::Database(database) => database.view.size(),
     };
     unsafe { *size = length as i64 };
@@ -617,6 +784,13 @@ unsafe extern "C" fn lock(file: *mut ffi::sqlite3_file, level: c_int) -> c_int {
             if result != ffi::SQLITE_OK {
                 return result;
             }
+        } else if level == ffi::SQLITE_LOCK_EXCLUSIVE && !database.changes.load(Ordering::Relaxed) {
+            // SQLite commits a transaction that has changed nothing. It does not commit
+            // again if this refuses.
+            let result = runtime.block_on(database.ascertain());
+            if result != ffi::SQLITE_OK {
+                return result;
+            }
         }
         database.lock = database.lock.max(level);
     }
@@ -626,8 +800,8 @@ unsafe extern "C" fn lock(file: *mut ffi::sqlite3_file, level: c_int) -> c_int {
 unsafe extern "C" fn unlock(file: *mut ffi::sqlite3_file, level: c_int) -> c_int {
     if let Contents::Database(database) = unsafe { contents(file) } {
         if level == ffi::SQLITE_LOCK_NONE && database.lock != level {
-            let runtime = &database.context.runtime;
-            runtime.block_on(database.end());
+            let _runtime = database.context.runtime.enter();
+            database.end();
         }
         database.lock = database.lock.min(level);
     }
@@ -693,7 +867,7 @@ unsafe extern "C" fn control(
 }
 
 unsafe extern "C" fn sector_size(_: *mut ffi::sqlite3_file) -> c_int {
-    crate::journal::BLOCK as c_int
+    BLOCK as c_int
 }
 
 unsafe extern "C" fn characteristics(_: *mut ffi::sqlite3_file) -> c_int {

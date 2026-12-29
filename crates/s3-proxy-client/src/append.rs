@@ -183,6 +183,18 @@ impl AppendClient {
         })
     }
 
+    /// The same client without its token.
+    pub fn anonymous(self) -> Self {
+        let config = Config {
+            endpoint: self.config.endpoint.clone(),
+            authorization: None,
+            allow_http: self.config.allow_http,
+            timeout: self.config.timeout,
+        };
+        let config = Arc::new(config);
+        Self { config, ..self }
+    }
+
     /// Send any request, and read a response of up to `limit` bytes whatever its status.
     pub async fn call(
         &self,

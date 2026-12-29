@@ -183,7 +183,10 @@ impl Remote {
     pub fn new(client: &AppendClient, name: &str, lease: &Lease) -> Result<Self> {
         let url = lease.url.parse().context("the coordinator's address")?;
         Ok(Self {
-            client: client.at(url, local(&lease.url))?,
+            client: match lease.client {
+                true => client.at(url, local(&lease.url))?.anonymous(),
+                false => client.at(url, local(&lease.url))?,
+            },
             path: format!("/v1/databases/{name}"),
             term: lease.term.clone(),
         })

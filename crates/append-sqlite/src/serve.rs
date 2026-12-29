@@ -1,14 +1,16 @@
 //! The coordinator: puts the transactions of many processes in order, and stores them
 //! together. It keeps nothing that would be missed. If it stops, the others go on alone.
 use crate::{
-    hlc,
+    extension::local,
+    hlc, host,
     hub::{Hub, Outcome, Turn},
+    journal::{unique, Lease},
     map::Blocks,
     remote::{
         pack, pack_view, unpack, CommitHead, CommitReply, CommitResult, Refusal, TurnHead,
         TurnReply, ViewHead, LIMIT, PATIENCE,
     },
-    vfs::Options,
+    vfs::{Coordination, Options},
     AppendClient,
 };
 use anyhow::{bail, ensure, Result};
@@ -28,15 +30,21 @@ use futures::{
 use std::{
     collections::HashMap,
     future::{Future, IntoFuture},
+    net::{IpAddr, Ipv4Addr},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
-use tokio::{net::TcpListener, task::JoinSet, time::sleep};
+use tokio::{net::TcpListener, sync::oneshot, task::JoinSet, time::sleep};
 
 /// How often to look whether a database that another process has taken is free again.
 const LOOK: Duration = Duration::from_secs(2);
 /// How long the outcome of a transaction is known to those who ask again.
 const REMEMBER: Duration = Duration::from_secs(60);
+
+/// The lease of a client that coordinates. After a crash of it, commits wait this long.
+const LEASE: Duration = Duration::from_secs(3);
+/// It stops if no other process has asked for anything for this long.
+const QUIET: Duration = Duration::from_secs(30);
 
 type Reply = Result<Bytes, Error>;
 /// The outcome of a transaction, for everyone who asks.
@@ -47,6 +55,27 @@ struct Database {
     /// Turns of other processes, until when they last asked for.
     turns: Mutex<HashMap<String, (Turn, Instant)>>,
     commits: Mutex<HashMap<String, (Instant, Commit)>>,
+    /// When another process last asked for something.
+    heard: Mutex<Instant>,
+}
+
+impl Database {
+    fn new(hub: Arc<Hub>) -> Arc<Self> {
+        Arc::new(Self {
+            hub,
+            turns: Mutex::default(),
+            commits: Mutex::default(),
+            heard: Mutex::new(Instant::now()),
+        })
+    }
+
+    /// End forgotten turns, and forget old outcomes.
+    fn tidy(&self) {
+        let now = Instant::now();
+        lock(&self.turns).retain(|_, (_, until)| *until > now);
+        lock(&self.commits)
+            .retain(|_, (started, reply)| started.elapsed() < REMEMBER || reply.peek().is_none());
+    }
 }
 
 type Databases = Arc<HashMap<String, Arc<Database>>>;
@@ -103,16 +132,14 @@ impl Coordinator {
         ensure!(ms >= 1000, "a lease must be at least 1s");
         ensure!(!names.is_empty(), "name the databases to coordinate");
         let mut databases = HashMap::new();
+        let mut options = self.options;
+        options.coordination = Coordination::Standalone;
         for name in names {
             if !crate::exists(&client, name).await? {
                 bail!("there is no database {name}");
             }
-            let database = Database {
-                hub: Hub::open(&client, name, &self.options).await?,
-                turns: Mutex::default(),
-                commits: Mutex::default(),
-            };
-            databases.insert(name.clone(), Arc::new(database));
+            let hub = Hub::open(&client, name, &options).await?;
+            databases.insert(name.clone(), Database::new(hub));
         }
         let databases: Databases = Arc::new(databases);
         let mut tasks = JoinSet::new();
@@ -121,17 +148,7 @@ impl Coordinator {
             tasks.spawn(async move { tend(&name, &database, &url, ms).await });
         }
         let token = self.token.map(|token| Arc::new(format!("Bearer {token}")));
-        let app = Router::new()
-            .route("/v1/databases/{name}/holder", get(holder))
-            .route("/v1/databases/{name}/view", get(view))
-            .route("/v1/databases/{name}/turn", post(turn))
-            .route("/v1/databases/{name}/turn/{id}", put(keep).delete(end))
-            .route("/v1/databases/{name}/commit", post(commit))
-            .route("/v1/databases/{name}/settled", get(settled))
-            .layer(DefaultBodyLimit::max(LIMIT))
-            .layer(middleware::from_fn_with_state(token, authorize))
-            .route("/healthz", get(|| async { "ok" }))
-            .with_state(databases.clone());
+        let app = router(databases.clone(), token);
         let (stopping, stopped) = tokio::sync::watch::channel(false);
         let mut wait = stopped.clone();
         let mut server = tokio::spawn(
@@ -159,6 +176,77 @@ impl Coordinator {
     }
 }
 
+fn router(databases: Databases, token: Option<Arc<String>>) -> Router {
+    Router::new()
+        .route("/v1/databases/{name}/holder", get(holder))
+        .route("/v1/databases/{name}/view", get(view))
+        .route("/v1/databases/{name}/turn", post(turn))
+        .route("/v1/databases/{name}/turn/{id}", put(keep).delete(end))
+        .route("/v1/databases/{name}/commit", post(commit))
+        .route("/v1/databases/{name}/settled", get(settled))
+        .layer(DefaultBodyLimit::max(LIMIT))
+        .layer(middleware::from_fn_with_state(token, authorize))
+        .route("/healthz", get(|| async { "ok" }))
+        .with_state(databases)
+}
+
+/// Coordinate the database of a client for others, until `stop` or until nobody else
+/// needs it. The returned future is boxed because it can lead to itself again.
+pub fn lead(
+    hub: Arc<Hub>,
+    listen: Option<IpAddr>,
+    stop: oneshot::Receiver<()>,
+) -> BoxFuture<'static, ()> {
+    async move {
+        let name = hub.name.clone();
+        if let Err(error) = lead_with(hub, listen, stop).await {
+            eprintln!("append-sqlite: coordination of {name}: {error:#}");
+        }
+    }
+    .boxed()
+}
+
+async fn lead_with(
+    hub: Arc<Hub>,
+    listen: Option<IpAddr>,
+    mut stop: oneshot::Receiver<()>,
+) -> Result<()> {
+    let address = listen.unwrap_or(Ipv4Addr::LOCALHOST.into());
+    let listener = TcpListener::bind((address, 0)).await?;
+    let lease = Lease {
+        url: format!("http://{}", listener.local_addr()?),
+        term: unique(),
+        ms: LEASE.as_millis() as u64,
+        host: listen.is_none().then(|| host::here().to_owned()),
+        client: true,
+    };
+    let database = Database::new(hub.clone());
+    let databases = Arc::new(HashMap::from([(hub.name.clone(), database.clone())]));
+    let (stopping, stopped) = oneshot::channel::<()>();
+    let mut server = tokio::spawn(
+        axum::serve(listener, router(databases, None))
+            .with_graceful_shutdown(async move { drop(stopped.await) })
+            .into_future(),
+    );
+    let claimed = hub.claim(lease).await;
+    if matches!(claimed, Ok(true)) {
+        while lock(&database.heard).elapsed() < QUIET {
+            tokio::select! {
+                _ = &mut stop => break,
+                () = hub.until(|tip| tip.leaves().then_some(())) => break,
+                () = sleep(PATIENCE / 6) => database.tidy(),
+            }
+        }
+    }
+    lock(&database.turns).clear();
+    let released = hub.release().await;
+    drop(stopping);
+    let _ = tokio::time::timeout(Duration::from_secs(1), &mut server).await;
+    server.abort();
+    claimed?;
+    released
+}
+
 /// Take the database whenever nobody else coordinates it, and end forgotten turns.
 async fn tend(name: &str, database: &Database, url: &str, ms: u64) {
     let hub = &database.hub;
@@ -166,7 +254,14 @@ async fn tend(name: &str, database: &Database, url: &str, ms: u64) {
     loop {
         if looked.is_none_or(|looked| looked.elapsed() > LOOK) {
             let had = hub.term();
-            match hub.claim(url, ms).await {
+            let lease = Lease {
+                url: url.to_owned(),
+                term: unique(),
+                ms,
+                host: local(url).then(|| host::here().to_owned()),
+                client: false,
+            };
+            match hub.claim(lease).await {
                 Ok(true) if hub.term() != had => println!("{name}: coordinating"),
                 Ok(_) => {}
                 Err(error) => eprintln!("{name}: {error:#}"),
@@ -174,10 +269,7 @@ async fn tend(name: &str, database: &Database, url: &str, ms: u64) {
             looked = Some(Instant::now());
         }
         sleep(PATIENCE / 6).await;
-        let now = Instant::now();
-        lock(&database.turns).retain(|_, (_, until)| *until > now);
-        lock(&database.commits)
-            .retain(|_, (started, reply)| started.elapsed() < REMEMBER || reply.peek().is_none());
+        database.tidy();
     }
 }
 
@@ -209,6 +301,7 @@ fn find(databases: &Databases, name: &str) -> Result<Arc<Database>, Error> {
 /// Find a database if this is its coordinator under this lease.
 fn led(databases: &Databases, name: &str, term: &str) -> Result<Arc<Database>, Error> {
     let database = find(databases, name)?;
+    *lock(&database.heard) = Instant::now();
     match database.hub.term().is_some_and(|held| held == term) {
         true => Ok(database),
         false => Err(Refusal::Moved.into()),
@@ -296,7 +389,7 @@ async fn turn(State(databases): State<Databases>, Path(name): Path<String>, body
     hlc::observe(head.hlc);
     let turn = database.hub.turn(&head.base).await;
     let (turn, current) = turn.ok_or(Refusal::Busy)?;
-    let id = crate::journal::unique();
+    let id = unique();
     let until = Instant::now() + PATIENCE;
     lock(&database.turns).insert(id.clone(), (turn, until));
     let term = head.term;

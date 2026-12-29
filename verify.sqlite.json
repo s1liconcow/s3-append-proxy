@@ -19,6 +19,7 @@
     "crates/append-sqlite/README.md",
     "crates/append-sqlite/src/extension.rs",
     "crates/append-sqlite/src/hlc.rs",
+    "crates/append-sqlite/src/host.rs",
     "crates/append-sqlite/src/hub.rs",
     "crates/append-sqlite/src/journal.rs",
     "crates/append-sqlite/src/lib.rs",

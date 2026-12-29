@@ -189,7 +189,10 @@ class Rig:
         stack.callback(self.gate.shutdown)
         stack.callback(self.gate.release.set)
         self.coordinator = None
-        self.environment = dict(os.environ, APPEND_ENDPOINT=f"http://127.0.0.1:{self.gate.server_port}")
+        # Otherwise time would decide when a client coordinates. Jepsen tests that.
+        self.environment = dict(
+            os.environ, APPEND_ENDPOINT=f"http://127.0.0.1:{self.gate.server_port}",
+            S3_APPEND_SQLITE_COORDINATION="standalone")
         self.direct = dict(os.environ, APPEND_ENDPOINT=f"http://127.0.0.1:{upstream}")
 
     def tool(self, *args):

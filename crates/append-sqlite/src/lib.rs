@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 mod extension;
 mod hlc;
+mod host;
 mod hub;
 mod journal;
 mod map;
@@ -19,7 +20,7 @@ pub use journal::{At, Conflict, Gone};
 pub use s3_proxy_client::append::AppendClient;
 pub use serve::Coordinator;
 pub use upkeep::{branch, create, delete, exists, maintain, Report};
-pub use vfs::{duration, register, Options};
+pub use vfs::{duration, register, Coordination, Options};
 
 use anyhow::Result;
 

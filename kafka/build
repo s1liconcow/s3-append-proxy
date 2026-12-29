@@ -10,7 +10,10 @@ trap 'rm -rf -- "$tmp"' EXIT
 archive="$root/.tools/kafka-4.4.0-src.tgz"
 digest=94e118d8e129017f25eb923f7f5e720368fad489bd6bb4ef57427f1ae61273356812c8c7ae0f36b013cb50855ca5b2bd2fc54de917b1c94051d4c709c6eacac7
 if [ ! -f "$archive" ]; then
-  curl -fsSL --retry 5 --retry-all-errors https://archive.apache.org/dist/kafka/4.4.0/kafka-4.4.0-src.tgz -o "$tmp/src.tgz"
+  for site in https://dlcdn.apache.org https://archive.apache.org/dist; do
+    # The archive has every release, but is sometimes very slow.
+    curl -fsSL --retry 5 --retry-all-errors --speed-limit 50000 --speed-time 30 "$site/kafka/4.4.0/kafka-4.4.0-src.tgz" -o "$tmp/src.tgz" && break
+  done
   printf '%s  %s\n' "$digest" "$tmp/src.tgz" | sha512sum -c - >&2
   mv "$tmp/src.tgz" "$archive"
 fi

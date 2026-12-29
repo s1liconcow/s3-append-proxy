@@ -82,7 +82,16 @@ Everyone sees each saved change right away. Programs that change different parts
 
 ## Many programs at once
 
-When several computers write to the same database, or hundreds of programs read it, start a coordinator next to the append service:
+Programs on one computer team up by themselves. When several of them write, one saves the changes of all in one go. If it closes, another takes over.
+
+Your computers can do the same with each other. Tell each one its own address, and use a private network:
+
+```sh
+export S3_APPEND_SQLITE_HOST=10.0.0.5
+export APPEND_ALLOW_HTTP=1
+```
+
+For hundreds of programs, start a separate coordinator next to the append service:
 
 ```sh
 target/release/append-sqlite serve app.db --listen 0.0.0.0:8790 --url http://ADDRESS:8790
@@ -90,12 +99,14 @@ target/release/append-sqlite serve app.db --listen 0.0.0.0:8790 --url http://ADD
 
 It needs `APPEND_ENDPOINT` and `APPEND_BEARER_TOKEN` too. `ADDRESS` is where your other computers reach this one. They send the token there without encryption, so use a private network and set `APPEND_ALLOW_HTTP=1` on them, or put it behind HTTPS.
 
-Your programs find the coordinator by themselves. It saves many changes in one go, which made 64 writers over 100 times faster in our test. If it stops, everyone carries on without it after a few seconds, and nothing that was saved is lost.
+Your programs find the coordinator by themselves. It made 64 writers over 100 times faster in our test. If it stops, everyone carries on without it after a few seconds, and nothing that was saved is lost.
 
 ## Settings
 
 | Setting | What it does |
 | --- | --- |
+| `S3_APPEND_SQLITE_COORDINATION` | Who saves the changes of many programs together. `in-process` picks one of your programs and is the normal choice, `standalone` leaves it to the separate coordinator, and `none` lets every program save its own |
+| `S3_APPEND_SQLITE_HOST` | The address of this computer, so that others can team up with it |
 | `S3_APPEND_SQLITE_KEEP` | How far you can go back, such as `24h` or `7d` |
 | `S3_APPEND_SQLITE_CACHE` | Memory for recently read data of each database, in MB. The normal size is 64 |
 | `S3_APPEND_SQLITE_STALENESS` | Read faster by allowing data that is a little old, such as `500ms` |

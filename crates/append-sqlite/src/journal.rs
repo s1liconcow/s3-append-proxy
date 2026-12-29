@@ -82,6 +82,13 @@ pub struct Lease {
     pub term: String,
     /// Zero ends the lease.
     pub ms: u64,
+    /// The only host from which it can be reached, if it listens at a loopback address.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub host: Option<String>,
+    /// It is one of the clients. It ends the lease if one that cannot reach it asks for
+    /// that. Who knows the term may use it, so nobody has to send it a token.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub client: bool,
 }
 
 /// Precedes the blocks of a commit in the journal.
@@ -105,6 +112,12 @@ pub struct Header {
     pub ids: Vec<String>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub lease: Option<Lease>,
+    /// Asks the coordinator with this term to end its lease.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub leave: Option<String>,
+    /// The host of the writer, unless it does without coordinators.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub host: Option<String>,
     /// Maintenance, which leaves the contents of the volume as they were.
     #[serde(default, skip_serializing_if = "is_default")]
     pub upkeep: bool,

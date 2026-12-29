@@ -6,7 +6,7 @@ use crate::{
     maintain, register,
     upkeep::exists,
     view::View,
-    AppendClient, At, Coordinator, Gone, Options,
+    AppendClient, At, Coordination, Coordinator, Gone, Options,
 };
 use append_proxy::{router_with_retirement, AppendService, Config};
 use object_store::memory::InMemory;
@@ -60,6 +60,7 @@ impl Volume {
         let options = Options {
             cache,
             keep: None,
+            coordination: Coordination::Standalone,
             ..Options::default()
         };
         let hub = Hub::open(client, name, &options).await?;
@@ -976,4 +977,171 @@ fn stale_reads_end_where_asked() {
     assert_eq!(number(&reader, count), 2);
     reader.execute("INSERT INTO t VALUES (3)", []).unwrap();
     assert_eq!(number(&writer, count), 3);
+}
+
+fn with(coordination: Coordination) -> Options {
+    Options {
+        coordination,
+        ..Options::default()
+    }
+}
+
+fn bump(db: &Connection) {
+    while let Err(error) = db.execute("UPDATE n SET n = n + 1", []) {
+        assert!(busy(&error), "{error}");
+    }
+}
+
+/// Wait until a client coordinates a database, while two processes keep writing to it.
+fn elected(runtime: &Runtime, client: &AppendClient, name: &str, a: &Connection, b: &Connection) {
+    let started = Instant::now();
+    loop {
+        for db in [a, b] {
+            bump(db);
+        }
+        let info = runtime.block_on(info(client, name)).unwrap();
+        if info.coordinator.is_some() {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "no coordinator"
+        );
+    }
+}
+
+fn counter(vfs: &str, name: &str) -> Connection {
+    let db = connect(vfs, name).unwrap();
+    db.busy_timeout(Duration::from_secs(20)).unwrap();
+    let table = "CREATE TABLE IF NOT EXISTS n(n INTEGER);
+                 INSERT INTO n SELECT 0 WHERE NOT EXISTS (SELECT * FROM n)";
+    db.execute_batch(table).unwrap();
+    db
+}
+
+#[test]
+fn a_client_coordinates_until_it_leaves() {
+    let (runtime, client) = service(true);
+    for vfs in ["elect-a", "elect-b", "elect-c"] {
+        process(&runtime, &client, vfs, &Options::default());
+    }
+    let at = || runtime.block_on(info(&client, "e")).unwrap().coordinator;
+    let a = counter("elect-a", "e");
+    for _ in 0..20 {
+        bump(&a);
+    }
+    assert_eq!(at(), None, "it is the only writer");
+    let b = counter("elect-b", "e");
+    elected(&runtime, &client, "e", &a, &b);
+    let c = counter("elect-c", "e");
+    let n = number(&c, "SELECT n FROM n");
+    // Whichever of them it is, closing both ends the lease at once.
+    drop((a, b));
+    let started = Instant::now();
+    assert_eq!(at(), None);
+    bump(&c);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(number(&c, "SELECT n FROM n"), n + 1);
+}
+
+#[test]
+fn a_client_leaves_for_one_that_cannot_ask_it() {
+    let (runtime, client) = service(true);
+    for vfs in ["leave-a", "leave-b"] {
+        process(&runtime, &client, vfs, &Options::default());
+    }
+    process(&runtime, &client, "leave-c", &with(Coordination::None));
+    let (a, b) = (counter("leave-a", "l"), counter("leave-b", "l"));
+    elected(&runtime, &client, "l", &a, &b);
+    let stop = &AtomicBool::new(false);
+    thread::scope(|scope| {
+        for db in [a, b] {
+            scope.spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    bump(&db);
+                }
+            });
+        }
+        let started = Instant::now();
+        let c = counter("leave-c", "l");
+        for _ in 0..20 {
+            bump(&c);
+        }
+        let took = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        // It neither waited for the lease nor competed with a new one.
+        assert!(took < Duration::from_millis(2500), "{took:?}");
+    });
+    let info = runtime.block_on(info(&client, "l")).unwrap();
+    assert_eq!(info.coordinator, None);
+}
+
+#[test]
+fn a_standalone_coordinator_replaces_a_client() {
+    let (runtime, client) = service(true);
+    for vfs in ["yield-a", "yield-b"] {
+        process(&runtime, &client, vfs, &Options::default());
+    }
+    let (a, b) = (counter("yield-a", "y"), counter("yield-b", "y"));
+    elected(&runtime, &client, "y", &a, &b);
+    let (_leader, _running) = lead(&client, "y", 1000);
+    let at = || runtime.block_on(info(&client, "y")).unwrap().coordinator;
+    let started = Instant::now();
+    let before = at();
+    while at() == before && started.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let after = at();
+    assert!(after.is_some());
+    for db in [&a, &b] {
+        bump(db);
+    }
+    assert_eq!(at(), after);
+}
+
+#[test]
+fn the_uri_chooses_who_coordinates() {
+    let (_runtime, _client) = database(c"uri", Options::default());
+    let open = |mode: &str| {
+        let uri = format!("file:u?vfs=uri&coordination={mode}");
+        let db = Connection::open(uri)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS t(a); INSERT INTO t VALUES (1)")
+    };
+    for mode in ["none", "in-process", "standalone"] {
+        open(mode).unwrap();
+    }
+    assert!(open("other").is_err());
+    assert_eq!(
+        number(&connect("uri", "u").unwrap(), "SELECT count(*) FROM t"),
+        3
+    );
+}
+
+/// Processes of all kinds, of which those that coordinate end all the time.
+#[test]
+fn histories_have_an_order_whoever_coordinates() {
+    let (runtime, client) = service(true);
+    let vfs = ["mixed-a", "mixed-b", "mixed-c", "mixed-d"];
+    let modes = [
+        Coordination::InProcess,
+        Coordination::InProcess,
+        Coordination::Standalone,
+        Coordination::None,
+    ];
+    let mut own = Vec::new();
+    for (vfs, mode) in vfs.iter().zip(modes) {
+        let process_runtime = Runtime::new().unwrap();
+        process(&process_runtime, &client, vfs, &with(mode));
+        own.push(process_runtime);
+    }
+    // Without the last, which would keep the others from coordinating.
+    check_history(&vfs[..3], "m", 9, 150, || {});
+    let led = runtime.block_on(info(&client, "m")).unwrap();
+    println!("{led:?}");
+    check_history(&vfs, "n", 8, 80, || {
+        let (_leader, running) = lead(&client, "n", 1000);
+        thread::sleep(Duration::from_millis(300));
+        running.stop.send(()).unwrap();
+        _leader.block_on(running.task).unwrap().unwrap();
+    });
 }

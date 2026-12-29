@@ -268,11 +268,13 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "hex",
+ "libc",
  "object_store",
  "rusqlite",
  "s3-proxy-client",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
 ]
 

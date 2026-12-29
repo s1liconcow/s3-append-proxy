@@ -96,6 +96,39 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 14
+  sqlite-jepsen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install what Jepsen uses
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y libfaketime gnuplot-nox graphviz
+          curl -fsSL --retry 5 --retry-all-errors https://raw.githubusercontent.com/technomancy/leiningen/2.11.2/bin/lein -o "$RUNNER_TEMP/lein"
+          chmod +x "$RUNNER_TEMP/lein"
+      - run: cargo build --release --locked -p append-proxy -p append-sqlite --bins --examples
+      - name: Check strict serializability while hosts and networks fail
+        run: >-
+          sudo env "PATH=$RUNNER_TEMP:$PATH" "JAVA_HOME=$JAVA_HOME" LEIN_ROOT=1
+          crates/append-sqlite/jepsen/run.py
+          --mode in-process --time-limit 90 --skew
+          -- --mode standalone --time-limit 60
+          -- --mode none --time-limit 60
+          -- --mode mixed --time-limit 60 --skew
+          -- --one-host --time-limit 60
+          -- --staleness 5s --faults none --time-limit 20 --invalid
+      - name: Retain verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sqlite-jepsen-${{ github.sha }}
+          path: crates/append-sqlite/jepsen/store/
+          if-no-files-found: warn
+          retention-days: 14
   redis:
     runs-on: ubuntu-latest
     timeout-minutes: 30

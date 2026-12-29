@@ -1,4 +1,5 @@
 //! Measure many connections: `sqlite-scale ENDPOINT NAME PROCESSES WRITERS READERS SECONDS`.
+//! `S3_APPEND_SQLITE_COORDINATION` and the other settings of the extension apply.
 //!
 //! Threads stand for the writers and readers. They are spread over as many VFSs, which
 //! share nothing with each other, as there would be processes. Each writer changes a row
@@ -29,7 +30,7 @@ fn main() -> Result<()> {
         let client = AppendClient::builder(endpoint.parse()?).allow_http(true);
         let vfs = CString::new(format!("process-{process}"))?;
         let handle = runtime.handle().clone();
-        register(&vfs, handle, client.build()?, Options::default())?;
+        register(&vfs, handle, client.build()?, Options::from_env()?)?;
     }
     let db = connect(0, name)?;
     db.execute_batch(&format!(

@@ -60,6 +60,8 @@ A name has 1 to 128 ASCII letters, digits, dots, underscores and hyphens. These 
 | `APPEND_ALLOW_HTTP` | `1` permits unencrypted requests to another host | |
 | `S3_APPEND_SQLITE_CACHE` | MiB of memory for each database in a process, besides SQLite's own caches | `64` |
 | `S3_APPEND_SQLITE_STALENESS` | How old the state may be that a transaction begins with, such as `500ms`. See [Old reads](#old-reads-and-timestamps) | `0s` |
+| `S3_APPEND_SQLITE_COORDINATION` | Who puts the transactions of several processes in order: `none`, `in-process` or `standalone`. See [Many readers and writers](#many-readers-and-writers) | `in-process` |
+| `S3_APPEND_SQLITE_HOST` | IP address of this host at which other hosts reach it, for `in-process` coordination between hosts | |
 | `S3_APPEND_SQLITE_KEEP` | How long replaced data stays, such as `90s`, `24h` or `7d`, or `forever` | `24h` |
 
 ## Branch and restore
@@ -75,7 +77,31 @@ A branch is a database of its own. Making one copies only the map of pages, 12 b
 
 ## Many readers and writers
 
-Start a coordinator for databases that several hosts write to, or that very many connections read. It is one process anywhere that all of them can reach:
+Connections within one process share commits and memory. For several processes, a coordinator does the same. `S3_APPEND_SQLITE_COORDINATION`, or `coordination` in the URI of one database (`file:app.db?vfs=s3append&coordination=none`), says who that is:
+
+| Mode | Who coordinates |
+| --- | --- |
+| `in-process` | One of the programs that use the database, when several write to it. This is the default and needs no setup |
+| `standalone` | `append-sqlite serve`, or a program in `in-process` mode. This program never does it itself |
+| `none` | Nobody. Every transaction asks the append service, and processes commit one after the other |
+
+The guarantees are the same in every mode. A coordinator only makes many processes faster. It keeps nothing that would be missed, because the journal in the append service alone decides what is committed.
+
+- It puts transactions in order and stores those that arrive meanwhile with one append, so writers do not wait for each other's round trips to storage.
+- It knows the latest state from memory, so a transaction can begin without asking the storage.
+- It stores its address in the database with a lease. The others find it there.
+
+### In-process
+
+A process becomes the coordinator when it commits within 10 seconds of another one. It listens at a free port of the loopback address, so this works among the processes of one host (or container), and they need nothing else. It stops when its last connection closes, or when no other process has asked it for anything for 30 seconds. The next process can then take over at once. If it crashes, readers go on at once, and writers after up to 3 seconds.
+
+To coordinate between hosts, set `S3_APPEND_SQLITE_HOST` on each of them to its own address, such as `10.0.0.5`, and `APPEND_ALLOW_HTTP=1`. They then talk to each other over HTTP, at any port, so use a network that you trust. They do not send the token of the append service.
+
+Without that setting, a process on another host that commits makes the coordinator stop, usually within a fraction of a second, and at most after 3 seconds. There is no new one until a minute has passed without such commits. All commit directly meanwhile.
+
+### Standalone
+
+Run a coordinator of its own for databases that very many connections on several hosts use. It is one process anywhere that all of them can reach:
 
 ```sh
 target/release/append-sqlite serve app.db other.db   # For this host
@@ -83,17 +109,11 @@ APPEND_BEARER_TOKEN="$TOKEN" target/release/append-sqlite --endpoint https://app
   serve app.db --listen 0.0.0.0:8790 --url http://10.0.0.5:8790 --lease 5s
 ```
 
-Without `--url`, only programs on the same host can reach it, and no other host should use the databases meanwhile. Programs need no setting. The coordinator stores its address in the database, and every connection finds it there. They send it the token that they have for the append service, over HTTP only if they may use that for the append service too (`APPEND_ALLOW_HTTP`). It has no TLS of its own, so put a TLS proxy in front of it on networks that you do not trust.
+Without `--url`, only programs on the same host can reach it, and no other host should use the databases meanwhile. Programs in both other modes find it by themselves, and one of them that coordinates makes way for it. They send it the token that they have for the append service, over HTTP only if they may use that for the append service too (`APPEND_ALLOW_HTTP`). It has no TLS of its own, so put a TLS proxy in front of it on networks that you do not trust.
 
-The coordinator keeps nothing that would be missed. The journal in the append service alone decides what is committed.
-
-- It puts transactions in order and stores those that arrive meanwhile with one append, so writers do not wait for each other's round trips to storage.
-- It knows the latest state from memory, so a transaction can begin without asking the storage.
 - If it stops with SIGINT or SIGTERM, everybody goes on without it at once. If it dies, readers go on at once. Writers wait until its lease is over, for which `--lease` is the limit. They look up in the journal whether their last commit was stored, and otherwise store it themselves, once.
 - A second coordinator for the same database waits, and takes over if the first does not answer.
-- A host that cannot reach a coordinator that is alive can read. Its commits fail with `SQLITE_IOERR`.
-
-Without a coordinator, connections within one process share commits and memory in the same way. Processes then commit one after the other.
+- A host that cannot reach a standalone coordinator that is alive can read. Its commits fail with `SQLITE_IOERR`. So do those of a program in the mode `none`.
 
 ## Transactions
 
@@ -110,7 +130,7 @@ A connection also counts pages that it still has in memory from earlier transact
 
 For 2 seconds after such a conflict, writers take turns, as they do in an ordinary SQLite file: a transaction waits at its first change until the one before has reached its commit. Then it starts again from there, which needs a busy timeout (`sqlite3_busy_timeout`, 5 seconds by default in Python and rusqlite, none in the `sqlite3` shell). So statements outside of a transaction, and those after `BEGIN IMMEDIATE`, wait instead of failing. After a plain `BEGIN` that has read something already, the first change can fail with `SQLITE_BUSY`. Roll back and run it again at once, and it has the turn. With several processes, this works between them only with a coordinator.
 
-The next in turn starts from changes that are being stored but are not confirmed yet. Its own commit is confirmed only after them. If they are never stored, because the coordinator died, it is refused. A transaction that only reads in its turn returns from `COMMIT` or `ROLLBACK` when what it saw is stored. If that fails, the next transaction reports `SQLITE_IOERR`.
+The next in turn starts from changes that are being stored but are not confirmed yet. Its own commit is confirmed only after them. If they are never stored, because the coordinator died, it is refused with `SQLITE_BUSY_SNAPSHOT`. A transaction that has not begun to write waits until what it reads is stored. One that began with `BEGIN IMMEDIATE` and changes nothing waits for this in `COMMIT`. So what it has read counts only if `COMMIT` succeeds, and not after `ROLLBACK`.
 
 `PRAGMA page_count` and `PRAGMA freelist_count` do not count as reading a page. Do not base a change on them.
 
@@ -156,7 +176,7 @@ What removal frees depends on the append service:
 ## Limits
 
 - One append at a time stores the commits of a database. Put independent data into separate databases to write in parallel, and to avoid conflicts.
-- A coordinator takes transactions of up to 256 MiB. It serves only the databases that it was started with.
+- A coordinator takes transactions of up to 256 MiB. A standalone one serves only the databases that it was started with.
 - Versions before December 29, 2026 cannot open a database after this one has written to it. Upgrade all programs together.
 - A transaction that changes attached databases commits to each separately, so a crash or conflict can leave it in only some.
 - Each process keeps the map of all pages in memory, and reads it when it first opens the database. For each GiB of data, it reads about 3 MiB.
@@ -203,7 +223,17 @@ The same kind of machine and bucket (RustFS). Each writer changes a row in a pag
 
 With changes to own rows, nothing was refused any more. With inserts into the same table, the coordinator refused at most one statement of each writer, at the beginning. A single connection was as fast as before.
 
-Repeat this with `cargo run --release -p append-sqlite --example sqlite-scale ENDPOINT NAME PROCESSES WRITERS READERS SECONDS`, with and without a coordinator.
+These are the same modes in single runs of 6 seconds one after the other, with the bucket, 16 writers, 16 readers and 4 instances:
+
+| | `none` | `standalone`, with `serve` | `in-process` |
+| --- | ---: | ---: | ---: |
+| Own rows, commits | 191/s | 1,046/s | 1,089/s |
+| Same table, commits | 115/s | 553/s | 532/s |
+| Reads, during own rows | 3,692/s | 46,254/s | 150,708/s |
+
+A quarter of the readers in `in-process` mode are in the process that coordinates, and read from its memory.
+
+Repeat this with `cargo run --release -p append-sqlite --example sqlite-scale ENDPOINT NAME PROCESSES WRITERS READERS SECONDS`, with `S3_APPEND_SQLITE_COORDINATION` for the mode.
 
 ## Verification
 
@@ -216,3 +246,13 @@ python3 scripts/install-verifier.py
 ```
 
 `verify.sqlite-mutant.json` runs it against a store that ignores append offsets, and must fail.
+
+A [Jepsen](https://jepsen.io) test runs processes on five hosts, which are network namespaces of one Linux machine. It kills and pauses them, partitions the hosts from each other and from the append service, and gives them clocks that are wrong by up to 20 seconds and run at different speeds. Its checker, Elle, then looks for an order of all transactions that explains what each has read, and that fits the times at which they ran (strict serializability). It needs root, Docker and [Leiningen](https://leiningen.org).
+
+```sh
+cargo build --release --locked -p append-proxy -p append-sqlite --bins --examples
+sudo -E env "PATH=$PATH" crates/append-sqlite/jepsen/run.py --mode in-process --time-limit 60 --skew \
+  -- --mode standalone -- --mode none -- --mode mixed --skew -- --one-host
+```
+
+It found that a transaction which only read could return changes of another that was refused later, after a conflict followed by the loss of a commit. This was fixed before the release. As a check of the test itself, `--staleness 5s --invalid` allows old reads and requires that Jepsen reports them.

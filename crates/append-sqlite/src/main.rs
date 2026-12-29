@@ -3,7 +3,7 @@ use anyhow::{bail, Context, Result};
 use append_sqlite::{
     branch, delete, info, maintain, AppendClient, At, Coordinator, Options, Report,
 };
-use clap::{Parser, Subcommand};
+use clap::{builder::BoolishValueParser, Parser, Subcommand};
 use std::{
     net::SocketAddr,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -17,7 +17,7 @@ struct Args {
     #[arg(long, env = "APPEND_ENDPOINT", default_value = "http://127.0.0.1:8787")]
     endpoint: String,
     /// Permit unencrypted requests to another host.
-    #[arg(long, env = "APPEND_ALLOW_HTTP")]
+    #[arg(long, env = "APPEND_ALLOW_HTTP", value_parser = BoolishValueParser::new())]
     allow_http: bool,
     #[command(subcommand)]
     command: Command,

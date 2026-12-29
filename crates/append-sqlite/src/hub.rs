@@ -14,22 +14,26 @@
 //! Its lease in the journal keeps others from committing directly meanwhile. So it can
 //! tell what the latest state is without asking the append service.
 use crate::{
-    hlc,
+    hlc, host,
     journal::{
         blocks, load, next, publish, At, Conflict, Frame, Gone, Header, Lease, State, BLOCK, PAGE,
     },
     map::Blocks,
     remote::{Refusal, Remote},
+    serve,
     store::Store,
     upkeep,
-    vfs::Options,
+    vfs::{Coordination, Options},
 };
 use anyhow::{bail, ensure, Result};
 use bytes::Bytes;
 use s3_proxy_client::append::AppendClient;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError,
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -56,6 +60,12 @@ const HOT: Duration = Duration::from_secs(2);
 pub const TURN: Duration = Duration::from_secs(5);
 /// Time before a coordinator that did not answer is asked again.
 const REST: Duration = Duration::from_secs(5);
+/// A client becomes the coordinator if another process has committed this recently.
+const COMPANY: Duration = Duration::from_secs(10);
+/// It does not if one that could not reach it has committed this recently.
+const AWAY: Duration = Duration::from_secs(60);
+/// Time before a client tries again to become the coordinator.
+const AGAIN: Duration = Duration::from_secs(5);
 /// Hosts' clocks may differ by this much before an old lease is mistaken.
 const SKEW: u64 = 60_000;
 
@@ -121,6 +131,29 @@ struct Pending {
 struct Held {
     lease: Lease,
     until: Instant,
+    /// The same by the time of day, which goes on while the host sleeps.
+    wall: u64,
+}
+
+impl Held {
+    /// For how much longer nobody else commits.
+    fn left(&self) -> Duration {
+        let left = self.until.saturating_duration_since(Instant::now());
+        left.min(Duration::from_millis(self.wall.saturating_sub(hlc::wall())))
+    }
+}
+
+/// What a client goes by to become the coordinator, or to stop being it.
+#[derive(Default)]
+struct Election {
+    /// When another process last committed that could reach this one.
+    company: Option<Instant>,
+    /// When one last committed that could not.
+    away: Option<Instant>,
+    tried: Option<Instant>,
+    /// One that cannot reach this process waits for the end of its lease.
+    leave: bool,
+    leader: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
 }
 
 pub struct Tip {
@@ -156,6 +189,7 @@ pub struct Tip {
     kept: u64,
     written: u64,
     upkeep: Option<JoinHandle<()>>,
+    election: Election,
 }
 
 impl Tip {
@@ -184,6 +218,7 @@ impl Tip {
             held: None,
             leased: Instant::now(),
             upkeep: None,
+            election: Election::default(),
         }
     }
 
@@ -307,6 +342,28 @@ impl Tip {
         lease.filter(|lease| Some(&lease.term) != own)
     }
 
+    /// Whether this process is the coordinator, and not only about to be.
+    fn leads(&self) -> bool {
+        self.held.is_some() && self.state.lease.is_some() && self.foreign().is_none()
+    }
+
+    /// The client that coordinates should end its lease.
+    pub fn leaves(&self) -> bool {
+        self.election.leave || self.held.is_none()
+    }
+
+    /// The commit with a transaction that was sent to a coordinator at this position.
+    fn stored_since(&self, id: &str, seq: u64) -> Result<Option<Arc<Frame>>> {
+        let found = self.find(id);
+        let first = self.ring.front().map(|frame| frame.header.seq);
+        let whole = first.unwrap_or(self.state.seq) <= seq;
+        ensure!(
+            found.is_some() || whole,
+            "too much has happened to find a commit again"
+        );
+        Ok(found)
+    }
+
     fn find(&self, id: &str) -> Option<Arc<Frame>> {
         let mut frames = self.ring.iter().rev();
         frames
@@ -339,6 +396,8 @@ pub struct Hub {
     pub name: String,
     pub store: Store,
     options: Options,
+    /// Connections.
+    users: AtomicUsize,
     tip: Mutex<Tip>,
     check: tokio::sync::Mutex<()>,
     /// Held for each commit, so that maintenance gets its turn too.
@@ -363,6 +422,7 @@ impl Hub {
             name: name.to_owned(),
             store,
             options: options.clone(),
+            users: AtomicUsize::new(0),
             tip: Mutex::new(tip),
             check: Default::default(),
             gate: Default::default(),
@@ -377,8 +437,29 @@ impl Hub {
         self.tip.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Count a connection.
+    pub fn join(&self) {
+        self.users.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns whether this was the last connection.
+    pub fn quit(&self) -> bool {
+        self.users.fetch_sub(1, Ordering::Relaxed) == 1
+    }
+
+    /// The host of this process, for others to know whether they can reach it.
+    fn host(&self) -> Option<String> {
+        (self.options.coordination != Coordination::None).then(|| host::here().to_owned())
+    }
+
+    /// Whether this process may ask the holder of a lease.
+    fn reaches(&self, lease: &Lease) -> bool {
+        let here = lease.host.as_deref().is_none_or(|at| at == host::here());
+        here && self.options.coordination != Coordination::None
+    }
+
     /// Wait until something about the tip gives a result.
-    async fn until<T>(&self, mut check: impl FnMut(&mut Tip) -> Option<T>) -> T {
+    pub async fn until<T>(&self, mut check: impl FnMut(&mut Tip) -> Option<T>) -> T {
         loop {
             let progress = self.progress.notified();
             if let Some(result) = check(&mut self.tip()) {
@@ -388,9 +469,11 @@ impl Hub {
         }
     }
 
-    /// The coordinator to ask, unless this is the coordinator or there is none.
+    /// The coordinator to ask, unless this is the coordinator or there is none that it can
+    /// reach.
     fn remote(&self) -> Result<Option<Arc<Remote>>> {
-        let Some(lease) = self.tip().foreign().cloned() else {
+        let lease = self.tip().foreign().cloned();
+        let Some(lease) = lease.filter(|lease| self.reaches(lease)) else {
             return Ok(None);
         };
         let mut remote = self.remote.lock().unwrap_or_else(PoisonError::into_inner);
@@ -463,7 +546,13 @@ impl Hub {
         } else if header.upkeep {
             tip.note(tip.stored());
         } else {
+            self.witness(tip, header);
             self.foreign_change(tip, header, size, contents);
+        }
+        if let Some(term) = &header.leave {
+            self.witness(tip, header);
+            let held = tip.held.as_ref().map(|held| &held.lease);
+            tip.election.leave |= held.is_some_and(|held| held.client && held.term == *term);
         }
         if header.lease.is_some() {
             tip.leased = Instant::now();
@@ -479,6 +568,38 @@ impl Hub {
         if tip.foreign().is_some() && !tip.pending.is_empty() {
             tip.drop_pending(|| Outcome::Moved);
         }
+    }
+
+    /// Remember whether another process could reach this one as the coordinator.
+    fn witness(&self, tip: &mut Tip, header: &Header) {
+        let host = header.host.as_deref();
+        let near = host.is_some_and(|at| at == host::here() || self.options.listen.is_some());
+        let when = match near {
+            true => &mut tip.election.company,
+            false => &mut tip.election.away,
+        };
+        *when = Some(Instant::now());
+    }
+
+    /// Become the coordinator if that would help this process and others.
+    fn elect(self: &Arc<Self>, tip: &mut Tip) {
+        let within = |when: Option<Instant>, time| when.is_some_and(|at| at.elapsed() < time);
+        let election = &tip.election;
+        if self.options.coordination != Coordination::InProcess
+            || self.users.load(Ordering::Relaxed) == 0
+            || tip.held.is_some()
+            || tip.state.lease.is_some()
+            || !within(election.company, COMPANY)
+            || within(election.away, AWAY)
+            || within(election.tried, AGAIN)
+            || (election.leader.as_ref()).is_some_and(|(_, task)| !task.is_finished())
+        {
+            return;
+        }
+        tip.election.tried = Some(Instant::now());
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(serve::lead(self.clone(), self.options.listen, stopped));
+        tip.election.leader = Some((stop, task));
     }
 
     /// Another process has changed the contents.
@@ -513,8 +634,9 @@ impl Hub {
         let pending = std::mem::take(&mut tip.pending);
         tip.end_epoch();
         tip.note(order);
+        let leads = tip.leads();
         for pending in pending {
-            if tip.held.is_some() {
+            if leads {
                 // This was not supposed to happen during the lease.
                 let _ = pending.reply.send(Outcome::Moved);
             } else if pending.base > stored || tip.conflicts(&pending.txn, before) {
@@ -558,7 +680,9 @@ impl Hub {
                         let (order, upkeep) = (tip.order, tip.upkeep.take());
                         let (epoch, publishing) = (tip.epoch, tip.publishing);
                         let held = tip.held.take();
+                        let election = std::mem::take(&mut tip.election);
                         *tip = Tip::new(state);
+                        tip.election = election;
                         (tip.epoch, tip.publishing, tip.upkeep) = (epoch, publishing, upkeep);
                         // Whoever still has an older state cannot be checked.
                         (tip.order, tip.rest) = (order, order);
@@ -588,8 +712,8 @@ impl Hub {
             return deleted(&self.tip());
         }
         let started = Instant::now();
-        let held = self.tip().held.is_some();
-        let mut done = held && self.hold().await.is_ok();
+        let leads = self.tip().leads();
+        let mut done = leads && self.hold().await.is_ok();
         if let (false, Some(remote)) = (done, self.answering()) {
             let after = self.tip().state.seq;
             match remote.view(after, None).await {
@@ -726,6 +850,8 @@ impl Hub {
     /// Store a transaction.
     pub async fn commit(self: &Arc<Self>, txn: Txn, mut turn: Option<Turn>) -> Outcome {
         let unknown = |error: anyhow::Error| Outcome::Unknown(format!("{error:#}"));
+        // The position before which no coordinator can have stored it.
+        let mut sent = None;
         loop {
             let remote = match self.remote() {
                 Ok(remote) => remote,
@@ -736,6 +862,7 @@ impl Hub {
                     Some(Turn::Away(turn)) => Some(turn),
                     _ => None,
                 };
+                let from = *sent.get_or_insert_with(|| self.tip().state.seq);
                 match remote.commit(&txn, id).await {
                     Ok((outcome, hot)) => {
                         let frames = match &outcome {
@@ -750,13 +877,24 @@ impl Hub {
                             if let Err(error) = self.refresh().await {
                                 return unknown(error);
                             }
+                            // It may have been stored before the answer to that was lost.
+                            match self.tip().stored_since(&txn.id, from) {
+                                Ok(Some(frame)) => {
+                                    return Outcome::Stored {
+                                        frame,
+                                        alone: false,
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(error) => return unknown(error),
+                            }
                             let lease = self.tip().foreign().cloned();
                             if lease.is_none_or(|lease| lease.term != remote.term) {
                                 continue;
                             }
                         }
                         self.silence(&remote);
-                        match self.take_over(Some(&txn)).await {
+                        match self.take_over(Some((&txn.id, from))).await {
                             Ok(Some(frame)) => {
                                 return Outcome::Stored {
                                     frame,
@@ -769,10 +907,16 @@ impl Hub {
                     }
                     Err(error) => return unknown(error.into()),
                 }
+            } else if self.tip().foreign().is_some() {
+                // This process cannot ask it, so it waits until the lease is over.
+                match self.take_over(None).await {
+                    Ok(_) => Outcome::Moved,
+                    Err(error) => return unknown(error),
+                }
             } else {
                 self.accept(txn.clone(), turn.take(), None).await
             };
-            if !matches!(outcome, Outcome::Moved) || self.tip().held.is_some() {
+            if !matches!(outcome, Outcome::Moved) {
                 return outcome;
             }
             // It was not stored, and nobody else will store it now.
@@ -869,6 +1013,7 @@ impl Hub {
                     size: tip.state.size,
                     upkeep: tip.pending.is_empty(),
                     lease: tip.held.as_ref().map(|held| held.lease.clone()),
+                    host: self.host().filter(|_| !tip.pending.is_empty()),
                     ..Header::default()
                 };
                 for pending in &tip.pending {
@@ -885,8 +1030,9 @@ impl Hub {
                 ((tip.state.seq, tip.state.offset), header, contents)
             };
             let (client, base) = (&self.store.client, &self.store.base);
-            let started = Instant::now();
+            let (started, wall) = (Instant::now(), hlc::wall());
             let lease = header.lease.clone();
+            let changed = !header.ids.is_empty();
             match publish(client, base, at, header, &contents, INLINE).await {
                 Ok(frame) => {
                     let mut tip = self.tip();
@@ -896,7 +1042,11 @@ impl Hub {
                             // Count from before others can have learned of it, and allow
                             // for clocks that run at different speeds.
                             held.until = started + Duration::from_millis(lease.ms / 10 * 9);
+                            held.wall = wall + lease.ms / 10 * 9;
                         }
+                    }
+                    if changed {
+                        self.elect(&mut tip);
                     }
                     self.maintain(&mut tip);
                 }
@@ -940,6 +1090,12 @@ impl Hub {
     /// Give maintenance time to finish. A program that opens a database only briefly must
     /// not cut off all of it.
     pub async fn close(&self) {
+        let leader = self.tip().election.leader.take();
+        if let Some((stop, mut task)) = leader {
+            let _ = stop.send(());
+            // The others go on at once if this ends its lease, and otherwise a bit later.
+            let _ = timeout(Duration::from_secs(5), &mut task).await;
+        }
         let upkeep = self.tip().upkeep.take();
         if let Some(mut upkeep) = upkeep {
             if timeout(Duration::from_secs(10), &mut upkeep).await.is_err() {
@@ -948,22 +1104,24 @@ impl Hub {
         }
     }
 
-    /// End the lease of a coordinator that does not answer, after everything that it may
-    /// still tell others is over. Returns the commit with a transaction that had been
-    /// stored already. Otherwise it will never be, except by this process.
-    pub async fn take_over(self: &Arc<Self>, txn: Option<&Txn>) -> Result<Option<Arc<Frame>>> {
-        let mut renewed = 0;
+    /// End the lease of a coordinator that does not answer or cannot be asked, after
+    /// everything that it may still tell others is over. Returns the commit with a
+    /// transaction that was sent to it at some position, if it was stored. Otherwise it
+    /// will never be, except by this process.
+    pub async fn take_over(
+        self: &Arc<Self>,
+        txn: Option<(&str, u64)>,
+    ) -> Result<Option<Arc<Frame>>> {
+        // Since when this waits for the present lease, and what that was then.
+        let mut since: Option<(Instant, String, Instant)> = None;
         loop {
             self.refresh().await?;
-            let (lease, wait, seen, at, size) = {
+            let (lease, wait, leased, at, size) = {
                 let tip = self.tip();
-                if let Some(txn) = txn {
-                    if let Some(frame) = tip.find(&txn.id) {
+                if let Some((id, sent)) = txn {
+                    if let Some(frame) = tip.stored_since(id, sent)? {
                         return Ok(Some(frame));
                     }
-                    let first = tip.ring.front().map(|frame| frame.header.seq);
-                    let whole = first.unwrap_or(tip.state.seq) <= txn.base.seq;
-                    ensure!(whole, "too much has happened to find a commit again");
                 }
                 let Some(lease) = tip.foreign().cloned() else {
                     return Ok(None);
@@ -975,27 +1133,46 @@ impl Hub {
                 let at = (tip.state.seq, tip.state.offset);
                 (lease, wait, tip.leased, at, tip.state.size)
             };
-            if !wait.is_zero() {
-                sleep(wait).await;
-                self.refresh().await?;
-                if self.tip().leased != seen {
-                    renewed += 1;
-                    if renewed == 3 {
-                        bail!("this host cannot reach the coordinator at {}", lease.url);
-                    }
-                }
-                continue;
-            }
-            let header = Header {
+            let seen = since.as_ref().filter(|(_, term, _)| *term == lease.term);
+            let mut header = Header {
                 size,
                 upkeep: true,
-                lease: Some(Lease { ms: 0, ..lease }),
+                host: self.host(),
                 ..Header::default()
             };
+            if wait.is_zero() {
+                header.lease = Some(Lease {
+                    ms: 0,
+                    ..lease.clone()
+                });
+            } else if let Some((start, _, first)) = seen {
+                let limit = Duration::from_millis(3 * lease.ms);
+                if start.elapsed() > limit && leased != *first {
+                    bail!("this process cannot use the coordinator at {}", lease.url);
+                }
+                sleep(match lease.client {
+                    // It ends the lease as soon as it sees that it was asked to.
+                    true => wait.min(Duration::from_millis(100)),
+                    false => wait,
+                })
+                .await;
+                continue;
+            } else {
+                since = Some((Instant::now(), lease.term.clone(), leased));
+                if !lease.client {
+                    continue;
+                }
+                header.leave = Some(lease.term);
+            }
+            let asks = header.leave.is_some();
             let (client, base) = (&self.store.client, &self.store.base);
             match publish(client, base, at, header, &BTreeMap::new(), 0).await {
                 Ok(frame) => self.advance(Arc::new(frame)),
-                Err(error) if error.is::<Conflict>() => {}
+                Err(error) if error.is::<Conflict>() => {
+                    if asks {
+                        since = None;
+                    }
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -1003,26 +1180,30 @@ impl Hub {
 
     /// Become the coordinator, unless another one answers. That can take as long as the
     /// lease of a previous one.
-    pub async fn claim(self: &Arc<Self>, url: &str, ms: u64) -> Result<bool> {
+    pub async fn claim(self: &Arc<Self>, lease: Lease) -> Result<bool> {
         self.refresh().await?;
         if self.tip().held.is_some() {
             return Ok(true);
         }
         if let Some(remote) = self.remote()? {
-            if remote.answers().await {
+            // A client only fills in for one that does nothing else.
+            let first = !lease.client && self.tip().foreign().is_some_and(|held| held.client);
+            if !first && remote.answers().await {
                 return Ok(false);
             }
             self.take_over(None).await?;
         }
         {
             let mut tip = self.tip();
-            let lease = Lease {
-                url: url.to_owned(),
-                term: crate::journal::unique(),
-                ms,
-            };
-            let until = Instant::now();
-            tip.held = Some(Held { lease, until });
+            if tip.foreign().is_some() {
+                return Ok(false);
+            }
+            tip.election.leave = false;
+            tip.held = Some(Held {
+                lease,
+                until: Instant::now(),
+                wall: 0,
+            });
         }
         Ok(self.hold().await.is_ok())
     }
@@ -1030,11 +1211,10 @@ impl Hub {
     /// Make sure that this process has the lease, and so knows everything stored.
     pub async fn hold(self: &Arc<Self>) -> Result<(), Refusal> {
         let wait = self.until(|tip| {
-            let now = Instant::now();
             let Some(held) = &tip.held else {
                 return Some(Err(Refusal::Moved));
             };
-            let left = held.until.saturating_duration_since(now);
+            let left = held.left();
             if left < Duration::from_millis(held.lease.ms / 2) && !tip.renew {
                 tip.renew = true;
                 self.kick(tip);
@@ -1077,7 +1257,11 @@ impl Hub {
             match publish(client, base, at, header, &BTreeMap::new(), 0).await {
                 Ok(frame) => self.advance(Arc::new(frame)),
                 Err(error) if error.is::<Conflict>() => self.refresh().await?,
-                Err(error) => return Err(error),
+                Err(error) => {
+                    // The others have to wait until it is over.
+                    self.tip().held = None;
+                    return Err(error);
+                }
             }
         }
     }
