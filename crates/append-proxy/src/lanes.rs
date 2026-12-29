@@ -56,8 +56,9 @@ impl Known {
 #[derive(Default)]
 struct Lane {
     clock: AtomicU64,
-    /// When a root write last failed. Roots read before are most likely old.
-    failed: AtomicU64,
+    /// When a root write last began or failed. A root read before must not decide any more:
+    /// it is most likely old, and could refuse an append which that write still stores.
+    tried: AtomicU64,
     queue: Mutex<Vec<Arc<Job>>>,
     turn: tokio::sync::Mutex<Option<Known>>,
 }
@@ -256,8 +257,8 @@ impl AppendService {
                 turn = lane.turn.lock() => turn,
             };
             let mut known = turn.take();
-            let failed = lane.failed.load(Ordering::Relaxed);
-            if let Some(own) = own.take().filter(|own| own.since >= failed) {
+            let tried = lane.tried.load(Ordering::Relaxed);
+            if let Some(own) = own.take().filter(|own| own.since > tried) {
                 known = match known {
                     Some(known) if known.age() > own.age() => Some(known),
                     _ => Some(own),
@@ -269,7 +270,7 @@ impl AppendService {
                 (known, done) = match self.lead(key, lane, known).await {
                     Ok(known) => (Some(known), true),
                     Err(_) => {
-                        lane.failed.store(lane.tick(), Ordering::Relaxed);
+                        lane.tried.store(lane.tick(), Ordering::Relaxed);
                         (None, false)
                     }
                 };
@@ -377,6 +378,8 @@ impl AppendService {
             };
             self.put_metadata(&prepared.objects).await?;
             let since = lane.tick();
+            // This request can end before the write does.
+            lane.tried.store(since, Ordering::Relaxed);
             let head = self.put_root(key, known.head.as_ref(), prepared).await?;
             // Now everything holds that was decided from the new root. An append whose offset
             // comes later may follow one that still waits.

@@ -133,17 +133,12 @@ async fn round(seed: u64) -> [usize; 5] {
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
     let fresh = AppendService::new(memory, Config::default()).unwrap();
-    let bytes: Vec<u8> = fresh
-        .read("log", None)
-        .await
-        .unwrap()
-        .stream
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap()
-        .into_iter()
-        .flatten()
-        .collect();
+    let bytes = match fresh.read("log", None).await {
+        Ok(read) => read.stream.try_collect::<Vec<_>>().await.unwrap().concat(),
+        // If the first append is cut off, no other can follow.
+        Err(ProxyError::NotFound) => Vec::new(),
+        Err(error) => panic!("{error:?}"),
+    };
     let mut at = HashMap::new();
     for (n, c) in bytes.chunks(8).enumerate() {
         let i: u64 = std::str::from_utf8(&c[1..7]).unwrap().parse().unwrap();
@@ -187,67 +182,66 @@ async fn refusals_hold_with_timeouts_and_aborts() {
     assert_eq!(bad, 0);
 }
 
+/// The second root is stored late, even after the client has given up. The others take 40 ms.
+#[derive(Debug)]
+struct Late(Arc<InMemory>, AtomicU64);
+impl std::fmt::Display for Late {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("late")
+    }
+}
+#[async_trait::async_trait]
+impl ObjectStore for Late {
+    async fn put_opts(&self, l: &Path, p: PutPayload, o: PutOptions) -> Result<PutResult> {
+        let (s, l) = (self.0.clone(), l.clone());
+        let root = l.as_ref().ends_with("manifest.json");
+        // The first root is stored in 40 ms, the second 100 ms after its timeout.
+        let wait = match root {
+            true => match self.1.fetch_add(1, Ordering::SeqCst) {
+                0 => 40,
+                1 => 160,
+                _ => 40,
+            },
+            false => 5,
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            s.put_opts(&l, p, o).await
+        })
+        .await
+        .unwrap()
+    }
+    async fn put_multipart_opts(
+        &self,
+        l: &Path,
+        o: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        self.0.put_multipart_opts(l, o).await
+    }
+    async fn get_opts(&self, l: &Path, o: GetOptions) -> Result<GetResult> {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        self.0.get_opts(l, o).await
+    }
+    async fn delete(&self, l: &Path) -> Result<()> {
+        self.0.delete(l).await
+    }
+    fn list(&self, p: Option<&Path>) -> futures::stream::BoxStream<'static, Result<ObjectMeta>> {
+        self.0.list(p)
+    }
+    async fn list_with_delimiter(&self, p: Option<&Path>) -> Result<ListResult> {
+        self.0.list_with_delimiter(p).await
+    }
+    async fn copy(&self, a: &Path, b: &Path) -> Result<()> {
+        self.0.copy(a, b).await
+    }
+    async fn copy_if_not_exists(&self, a: &Path, b: &Path) -> Result<()> {
+        self.0.copy_if_not_exists(a, b).await
+    }
+}
+
 /// Every CAS is applied after its client has timed out; only the predecessor gives up.
 #[tokio::test]
 async fn a_late_put_after_a_timeout() {
-    #[derive(Debug)]
-    struct Late(Arc<InMemory>, AtomicU64);
-    impl std::fmt::Display for Late {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("late")
-        }
-    }
-    #[async_trait::async_trait]
-    impl ObjectStore for Late {
-        async fn put_opts(&self, l: &Path, p: PutPayload, o: PutOptions) -> Result<PutResult> {
-            let (s, l) = (self.0.clone(), l.clone());
-            let root = l.as_ref().ends_with("manifest.json");
-            // The first root is stored in 40 ms, the second 100 ms after its timeout.
-            let wait = match root {
-                true => match self.1.fetch_add(1, Ordering::SeqCst) {
-                    0 => 40,
-                    1 => 160,
-                    _ => 40,
-                },
-                false => 5,
-            };
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(wait)).await;
-                s.put_opts(&l, p, o).await
-            })
-            .await
-            .unwrap()
-        }
-        async fn put_multipart_opts(
-            &self,
-            l: &Path,
-            o: PutMultipartOptions,
-        ) -> Result<Box<dyn MultipartUpload>> {
-            self.0.put_multipart_opts(l, o).await
-        }
-        async fn get_opts(&self, l: &Path, o: GetOptions) -> Result<GetResult> {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            self.0.get_opts(l, o).await
-        }
-        async fn delete(&self, l: &Path) -> Result<()> {
-            self.0.delete(l).await
-        }
-        fn list(
-            &self,
-            p: Option<&Path>,
-        ) -> futures::stream::BoxStream<'static, Result<ObjectMeta>> {
-            self.0.list(p)
-        }
-        async fn list_with_delimiter(&self, p: Option<&Path>) -> Result<ListResult> {
-            self.0.list_with_delimiter(p).await
-        }
-        async fn copy(&self, a: &Path, b: &Path) -> Result<()> {
-            self.0.copy(a, b).await
-        }
-        async fn copy_if_not_exists(&self, a: &Path, b: &Path) -> Result<()> {
-            self.0.copy_if_not_exists(a, b).await
-        }
-    }
     let memory = Arc::new(InMemory::new());
     let config = Config {
         io_timeout: Duration::from_millis(60),
@@ -276,6 +270,42 @@ async fn a_late_put_after_a_timeout() {
     let fresh = AppendService::new(memory, Config::default()).unwrap();
     let length = fresh.read("log", None).await.unwrap().full_length;
     assert!(!(result.is_err() && length == 15), "refused but stored");
+}
+
+/// The one that writes a root for others is cut off, and the write goes on.
+#[tokio::test]
+async fn a_late_put_after_an_abort() {
+    let memory = Arc::new(InMemory::new());
+    let service = Arc::new(
+        AppendService::new(
+            Arc::new(Late(memory.clone(), AtomicU64::new(0))),
+            Config::default(),
+        )
+        .unwrap(),
+    );
+    let run = |id: &'static str, at: Option<u64>| {
+        let service = service.clone();
+        tokio::spawn(async move {
+            service
+                .append("log", id, Bytes::from_static(b"12345"), at)
+                .await
+        })
+    };
+    let x = run("x", Some(0));
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    // Both read a root without the first append, and wait for their turn.
+    let k = run("k", None);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let j = run("j", Some(5));
+    x.await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    // This one is storing both now.
+    k.abort();
+    let result = j.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let fresh = AppendService::new(memory, Config::default()).unwrap();
+    let length = fresh.read("log", None).await.unwrap().full_length;
+    assert_eq!((result.unwrap().receipt.offset, length), (5, 10));
 }
 
 /// A chain that is in the queue as a whole is stored as a whole, and gaps end soon.
