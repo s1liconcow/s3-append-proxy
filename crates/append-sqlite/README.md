@@ -114,6 +114,8 @@ Without `--url`, only programs on the same host can reach it, and no other host 
 - If it stops with SIGINT or SIGTERM, everybody goes on without it at once. If it dies, readers go on at once. Writers wait until its lease is over, for which `--lease` is the limit. They look up in the journal whether their last commit was stored, and otherwise store it themselves, once.
 - A second coordinator for the same database waits, and takes over if the first does not answer.
 - A host that cannot reach a standalone coordinator that is alive can read. Its commits fail with `SQLITE_IOERR`. So do those of a program in the mode `none`.
+- A process that cannot ask the coordinator reads the journal itself. If the last commit there is new, it waits before it uses it, because the coordinator may not know of that commit yet. The wait is 250 ms, or two and a half times as long as commits take on slower storage, up to 2.5 seconds. Set `S3_APPEND_SQLITE_HOST` to let processes on other hosts ask the coordinator instead.
+- While a commit takes unusually long (over 200 ms, and over twice as long as the ones before), a coordinator looks at the end of the journal before it answers a reader, with one look for all who wait. So all processes see commits in the same order, whomever they ask.
 
 ## Transactions
 
@@ -255,4 +257,4 @@ sudo -E env "PATH=$PATH" crates/append-sqlite/jepsen/run.py --mode in-process --
   -- --mode standalone -- --mode none -- --mode mixed --skew -- --one-host
 ```
 
-It found that a transaction which only read could return changes of another that was refused later, after a conflict followed by the loss of a commit. This was fixed before the release. As a check of the test itself, `--staleness 5s --invalid` allows old reads and requires that Jepsen reports them.
+It found that a transaction which only read could return changes of another that was refused later, after a conflict followed by the loss of a commit. This was fixed before the release. It also found that a transaction could miss a commit that another had already read, when the coordinator lost its connection to the append service just after it had stored that commit. Versions before the end of December 2026 can do this. As a check of the test itself, `--staleness 5s --invalid` allows old reads and requires that Jepsen reports them.

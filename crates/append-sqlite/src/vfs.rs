@@ -438,13 +438,13 @@ impl Database {
         let now = Instant::now();
         let stale = now.checked_sub(self.context.options.staleness);
         self.hub.sync(stale.max(self.since).unwrap_or(now)).await?;
-        let snapshot = self.hub.snapshot();
+        let snapshot = self.hub.latest().await;
         if snapshot.state.seq >= self.after {
             return Ok(snapshot);
         }
         // An own commit went through a coordinator, together with others.
         self.hub.sync(now).await?;
-        Ok(self.hub.snapshot())
+        Ok(self.hub.latest().await)
     }
 
     /// Show the next transactions everything that was stored until this timestamp.

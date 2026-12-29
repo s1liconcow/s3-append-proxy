@@ -78,6 +78,11 @@ impl Blocks {
         self.0[i] |= 1 << (block % 64);
     }
 
+    pub fn contains(&self, block: u32) -> bool {
+        let word = self.0.get(block as usize / 64);
+        word.is_some_and(|word| word >> (block % 64) & 1 == 1)
+    }
+
     pub fn clear(&mut self) {
         self.0.clear();
     }

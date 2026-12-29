@@ -90,6 +90,10 @@ pub struct Lease {
     /// that. Who knows the term may use it, so nobody has to send it a token.
     #[serde(default, skip_serializing_if = "is_default")]
     pub client: bool,
+    /// A commit under this lease can be in the journal for this many milliseconds before
+    /// the coordinator knows or looks there.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub doubt: u64,
 }
 
 /// Precedes the blocks of a commit in the journal.
@@ -600,6 +604,8 @@ pub async fn publish(
     header: Header,
     contents: &BTreeMap<u32, Bytes>,
     inline: usize,
+    // Called just before the commit itself is sent.
+    sending: impl FnOnce(),
 ) -> Result<(Frame, Vec<String>)> {
     let id = unique();
     let mut changed: Vec<(u32, u32)> = Vec::new();
@@ -650,6 +656,7 @@ pub async fn publish(
         .try_collect::<()>()
         .await?;
     let bytes = Bytes::from(frame);
+    sending();
     let (key, party) = (page(base, seq), header.host.as_deref());
     let result = retry(|| client.append_from(&key, &id, bytes.clone(), Some(offset), party)).await;
     let refused = match result {

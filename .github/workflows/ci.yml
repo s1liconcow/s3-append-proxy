@@ -134,6 +134,7 @@ jobs:
           -- --mode none --time-limit 60
           -- --mode mixed --time-limit 60 --skew
           -- --one-host --time-limit 60
+          -- --faults storage,partition --nemesis-interval 1 --rate 400 --time-limit 60
           -- --staleness 5s --faults none --time-limit 20 --invalid
       - name: Pack the histories, whose names have colons
         if: always()
