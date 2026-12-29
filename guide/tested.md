@@ -40,10 +40,10 @@ The linearizability checker works like Knossos or Porcupine: it searches for one
 - **Workload.** List-append transactions over eight keys, checked by [Elle](https://arxiv.org/abs/2003.10554) for strict serializability, the strongest standard isolation level.
 - **Faults.** Killed and paused processes, network partitions (single nodes, majorities and majority rings), nodes cut off from storage, and, in two of the setups, clocks up to 20 seconds wrong that run at different speeds.
 - **Setups.** In-process coordination, a standalone coordinator, no coordination, a mix of them, and all processes on one host.
-- **Result.** Two CI runs of all five setups committed about 33,700 transactions. Every history was strictly serializable. A later run, with in-process coordination and wrong clocks, found a stale read that breaks strict serializability.
+- **Result.** Two CI runs of all five setups committed about 33,700 transactions. Every history was strictly serializable. A later run found a stale read that breaks strict serializability. It can happen in every setup with a coordinator.
 - **Control.** A sixth setup allows stale reads on purpose. Elle reported the violation both times.
 
-Jepsen found two real bugs. In the first, a read-only transaction could see changes of a commit that was refused later. It is fixed. The stale read is still open: a read through the coordinator can miss a commit that another process has already seen. Mode `none` has no coordinator, so it is not affected. [Details](../crates/append-sqlite/README.md#verification)
+Jepsen found two real bugs. In the first, a read-only transaction could see changes of a commit that was refused later. It is fixed. The stale read is still open: a read through the coordinator can miss a commit that another process has already seen. A database is not affected if every process uses mode `none`, which has no coordinator. [Details](../crates/append-sqlite/README.md#verification)
 
 ## Conformance suites
 
@@ -108,7 +108,7 @@ A checker that never fails proves nothing. So we plant known bugs, as in mutatio
 | A payload corrupted on the SSD could be uploaded to the bucket | Deterministic simulation, shrunk from 73 steps to 3 | Fixed: SHA-256 is checked before upload |
 | Acknowledged appends could be lost on an SSD shard after a 30-second S3 outage and then `kill -9` | Crash testing during a separate review | Fixed, with a regression test |
 | A read-only SQLite transaction could see changes that were refused later | Jepsen | Fixed |
-| A SQLite read through the coordinator can briefly miss a commit that another process has already seen, if the coordinator loses its storage connection right after storing that commit | Jepsen | Open: a fix is in progress. No stored data is lost, and coordination mode `none` is not affected |
+| A SQLite read through the coordinator can briefly miss a commit that another process has already seen, if the coordinator loses its storage connection right after storing that commit | Jepsen | Open: a fix is in progress. No stored data is lost, and databases that every process opens in mode `none` are not affected |
 | A SQLite commit could be lost when the coordinator changed in the middle of a transaction | Unit test, before release | Fixed |
 | The Kafka broker stopped if electing a new Raft leader took more than about 2 seconds | Voter kill test in CI | Fixed: it waits up to 30 seconds |
 | 1 of 477 acknowledged Kafka transactions stayed invisible to `read_committed` consumers after a single broker was killed | Crash testing | Open: the logs point to Kafka's own transaction coordinator, not confirmed yet |
