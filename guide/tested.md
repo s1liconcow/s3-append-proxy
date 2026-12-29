@@ -1,14 +1,24 @@
 ---
-title: How we test it
+title: How we tested it
 description: Every test that checks your data stays safe, where it ran and what it found.
 ---
-# How we test it
+# How we tested it
 
-A storage system has one job: when it says "saved", your data is there. We test that by breaking things on purpose. We force-stop programs in the middle of saving, cut the connection, lose replies and corrupt data. Then we read everything back and compare it with what was saved.
+A storage system has one job: when it says "saved", your data is there. We test that with the tools that database and file system developers trust, and by breaking things on purpose. We force-stop programs in the middle of saving, cut the connection, lose replies and corrupt data. Then we read everything back and compare it with what was saved.
 
 Most of these tests are in the repository and run again on every change to the code.
 
-## The main results
+## Tests you may know
+
+| Test | What it checked | Result |
+| --- | --- | --- |
+| [Jepsen](https://jepsen.io) | SQLite on five simulated hosts, with crashes, cut networks and wrong clocks | About 33,700 transactions, all in one correct order |
+| [xfstests](https://github.com/kdave/xfstests) | The shared folder, with the tests that Linux file system developers use | All 143 tests that we ran passed |
+| [pjdfstest](https://github.com/pjd/pjdfstest) | The shared folder, against the POSIX rules for files | All 8,798 checks passed |
+| [Redis's own tests](https://github.com/redis/redis/tree/7.2/tests) | Eight of its test suites, against our Redis | All 391 cases passed |
+| [Apache Kafka's own tests](https://github.com/apache/kafka) | Its message format tests, against our Kafka | All 137 tests passed |
+
+## Our crash and failure tests
 
 | What we did | Where | Result |
 | --- | --- | --- |
@@ -17,8 +27,6 @@ Most of these tests are in the repository and run again on every change to the c
 | Ran 14,400 steps of crashes, cut-off machines and restarts on groups of three machines | Simulated machines and storage | No saved record was lost or changed |
 | Stopped the lead machine of three while cloud storage was stuck | RustFS | The other two took over, and all 24 records were in the bucket afterwards |
 | Force-stopped one of two programs while both were saving, three times | Cloudflare R2 | A fresh program found every saved record |
-| Ran SQLite on five hosts with crashes, cut networks and wrong clocks | Simulated hosts, RustFS | About 33,700 transactions, all in one correct order |
-| Ran the public test suite for file systems on the shared folder | One Linux machine | All 8,798 checks passed |
 
 ## Where the tests ran
 
@@ -37,7 +45,7 @@ The tests use four kinds of storage:
 
 **We compare with the original.** For Redis, Kafka and etcd, we send the same requests to the original server and to ours, and compare the answers.
 
-**We use tests written by others.** Public test suites for file systems, Redis and Kafka run against this project. For SQLite we use [Jepsen](https://jepsen.io), a well-known tool for finding lost and mixed-up data.
+**We use tests written by others.** They know nothing about how our code works, so they catch what we would not think of.
 
 ## Where your data is saved
 
