@@ -66,6 +66,12 @@ const COMPANY: Duration = Duration::from_secs(10);
 const AWAY: Duration = Duration::from_secs(60);
 /// Time before a client tries again to become the coordinator.
 const AGAIN: Duration = Duration::from_secs(5);
+/// A commit can be in the journal before its coordinator knows. Once it has waited for the
+/// answer for this long, it does not tell anybody what the latest state is.
+const DOUBT: Duration = Duration::from_millis(200);
+/// Whoever reads such a commit in the journal waits for this long, so that nobody who asks
+/// the coordinator afterwards misses it. Clocks may run at different speeds.
+const CERTAIN: Duration = Duration::from_millis(250);
 /// Hosts' clocks may differ by this much before an old lease is mistaken.
 const SKEW: u64 = 60_000;
 
@@ -162,6 +168,12 @@ struct Election {
 pub struct Tip {
     /// After everything that is known to be stored.
     pub state: Arc<State>,
+    /// When this process learned of the last commit in it, and the position up to which a
+    /// coordinator is known to know everything.
+    seen: Instant,
+    known: u64,
+    /// The position of the last commit that was sent to be stored, and when that began.
+    sent: Option<(u64, Instant)>,
     /// When a check began that found nothing newer.
     checked: Option<Instant>,
     /// Counts everything that changed the contents, stored or not.
@@ -186,6 +198,8 @@ pub struct Tip {
     ring_bytes: usize,
     hot: Option<Instant>,
     held: Option<Held>,
+    /// The term of the own lease while this process ends it.
+    leaving: Option<String>,
     /// When this process learned of the present lease.
     leased: Instant,
     /// Position and bytes stored since the last maintenance.
@@ -204,6 +218,9 @@ impl Tip {
             orders: [(state.seq, 0)].into(),
             first: (state.size == 0).then(zeros),
             state: Arc::new(state),
+            seen: Instant::now(),
+            known: 0,
+            sent: None,
             checked: None,
             order: 0,
             last: HashMap::new(),
@@ -219,6 +236,7 @@ impl Tip {
             ring_bytes: 0,
             hot: None,
             held: None,
+            leaving: None,
             leased: Instant::now(),
             upkeep: None,
             election: Election::default(),
@@ -359,6 +377,7 @@ impl Tip {
     /// The lease of another process.
     fn foreign(&self) -> Option<&Lease> {
         let own = self.held.as_ref().map(|held| &held.lease.term);
+        let own = own.or(self.leaving.as_ref());
         let lease = self.state.lease.as_ref().map(|(lease, _)| lease);
         lease.filter(|lease| Some(&lease.term) != own)
     }
@@ -366,6 +385,18 @@ impl Tip {
     /// Whether this process is the coordinator, and not only about to be.
     fn leads(&self) -> bool {
         self.held.is_some() && self.state.lease.is_some() && self.foreign().is_none()
+    }
+
+    /// Whether this coordinator may have stored a commit without knowing.
+    fn doubtful(&self) -> bool {
+        let sent = self.sent.as_ref();
+        sent.is_some_and(|(seq, at)| *seq >= self.state.seq && at.elapsed() >= DOUBT)
+    }
+
+    /// Until when a coordinator could tell others of an older state than this one.
+    fn uncertain(&self) -> Option<Instant> {
+        let ask = self.foreign().is_some() && self.state.seq > self.known;
+        ask.then_some(self.seen + CERTAIN)
     }
 
     /// The client that coordinates should end its lease.
@@ -444,7 +475,8 @@ impl Hub {
         let state = load(client, &store.base, At::Latest).await?;
         ensure!(!state.deleted, "this database was deleted");
         let mut tip = Tip::new(state);
-        tip.checked = Some(started);
+        // Rather ask a coordinator, if there is one.
+        tip.checked = tip.state.lease.is_none().then_some(started);
         if tip.first.is_none() {
             // To tell what the next change by another process does to it. SQLite reads it
             // first anyway, and then it is in the cache.
@@ -549,6 +581,7 @@ impl Hub {
         let state = Arc::make_mut(&mut tip.state);
         state.apply(&self.store.base, header, frame.head, frame.bytes.len());
         hlc::observe(state.hlc);
+        tip.seen = Instant::now();
         if let Some(contents) = contents {
             self.store.insert(&tip.state, contents);
         }
@@ -711,10 +744,12 @@ impl Hub {
                         tip.drop_pending(|| Outcome::Unknown("the history was removed".into()));
                         let (order, upkeep) = (tip.order, tip.upkeep.take());
                         let (epoch, publishing) = (tip.epoch, tip.publishing);
-                        let held = tip.held.take();
+                        let (held, leaving) = (tip.held.take(), tip.leaving.take());
+                        let sent = tip.sent;
                         let election = std::mem::take(&mut tip.election);
                         *tip = Tip::new(state);
                         tip.election = election;
+                        (tip.leaving, tip.sent) = (leaving, sent);
                         (tip.epoch, tip.publishing, tip.upkeep) = (epoch, publishing, upkeep);
                         // Whoever still has an older state cannot be checked.
                         (tip.order, tip.rest) = (order, order);
@@ -744,21 +779,26 @@ impl Hub {
             return deleted(&self.tip());
         }
         let started = Instant::now();
-        let leads = self.tip().leads();
+        let leads = {
+            let tip = self.tip();
+            tip.leads() && !tip.doubtful()
+        };
         let mut done = leads && self.hold().await.is_ok();
         if let (false, Some(remote)) = (done, self.answering()) {
             let after = self.tip().state.seq;
             match remote.view(after, None).await {
                 Ok(view) => {
                     self.learn(&view.frames, view.hot);
-                    done = view.seq <= self.tip().state.seq;
+                    let mut tip = self.tip();
+                    tip.known = tip.known.max(view.seq);
+                    done = view.seq <= tip.state.seq;
                 }
                 Err(Refusal::Silent(_)) => self.silence(&remote),
                 Err(_) => {}
             }
         }
         if !done {
-            // The journal is always right, and only slower to ask.
+            // The journal has everything, but a coordinator may not know its end yet.
             self.refresh().await?;
         }
         let mut tip = self.tip();
@@ -770,6 +810,7 @@ impl Hub {
         let mut tip = self.tip();
         for frame in frames {
             self.step(&mut tip, frame.clone(), None);
+            tip.known = tip.known.max(frame.header.seq + 1);
         }
         if !hot.is_zero() {
             tip.hot = tip.hot.max(Some(Instant::now() + hot));
@@ -790,6 +831,15 @@ impl Hub {
             layer: Arc::default(),
             state,
         }
+    }
+
+    /// The latest stored state after a `sync`, once nobody can be told of an older one.
+    pub async fn latest(&self) -> Snapshot {
+        let (snapshot, until) = (self.snapshot(), self.tip().uncertain());
+        if let Some(until) = until {
+            tokio::time::sleep_until(until.into()).await;
+        }
+        snapshot
     }
 
     /// Everything accepted so far, for the one whose turn it is.
@@ -974,12 +1024,14 @@ impl Hub {
                                 return unknown(error);
                             }
                             // It may have been stored before the answer to that was lost.
-                            match self.tip().stored_since(&txn.id, from) {
+                            let stored = self.tip().stored_since(&txn.id, from);
+                            match stored {
                                 Ok(Some(frame)) => {
+                                    self.latest().await;
                                     return Outcome::Stored {
                                         frame,
                                         alone: false,
-                                    }
+                                    };
                                 }
                                 Ok(None) => {}
                                 Err(error) => return unknown(error),
@@ -992,10 +1044,12 @@ impl Hub {
                         self.silence(&remote);
                         match self.take_over(Some((&txn.id, from))).await {
                             Ok(Some(frame)) => {
+                                // Not before everybody can see it.
+                                self.latest().await;
                                 return Outcome::Stored {
                                     frame,
                                     alone: false,
-                                }
+                                };
                             }
                             Ok(None) => Outcome::Moved,
                             Err(error) => return unknown(error),
@@ -1125,7 +1179,13 @@ impl Hub {
             let (started, wall) = (Instant::now(), hlc::wall());
             let lease = header.lease.clone();
             let changed = !header.ids.is_empty();
-            match publish(client, base, at, header, &contents, INLINE).await {
+            let sending = || {
+                let mut tip = self.tip();
+                if tip.sent.is_none_or(|(seq, _)| seq != at.0) {
+                    tip.sent = Some((at.0, Instant::now()));
+                }
+            };
+            match publish(client, base, at, header, &contents, INLINE, sending).await {
                 Ok(frame) => {
                     let mut tip = self.tip();
                     self.step(&mut tip, Arc::new(frame), Some(&contents));
@@ -1258,7 +1318,7 @@ impl Hub {
             }
             let asks = header.leave.is_some();
             let (client, base) = (&self.store.client, &self.store.base);
-            match publish(client, base, at, header, &BTreeMap::new(), 0).await {
+            match publish(client, base, at, header, &BTreeMap::new(), 0, || ()).await {
                 Ok(frame) => self.advance(Arc::new(frame)),
                 Err(error) if error.is::<Conflict>() => {
                     if asks {
@@ -1311,7 +1371,13 @@ impl Hub {
                 tip.renew = true;
                 self.kick(tip);
             }
-            if left.is_zero() {
+            let doubtful = tip.doubtful();
+            if doubtful && !tip.renew {
+                // The next commit tells what became of the last.
+                tip.renew = true;
+                self.kick(tip);
+            }
+            if left.is_zero() || doubtful {
                 return None;
             }
             Some(Ok(()))
@@ -1329,31 +1395,50 @@ impl Hub {
     /// Let others commit directly from now on.
     pub async fn release(self: &Arc<Self>) -> Result<()> {
         let _gate = self.gate.lock().await;
+        // Others can commit as soon as the end of the lease is stored, and that can be long
+        // before this process knows. So it must stop to tell the latest state before.
+        let lease = {
+            let mut tip = self.tip();
+            let Some(held) = tip.held.take() else {
+                return Ok(());
+            };
+            tip.leaving = Some(held.lease.term.clone());
+            tip.drop_pending(|| Outcome::Moved);
+            held.lease
+        };
+        let result = self.end(&lease).await;
+        // If this has failed, the others have to wait until it is over.
+        self.tip().leaving = None;
+        self.progress.notify_waiters();
+        result
+    }
+
+    async fn end(&self, lease: &Lease) -> Result<()> {
         loop {
-            let (lease, at, size) = {
-                let mut tip = self.tip();
-                tip.drop_pending(|| Outcome::Moved);
-                let Some(held) = &tip.held else {
+            let (at, size) = {
+                let tip = self.tip();
+                if tip.foreign().is_some() {
                     return Ok(());
-                };
-                let at = (tip.state.seq, tip.state.offset);
-                (held.lease.clone(), at, tip.state.size)
+                }
+                ((tip.state.seq, tip.state.offset), tip.state.size)
             };
             let header = Header {
                 size,
                 upkeep: true,
-                lease: Some(Lease { ms: 0, ..lease }),
+                lease: Some(Lease {
+                    ms: 0,
+                    ..lease.clone()
+                }),
                 ..Header::default()
             };
             let (client, base) = (&self.store.client, &self.store.base);
-            match publish(client, base, at, header, &BTreeMap::new(), 0).await {
-                Ok(frame) => self.advance(Arc::new(frame)),
-                Err(error) if error.is::<Conflict>() => self.refresh().await?,
-                Err(error) => {
-                    // The others have to wait until it is over.
-                    self.tip().held = None;
-                    return Err(error);
+            match publish(client, base, at, header, &BTreeMap::new(), 0, || ()).await {
+                Ok(frame) => {
+                    self.advance(Arc::new(frame));
+                    return Ok(());
                 }
+                Err(error) if error.is::<Conflict>() => self.refresh().await?,
+                Err(error) => return Err(error),
             }
         }
     }

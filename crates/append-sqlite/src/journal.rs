@@ -542,6 +542,8 @@ pub async fn publish(
     header: Header,
     contents: &BTreeMap<u32, Bytes>,
     inline: usize,
+    // Called just before the commit itself is sent.
+    sending: impl FnOnce(),
 ) -> Result<Frame> {
     let id = unique();
     let mut changed: Vec<(u32, u32)> = Vec::new();
@@ -592,6 +594,7 @@ pub async fn publish(
         .try_collect::<()>()
         .await?;
     let bytes = Bytes::from(frame);
+    sending();
     let result = put(client, &page(base, seq), &id, bytes.clone(), Some(offset)).await;
     if let Err(error) = result {
         if error.is::<Conflict>() {

@@ -114,6 +114,8 @@ Without `--url`, only programs on the same host can reach it, and no other host 
 - If it stops with SIGINT or SIGTERM, everybody goes on without it at once. If it dies, readers go on at once. Writers wait until its lease is over, for which `--lease` is the limit. They look up in the journal whether their last commit was stored, and otherwise store it themselves, once.
 - A second coordinator for the same database waits, and takes over if the first does not answer.
 - A host that cannot reach a standalone coordinator that is alive can read. Its commits fail with `SQLITE_IOERR`. So do those of a program in the mode `none`.
+- A process that cannot ask the coordinator reads the journal itself. If its last commit is new, it waits for up to 250 ms before it uses it, because the coordinator may not know of that commit yet.
+- A coordinator that has waited for more than 200 ms for the append service to confirm a commit answers nobody until it knows whether it was stored. So all processes see commits in the same order, whomever they ask.
 
 ## Transactions
 
@@ -255,4 +257,4 @@ sudo -E env "PATH=$PATH" crates/append-sqlite/jepsen/run.py --mode in-process --
   -- --mode standalone -- --mode none -- --mode mixed --skew -- --one-host
 ```
 
-It found that a transaction which only read could return changes of another that was refused later, after a conflict followed by the loss of a commit. This was fixed before the release. As a check of the test itself, `--staleness 5s --invalid` allows old reads and requires that Jepsen reports them.
+It found that a transaction which only read could return changes of another that was refused later, after a conflict followed by the loss of a commit. This was fixed before the release. It also found that a transaction could miss a commit that another had already read, when the coordinator lost its connection to the append service just after it had stored that commit. Versions before the end of December 2026 can do this. As a check of the test itself, `--staleness 5s --invalid` allows old reads and requires that Jepsen reports them.

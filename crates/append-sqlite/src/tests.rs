@@ -22,7 +22,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tokio::runtime::Runtime;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    runtime::Runtime,
+};
 
 fn service(allow_retire: bool) -> (Runtime, AppendClient) {
     let runtime = Runtime::new().unwrap();
@@ -1306,4 +1309,79 @@ fn a_transaction_is_not_in_its_own_way_after_a_lease() {
         a.write_at(BLOCK as u64, &[2; BLOCK]).await.unwrap();
         assert!(a.commit().await.unwrap());
     });
+}
+
+/// Another way to the service, on which all answers take a second while the flag is set.
+fn delayed(runtime: &Runtime, client: &AppendClient) -> (AppendClient, Arc<AtomicBool>) {
+    let slow = Arc::new(AtomicBool::new(false));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0");
+    let listener = runtime.block_on(listener).unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = client.endpoint().authority().unwrap().to_string();
+    let late = slow.clone();
+    runtime.spawn(async move {
+        while let Ok((mut from, _)) = listener.accept().await {
+            let mut to = tokio::net::TcpStream::connect(&service).await.unwrap();
+            let late = late.clone();
+            tokio::spawn(async move {
+                let ((mut a, mut b), (mut c, mut d)) = (from.split(), to.split());
+                let back = async {
+                    let mut bytes = vec![0; 1 << 16];
+                    while let Ok(n @ 1..) = c.read(&mut bytes).await {
+                        if late.load(Ordering::Relaxed) {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                        if b.write_all(&bytes[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                };
+                tokio::join!(tokio::io::copy(&mut a, &mut d), back)
+            });
+        }
+    });
+    let far = AppendClient::builder(format!("http://{address}").parse().unwrap());
+    (far.allow_http(true).build().unwrap(), slow)
+}
+
+#[test]
+fn nobody_misses_what_another_has_read_from_the_journal() {
+    let (runtime, client) = service(true);
+    let (far, slow) = delayed(&runtime, &client);
+    process(&runtime, &client, "seen-near", &Options::default());
+    let alone = Options {
+        coordination: Coordination::None,
+        ..Options::default()
+    };
+    process(&runtime, &client, "seen-alone", &alone);
+    let writer = connect("seen-near", "h").unwrap();
+    writer
+        .execute_batch("CREATE TABLE t(n); INSERT INTO t VALUES (0)")
+        .unwrap();
+    let (_leader, running) = lead(&far, "h", 5000);
+    let (near, alone) = (connect("seen-near", "h"), connect("seen-alone", "h"));
+    let (near, alone) = (near.unwrap(), alone.unwrap());
+    let read = |db: &Connection| number(db, "SELECT n FROM t");
+    assert_eq!((read(&near), read(&alone)), (0, 0));
+    // The coordinator stores a commit, and learns of it only later.
+    slow.store(true, Ordering::Relaxed);
+    thread::scope(|scope| {
+        scope.spawn(move || writer.execute("UPDATE t SET n = 1", []).unwrap());
+        while read(&alone) == 0 {}
+        assert_eq!(read(&near), 1);
+        slow.store(false, Ordering::Relaxed);
+    });
+    // The same when it ends its lease, and another process commits.
+    read(&near);
+    slow.store(true, Ordering::Relaxed);
+    drop(running.stop);
+    while runtime
+        .block_on(info(&client, "h"))
+        .unwrap()
+        .coordinator
+        .is_some()
+    {}
+    alone.execute("UPDATE t SET n = 2", []).unwrap();
+    assert_eq!(read(&near), 2);
+    slow.store(false, Ordering::Relaxed);
 }
