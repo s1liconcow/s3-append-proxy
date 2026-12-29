@@ -1231,3 +1231,53 @@ fn the_first_change_by_another_process_refuses_nothing() {
         assert!(b.commit().await.unwrap());
     });
 }
+
+#[test]
+fn a_coordinator_accepts_what_began_before_it_opened_the_database() {
+    let (runtime, client) = service(true);
+    runtime.block_on(async {
+        create(&client, "o").await.unwrap();
+        let mut a = Volume::open(&client, "o", 1 << 20).await.unwrap();
+        a.write_at(0, &[1; 5 * BLOCK]).await.unwrap();
+        assert!(a.commit().await.unwrap());
+        // Each reads one block and writes another, and counts up in the first.
+        let mut old = Vec::new();
+        for (read, write) in [(1, 2), (4, 2), (1, 3)] {
+            let mut volume = Volume::open(&client, "o", 1 << 20).await.unwrap();
+            let mut block = [0; BLOCK];
+            let at = |block: usize| (block * BLOCK) as u64;
+            volume.read_at(at(read), &mut block).await.unwrap();
+            volume.write_at(24, &[0, 0, 0, 9]).await.unwrap();
+            volume.write_at(at(write), &[7; BLOCK]).await.unwrap();
+            old.push(volume.view.txn(&volume.hub.store).await.unwrap().unwrap());
+        }
+        // One that reads what the first block says about the schema.
+        let mut schema = old[0].clone();
+        (schema.id, schema.rest) = ("schema".into(), true);
+        old.push(schema);
+        a.write_at(24, &[0, 0, 0, 8]).await.unwrap();
+        a.write_at(4 * BLOCK as u64, &[8; BLOCK]).await.unwrap();
+        assert!(a.commit().await.unwrap());
+        let b = Volume::open(&client, "o", 1 << 20).await.unwrap();
+        // The second has read what has changed since, and the third nothing that has.
+        for (txn, stored) in old.into_iter().zip([true, false, true, false]) {
+            let outcome = b.hub.accept(txn, None, None).await;
+            assert_eq!(
+                matches!(outcome, Outcome::Stored { .. }),
+                stored,
+                "{outcome:?}"
+            );
+        }
+        // The schema changes before another process opens the database.
+        a.refresh().await.unwrap();
+        a.write_at(24, &[0, 0, 0, 20]).await.unwrap();
+        a.write_at(BLOCK as u64, &[9; BLOCK]).await.unwrap();
+        let old = a.view.txn(&a.hub.store).await.unwrap().unwrap();
+        a.refresh().await.unwrap();
+        a.write_at(43, &[2]).await.unwrap();
+        assert!(a.commit().await.unwrap());
+        let c = Volume::open(&client, "o", 1 << 20).await.unwrap();
+        let outcome = c.hub.accept(old, None, None).await;
+        assert!(matches!(outcome, Outcome::Conflict), "{outcome:?}");
+    });
+}

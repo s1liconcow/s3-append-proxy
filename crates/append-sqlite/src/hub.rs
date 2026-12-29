@@ -828,6 +828,58 @@ impl Hub {
         }
     }
 
+    /// For a transaction that began before this process read the database, such as one of
+    /// a client that found a coordinator only later. Returns the oldest position that is
+    /// known here and its number, if nothing between them changed what it has read.
+    async fn look_back(&self, txn: &Txn) -> Result<Option<(u64, u64)>> {
+        let oldest = self.tip().orders.front().copied();
+        let from = txn.base.seq;
+        let Some((seq, order)) = oldest.filter(|&(seq, _)| from < seq) else {
+            return Ok(None);
+        };
+        if txn.base.accepted.is_some() || seq - from > RING as u64 {
+            return Ok(None);
+        }
+        let (client, base) = (&self.store.client, &self.store.base);
+        let mut at = from - from % PAGE;
+        let mut first = None;
+        while at < seq {
+            let frames = next(client, base, at, 0).await?;
+            ensure!(!frames.is_empty(), "a part of the journal is missing");
+            at += frames.len() as u64;
+            for frame in frames {
+                let header = &frame.header;
+                if header.seq < from || header.seq >= seq || header.upkeep {
+                    continue;
+                }
+                let read = Blocks::from_runs(&header.runs);
+                let read = |block: u32| block > 0 && read.contains(block);
+                if header.deleted
+                    || txn.pages
+                    || txn.rest
+                    || txn.reads.iter().any(read)
+                    || txn.writes.keys().any(|&block| read(block))
+                {
+                    return Ok(None);
+                }
+                if header.runs.first().is_some_and(|run| run.0 == 0) {
+                    first = Some(frame);
+                }
+            }
+        }
+        if let Some(frame) = first {
+            // Its own first block still has everything else that it has read there.
+            let new = frame.blocks().and_then(|blocks| blocks.get(&0).cloned());
+            let (Some(mine), Some(new)) = (txn.writes.get(&0), new) else {
+                return Ok(None);
+            };
+            if compare(mine, &new).1 {
+                return Ok(None);
+            }
+        }
+        Ok(Some((seq, order)))
+    }
+
     /// Wait for a turn. Also tells whether nothing was accepted since `base`.
     pub async fn turn(self: &Arc<Self>, base: &Base) -> Option<(Turn, bool)> {
         if let Some(remote) = self.answering() {
@@ -970,6 +1022,7 @@ impl Hub {
             },
         };
         self.catch_up(&txn.base).await;
+        let older = self.look_back(&txn).await.unwrap_or_default();
         let result = loop {
             let missing = {
                 let mut tip = self.tip();
@@ -979,7 +1032,8 @@ impl Hub {
                 }
                 let first = tip.first.is_some() || tip.overlay.contains_key(&0);
                 if first {
-                    let base = tip.contained(&txn.base);
+                    let older = older.filter(|older| tip.orders.front() == Some(older));
+                    let base = tip.contained(&txn.base).or(older.map(|(_, order)| order));
                     let Some(base) = base.filter(|&base| !tip.conflicts(&txn, base)) else {
                         tip.heat();
                         return Outcome::Conflict;
