@@ -83,7 +83,7 @@ jobs:
       - run: cargo build --release --locked -p append-proxy -p append-sqlite
       - run: python3 scripts/install-verifier.py
       - name: Fault and crash writers, maintenance and branches
-        run: .tools/bin/verify-local run verify.sqlite.json --out .verify/sqlite --runs 12 --steps 12 --seconds 240 --timeout 30 --seed 17
+        run: .tools/bin/verify-local run verify.sqlite.json --out .verify/sqlite --runs 16 --steps 12 --seconds 400 --timeout 30 --seed 17
       - name: Catch a store that ignores append offsets
         run: |
           (.tools/bin/verify-local run verify.sqlite-mutant.json --out .verify/sqlite-mutant --runs 12 --steps 12 --seconds 120 --timeout 30 --seed 17 || true) | tee /dev/stderr | grep -q '"outcome":"FOUND"'

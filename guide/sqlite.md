@@ -78,13 +78,26 @@ export APPEND_ENDPOINT=https://ADDRESS
 export APPEND_BEARER_TOKEN=TOKEN
 ```
 
-Everyone sees each saved change right away. If two programs change the database at the same moment, the first one wins and the other gets a "database is locked" error with nothing saved. Run that change again and it goes through.
+Everyone sees each saved change right away. Programs that change different parts of the database at the same moment do not disturb each other. If they change the same part, the first one wins and the other can get a "database is locked" error with nothing saved. Run that change again and it goes through.
+
+## Many programs at once
+
+When several computers write to the same database, or hundreds of programs read it, start a coordinator next to the append service:
+
+```sh
+target/release/append-sqlite serve app.db --listen 0.0.0.0:8790 --url http://ADDRESS:8790
+```
+
+It needs `APPEND_ENDPOINT` and `APPEND_BEARER_TOKEN` too. `ADDRESS` is where your other computers reach this one. They send the token there without encryption, so use a private network and set `APPEND_ALLOW_HTTP=1` on them, or put it behind HTTPS.
+
+Your programs find the coordinator by themselves. It saves many changes in one go, which made 64 writers over 100 times faster in our test. If it stops, everyone carries on without it after a few seconds, and nothing that was saved is lost.
 
 ## Settings
 
 | Setting | What it does |
 | --- | --- |
 | `S3_APPEND_SQLITE_KEEP` | How far you can go back, such as `24h` or `7d` |
-| `S3_APPEND_SQLITE_CACHE` | Memory for recently read data, in MB. The normal size is 16 |
+| `S3_APPEND_SQLITE_CACHE` | Memory for recently read data of each database, in MB. The normal size is 64 |
+| `S3_APPEND_SQLITE_STALENESS` | Read faster by allowing data that is a little old, such as `500ms` |
 
 Engineers find every detail in the [technical reference](../crates/append-sqlite/README.md).

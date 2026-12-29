@@ -1,20 +1,26 @@
 use crate::{
-    branch, create, delete, info, journal::BLOCK, maintain, register, upkeep::exists,
-    volume::Volume, AppendClient, At, Conflict, Gone, Options,
+    branch, create, delete,
+    hub::{Hub, Outcome},
+    info,
+    journal::BLOCK,
+    maintain, register,
+    upkeep::exists,
+    view::View,
+    AppendClient, At, Coordinator, Gone, Options,
 };
 use append_proxy::{router_with_retirement, AppendService, Config};
 use object_store::memory::InMemory;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use std::{
-    collections::BTreeMap,
-    ffi::CStr,
+    collections::{BTreeMap, HashMap},
+    ffi::{CStr, CString},
     future::IntoFuture,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::runtime::Runtime;
 
@@ -40,6 +46,63 @@ impl Random {
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         (self.0 >> 33) as usize % n
+    }
+}
+
+/// One connection, without SQLite.
+struct Volume {
+    hub: Arc<Hub>,
+    view: View,
+}
+
+impl Volume {
+    async fn open(client: &AppendClient, name: &str, cache: usize) -> anyhow::Result<Self> {
+        let options = Options {
+            cache,
+            keep: None,
+            ..Options::default()
+        };
+        let hub = Hub::open(client, name, &options).await?;
+        let view = View::new(hub.snapshot());
+        Ok(Self { hub, view })
+    }
+
+    fn size(&self) -> u64 {
+        self.view.size()
+    }
+
+    async fn set_size(&mut self, size: u64) -> anyhow::Result<()> {
+        self.view.set_size(&self.hub.store, size).await
+    }
+
+    async fn read_at(&mut self, offset: u64, output: &mut [u8]) -> anyhow::Result<()> {
+        self.view.note(offset, output.len());
+        self.view.read_at(&self.hub.store, offset, output).await
+    }
+
+    async fn write_at(&mut self, offset: u64, bytes: &[u8]) -> anyhow::Result<()> {
+        self.view.write_at(&self.hub.store, offset, bytes).await
+    }
+
+    async fn refresh(&mut self) -> anyhow::Result<()> {
+        self.hub.sync(Instant::now()).await?;
+        self.view.reads.clear();
+        self.view.reset(self.hub.snapshot());
+        Ok(())
+    }
+
+    /// Returns whether it was stored. Then moves to the latest state.
+    async fn commit(&mut self) -> anyhow::Result<bool> {
+        let Some(txn) = self.view.txn(&self.hub.store).await? else {
+            return Ok(true);
+        };
+        let stored = match self.hub.commit(txn, None).await {
+            Outcome::Stored { .. } => true,
+            Outcome::Conflict => false,
+            other => anyhow::bail!("{other:?}"),
+        };
+        self.refresh().await?;
+        Ok(stored)
     }
 }
 
@@ -85,10 +148,12 @@ async fn family(client: &AppendClient, seed: u64, steps: usize) {
                 now.resize(size, 0);
             }
             53..80 => {
-                volume.commit().await.unwrap();
+                assert!(volume.commit().await.unwrap());
                 model.committed.clone_from(&now);
                 if random.below(10) == 0 {
-                    model.history.push((volume.state.seq, now.clone()));
+                    model
+                        .history
+                        .push((volume.view.snapshot.state.seq, now.clone()));
                 }
             }
             80..83 => {
@@ -190,10 +255,14 @@ async fn family(client: &AppendClient, seed: u64, steps: usize) {
 
 #[test]
 fn volumes_match_a_model() {
-    for seed in 1..4 {
-        let (runtime, client) = service(true);
-        runtime.block_on(family(&client, seed, 3000));
-    }
+    thread::scope(|scope| {
+        for seed in 1..4 {
+            scope.spawn(move || {
+                let (runtime, client) = service(true);
+                runtime.block_on(family(&client, seed, 3000));
+            });
+        }
+    });
 }
 
 #[test]
@@ -237,10 +306,8 @@ fn maintenance_does_not_disturb_writers_or_branches() {
                         .await
                         .unwrap();
                 }
-                volume
-                    .commit()
-                    .await
-                    .expect("maintenance must not refuse a commit");
+                let stored = volume.commit().await.unwrap();
+                assert!(stored, "maintenance must not refuse a commit");
             }
         });
         done.store(true, Ordering::SeqCst);
@@ -494,7 +561,7 @@ fn a_service_without_removal_still_works() {
                 .write_at(u64::from(i) * 5000, &[i; 5000])
                 .await
                 .unwrap();
-            volume.commit().await.unwrap();
+            assert!(volume.commit().await.unwrap());
         }
         let expected = contents(&mut volume).await;
         for _ in 0..2 {
@@ -522,16 +589,391 @@ fn only_one_of_two_overlapping_commits_succeeds() {
         for (i, volume) in volumes.iter_mut().enumerate() {
             volume.write_at(0, &[i as u8 + 1; 300_000]).await.unwrap();
         }
-        volumes[1].commit().await.unwrap();
-        let error = volumes[0].commit().await.unwrap_err();
-        assert!(error.is::<Conflict>());
-        volumes[0].refresh().await.unwrap();
+        assert!(volumes[1].commit().await.unwrap());
+        assert!(!volumes[0].commit().await.unwrap());
         assert!(contents(&mut volumes[0]).await == [2; 300_000]);
         delete(&client, "v").await.unwrap();
         assert!(volumes[0].refresh().await.is_err());
         volumes[1].write_at(0, &[5; BLOCK]).await.unwrap();
-        assert!(volumes[1].commit().await.is_err());
+        assert!(!volumes[1].commit().await.unwrap_or(false));
         assert!(Volume::open(&client, "v", 0).await.is_err());
         assert!(exists(&client, "v").await.unwrap());
     });
+}
+
+/// Make a VFS with its own state, as another process would have.
+fn process(runtime: &Runtime, client: &AppendClient, name: &str, options: &Options) {
+    let name = CString::new(name).unwrap();
+    let handle = runtime.handle().clone();
+    register(&name, handle, client.clone(), options.clone()).unwrap();
+}
+
+fn number(db: &Connection, query: &str) -> i64 {
+    db.query_row(query, [], |row| row.get(0)).unwrap()
+}
+
+fn busy(error: &rusqlite::Error) -> bool {
+    error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+}
+
+/// Run a transaction until it gets through. Returns how often it was refused.
+fn persist<T>(
+    db: &mut Connection,
+    work: impl Fn(&rusqlite::Transaction) -> rusqlite::Result<T>,
+) -> (T, u64) {
+    let mut refused = 0;
+    loop {
+        let result = db.transaction().and_then(|tx| {
+            let result = work(&tx)?;
+            tx.commit()?;
+            Ok(result)
+        });
+        match result {
+            Ok(result) => return (result, refused),
+            Err(error) if busy(&error) => refused += 1,
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
+struct Leader {
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    stop: tokio::sync::oneshot::Sender<()>,
+}
+
+/// Coordinate a database from a runtime of its own, which can be stopped like a process.
+fn lead(client: &AppendClient, name: &'static str, lease: u64) -> (Runtime, Leader) {
+    let runtime = Runtime::new().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0");
+    let listener = runtime.block_on(listener).unwrap();
+    let coordinator = Coordinator {
+        url: format!("http://{}", listener.local_addr().unwrap()),
+        lease: Duration::from_millis(lease),
+        token: None,
+        options: Options::default(),
+    };
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let own = client.at(client.endpoint().clone(), true).unwrap();
+    let task = runtime.spawn(async move {
+        let names = [name.to_owned()];
+        let stopped = async { drop(stopped.await) };
+        coordinator.run(own, &names, listener, stopped).await
+    });
+    let url = |runtime: &Runtime| runtime.block_on(info(client, name)).unwrap().coordinator;
+    let started = Instant::now();
+    while url(&runtime).is_none() {
+        assert!(!task.is_finished() && started.elapsed() < Duration::from_secs(20));
+        thread::sleep(Duration::from_millis(10));
+    }
+    (runtime, Leader { task, stop })
+}
+
+/// Random transactions that read and change rows in pages of their own. Each row names
+/// the transaction that wrote it last, which gives the order in which they must have run.
+fn check_history(vfs: &[&str], name: &str, workers: u64, rounds: u64, during: impl FnOnce()) {
+    const ROWS: usize = 24;
+    let db = connect(vfs[0], name).unwrap();
+    db.execute_batch("CREATE TABLE r(id INTEGER PRIMARY KEY, txn INTEGER, pad BLOB)")
+        .unwrap();
+    for id in 0..ROWS as i64 {
+        db.execute("INSERT INTO r VALUES (?1, 0, zeroblob(3000))", [id])
+            .unwrap();
+    }
+    // What each transaction read, by its number, and which of these rows it wrote.
+    type Record = (i64, Vec<(i64, i64)>, Vec<i64>);
+    let run = |worker: u64| -> Vec<Record> {
+        let mut db = connect(vfs[worker as usize % vfs.len()], name).unwrap();
+        let mut random = Random(worker + 77);
+        let mut done = Vec::new();
+        for round in 0..rounds {
+            let txn = (worker * 1_000_000 + round + 1) as i64;
+            let rows: Vec<i64> = (0..1 + random.below(3))
+                .map(|_| random.below(ROWS) as i64)
+                .collect();
+            let count = random.below(rows.len() + 1);
+            let work = |tx: &rusqlite::Transaction| {
+                let mut seen = Vec::new();
+                for &id in &rows {
+                    let get = "SELECT txn FROM r WHERE id = ?1";
+                    seen.push((id, tx.query_row(get, [id], |row| row.get(0))?));
+                }
+                for id in &rows[..count] {
+                    tx.execute("UPDATE r SET txn = ?2 WHERE id = ?1", [*id, txn])?;
+                }
+                Ok(seen)
+            };
+            let (seen, _) = persist(&mut db, work);
+            done.push((txn, seen, rows[..count].to_vec()));
+        }
+        done
+    };
+    let done: Vec<Record> = thread::scope(|scope| {
+        let run = &run;
+        let workers: Vec<_> = (0..workers).map(|i| scope.spawn(move || run(i))).collect();
+        during();
+        let done = workers.into_iter().map(|worker| worker.join().unwrap());
+        done.flatten().collect()
+    });
+    // The writer that replaced each version. There must be only one.
+    let mut next = HashMap::new();
+    for (txn, seen, wrote) in &done {
+        for (row, version) in seen.iter().filter(|(row, _)| wrote.contains(row)) {
+            let old = next.insert((*row, *version), *txn);
+            assert!(old.is_none_or(|old| old == *txn), "a change was lost");
+        }
+    }
+    let mut last = 0;
+    for id in 0..ROWS as i64 {
+        let mut version = 0;
+        while let Some(&txn) = next.get(&(id, version)) {
+            (version, last) = (txn, last + 1);
+        }
+        let stored = number(&db, &format!("SELECT txn FROM r WHERE id = {id}"));
+        assert_eq!(
+            stored, version,
+            "row {id} does not end with its last change"
+        );
+    }
+    assert_eq!(
+        last,
+        next.len(),
+        "a change was made to a version that never was"
+    );
+    // Whoever read a version ran after its writer and before the next writer.
+    let mut after: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut waits: HashMap<i64, usize> = done.iter().map(|(txn, ..)| (*txn, 0)).collect();
+    for (txn, seen, _) in &done {
+        for &(row, version) in seen {
+            let mut edge = |from: i64, to: i64| {
+                if from != to && from != 0 {
+                    after.entry(from).or_default().push(to);
+                    *waits.get_mut(&to).unwrap() += 1;
+                }
+            };
+            edge(version, *txn);
+            if let Some(&later) = next.get(&(row, version)) {
+                edge(*txn, later);
+            }
+        }
+    }
+    let ready = waits.iter().filter(|(_, n)| **n == 0);
+    let mut ready: Vec<i64> = ready.map(|(txn, _)| *txn).collect();
+    let mut ordered = 0;
+    while let Some(txn) = ready.pop() {
+        ordered += 1;
+        for later in after.remove(&txn).unwrap_or_default() {
+            let left = waits.get_mut(&later).unwrap();
+            *left -= 1;
+            if *left == 0 {
+                ready.push(later);
+            }
+        }
+    }
+    assert_eq!(ordered, done.len(), "no order explains what was read");
+    let check: String = db
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(check, "ok");
+}
+
+#[test]
+fn histories_have_an_order() {
+    let (runtime, client) = service(true);
+    for vfs in ["order-a", "order-b"] {
+        process(&runtime, &client, vfs, &Options::default());
+    }
+    check_history(&["order-a"], "one", 8, 60, || {});
+    check_history(&["order-a", "order-b"], "two", 6, 40, || {});
+}
+
+#[test]
+fn histories_have_an_order_when_the_coordinator_dies() {
+    let (runtime, client) = service(true);
+    let vfs = ["dies-a", "dies-b", "dies-c"];
+    for vfs in vfs {
+        process(&runtime, &client, vfs, &Options::default());
+    }
+    runtime.block_on(create(&client, "d")).unwrap();
+    let (leader, running) = lead(&client, "d", 1000);
+    check_history(&vfs, "d", 9, 150, || {
+        thread::sleep(Duration::from_millis(700));
+        // Like a crash: the lease stays, and connections break in the middle.
+        leader.shutdown_background();
+        thread::sleep(Duration::from_millis(1500));
+        let (leader, running) = lead(&client, "d", 1000);
+        thread::sleep(Duration::from_millis(500));
+        running.stop.send(()).unwrap();
+        leader.block_on(running.task).unwrap().unwrap();
+    });
+    drop(running.stop);
+    let info = runtime.block_on(info(&client, "d")).unwrap();
+    assert_eq!(info.coordinator, None);
+}
+
+#[test]
+fn a_dead_coordinator_loses_and_repeats_nothing() {
+    let (runtime, client) = service(true);
+    let vfs = ["count-a", "count-b"];
+    for vfs in vfs {
+        process(&runtime, &client, vfs, &Options::default());
+    }
+    let db = connect(vfs[0], "c").unwrap();
+    db.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, worker, round)")
+        .unwrap();
+    let (leader, _running) = lead(&client, "c", 1000);
+    thread::scope(|scope| {
+        let workers: Vec<_> = (0..6)
+            .map(|worker| {
+                scope.spawn(move || {
+                    let mut db = connect(vfs[worker % 2], "c").unwrap();
+                    for round in 0..150 {
+                        persist(&mut db, |tx| {
+                            tx.execute(
+                                "INSERT INTO t(worker, round) VALUES (?1, ?2)",
+                                [worker, round],
+                            )
+                        });
+                    }
+                })
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(400));
+        leader.shutdown_background();
+        workers
+            .into_iter()
+            .for_each(|worker| worker.join().unwrap());
+    });
+    assert_eq!(number(&db, "SELECT count(*) FROM t"), 900);
+    let distinct = "SELECT count(*) FROM (SELECT DISTINCT worker, round FROM t)";
+    assert_eq!(number(&db, distinct), 900);
+}
+
+#[test]
+fn writers_of_different_pages_never_wait() {
+    let (runtime, client) = service(true);
+    for vfs in ["wide-a", "wide-b"] {
+        process(&runtime, &client, vfs, &Options::default());
+    }
+    let db = connect("wide-a", "w").unwrap();
+    db.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER, pad BLOB)")
+        .unwrap();
+    for id in 0..8 {
+        db.execute("INSERT INTO t VALUES (?1, 0, zeroblob(3500))", [id])
+            .unwrap();
+    }
+    thread::scope(|scope| {
+        for id in 0..8 {
+            scope.spawn(move || {
+                let mut db = connect(["wide-a", "wide-b"][id % 2], "w").unwrap();
+                for _ in 0..50 {
+                    let change = "UPDATE t SET n = n + 1 WHERE id = ?1";
+                    let ((), refused) = persist(&mut db, |tx| tx.execute(change, [id]).map(drop));
+                    assert_eq!(refused, 0);
+                }
+            });
+        }
+    });
+    assert_eq!(number(&db, "SELECT min(n) * 1000 + max(n) FROM t"), 50_050);
+    // Both processes and all threads together needed fewer commits than transactions.
+    let commits = runtime.block_on(info(&client, "w")).unwrap().position;
+    assert!(commits < 400, "{commits} commits");
+}
+
+#[test]
+fn a_change_of_the_schema_refuses_older_writers() {
+    let (_runtime, _client) = database(c"schema", Options::default());
+    let mut db = connect("schema", "s").unwrap();
+    db.execute_batch("CREATE TABLE a(x); CREATE TABLE b(x); INSERT INTO a VALUES (1)")
+        .unwrap();
+    let other = connect("schema", "s").unwrap();
+    let tx = db.transaction().unwrap();
+    tx.execute("UPDATE a SET x = 2", []).unwrap();
+    other.execute_batch("CREATE INDEX i ON a(x)").unwrap();
+    assert!(busy(&tx.commit().unwrap_err()));
+    db.execute("UPDATE a SET x = 3", []).unwrap();
+    let find = "SELECT x FROM a INDEXED BY i WHERE x > 0";
+    assert_eq!(number(&db, find), 3);
+}
+
+/// Two transactions that each read what the other changes cannot both be right.
+#[test]
+fn write_skew_is_refused() {
+    let (_runtime, _client) = database(c"skew", Options::default());
+    let mut one = connect("skew", "s").unwrap();
+    let mut two = connect("skew", "s").unwrap();
+    one.execute_batch(
+        "CREATE TABLE a(n); CREATE TABLE b(n); INSERT INTO a VALUES (1); INSERT INTO b VALUES (1)",
+    )
+    .unwrap();
+    // SQLite has all pages in memory, and does not read them again.
+    let both = "SELECT (SELECT n FROM a) + (SELECT n FROM b)";
+    assert_eq!((number(&one, both), number(&two, both)), (2, 2));
+    let (first, second) = (one.transaction().unwrap(), two.transaction().unwrap());
+    assert_eq!((number(&first, both), number(&second, both)), (2, 2));
+    first.execute("UPDATE a SET n = 0", []).unwrap();
+    second.execute("UPDATE b SET n = 0", []).unwrap();
+    first.commit().unwrap();
+    assert!(busy(&second.commit().unwrap_err()));
+    assert_eq!(number(&two, both), 1);
+}
+
+/// A statement that is still being read keeps its state across a commit of its connection.
+#[test]
+fn a_commit_during_a_query_keeps_its_state() {
+    let (_runtime, _client) = database(c"open", Options::default());
+    let db = connect("open", "o").unwrap();
+    let other = connect("open", "o").unwrap();
+    db.execute_batch(
+        "CREATE TABLE a(id INTEGER PRIMARY KEY, n, pad); CREATE TABLE b(n);
+         WITH RECURSIVE i(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM i WHERE i < 50)
+         INSERT INTO a SELECT i, 0, zeroblob(3000) FROM i",
+    )
+    .unwrap();
+    let mut query = db.prepare("SELECT n FROM a ORDER BY id").unwrap();
+    let mut rows = query.query([]).unwrap();
+    rows.next().unwrap().unwrap();
+    other.execute("UPDATE a SET n = 1", []).unwrap();
+    db.execute("INSERT INTO b VALUES (1)", []).unwrap();
+    // What it goes on to read is older than its own commit now.
+    let again = db.execute("INSERT INTO b VALUES (2)", []);
+    while let Some(row) = rows.next().unwrap() {
+        assert_eq!(row.get::<_, i64>(0).unwrap(), 0);
+    }
+    drop(rows);
+    let expected = 1 + i64::from(again.is_ok());
+    assert_eq!(number(&other, "SELECT count(*) FROM b"), expected);
+    assert_eq!(number(&db, "SELECT sum(n) FROM a"), 50);
+}
+
+#[test]
+fn stale_reads_end_where_asked() {
+    let (runtime, client) = service(true);
+    process(&runtime, &client, "fresh", &Options::default());
+    let options = Options {
+        staleness: Duration::from_secs(3600),
+        ..Options::default()
+    };
+    process(&runtime, &client, "stale", &options);
+    let writer = connect("fresh", "s").unwrap();
+    writer.execute_batch("CREATE TABLE t(x)").unwrap();
+    let reader = connect("stale", "s").unwrap();
+    let count = "SELECT count(*) FROM t";
+    assert_eq!(number(&reader, count), 0);
+    writer.execute("INSERT INTO t VALUES (1)", []).unwrap();
+    assert_eq!(number(&reader, count), 0);
+    let token = |db: &Connection| -> String {
+        db.query_row("PRAGMA s3append_hlc", [], |row| row.get(0))
+            .unwrap()
+    };
+    let stamp = token(&writer);
+    assert!(token(&reader) < stamp);
+    let after = format!("PRAGMA s3append_after = '{stamp}'");
+    reader.execute_batch(&after).unwrap();
+    assert_eq!(number(&reader, count), 1);
+    // A writer that began with an old state is refused, and then sees the new one.
+    writer.execute("INSERT INTO t VALUES (2)", []).unwrap();
+    assert!(reader.execute("INSERT INTO t VALUES (3)", []).is_err());
+    assert_eq!(number(&reader, count), 2);
+    reader.execute("INSERT INTO t VALUES (3)", []).unwrap();
+    assert_eq!(number(&writer, count), 3);
 }

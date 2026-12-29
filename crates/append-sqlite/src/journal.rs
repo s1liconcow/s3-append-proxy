@@ -4,8 +4,12 @@
 //! header, and the changed blocks, unless they are in data objects of their own. A
 //! journal object holds a fixed number of commits. A checkpoint is a copy of the state
 //! after some commit, so that nobody has to read the journal from its beginning.
+use crate::{
+    hlc::{self, Timestamp},
+    map::{Map, Place},
+};
 use anyhow::{bail, ensure, Context, Result};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::{stream, StreamExt, TryStreamExt};
 use s3_proxy_client::append::{AppendClient, Error};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -14,7 +18,11 @@ use std::{
     fmt,
     future::Future,
     ops::Range,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
 };
 
 pub const BLOCK: usize = 4096;
@@ -65,12 +73,26 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
 }
 
+/// Names the coordinator of a database, through which all changes of the contents go for
+/// this long after each time that this was stored.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Lease {
+    pub url: String,
+    /// Differs each time that a coordinator takes over.
+    pub term: String,
+    /// Zero ends the lease.
+    pub ms: u64,
+}
+
 /// Precedes the blocks of a commit in the journal.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Header {
     pub seq: u64,
+    /// The two parts of a hybrid logical timestamp. It grows from commit to commit.
     pub time_ms: u64,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub tick: u16,
     pub size: u64,
     /// First block and number of blocks, in the order of the payload.
     #[serde(default, skip_serializing_if = "is_default")]
@@ -78,6 +100,11 @@ pub struct Header {
     /// Key prefix of the data objects. Without it, the blocks follow in the journal.
     #[serde(default, skip_serializing_if = "is_default")]
     pub data: Option<String>,
+    /// The transactions in this commit.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub lease: Option<Lease>,
     /// Maintenance, which leaves the contents of the volume as they were.
     #[serde(default, skip_serializing_if = "is_default")]
     pub upkeep: bool,
@@ -94,15 +121,17 @@ pub struct Header {
     pub deleted: bool,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub struct Place {
-    pub object: u32,
-    pub offset: u32,
+/// Distinguishes objects in this process, also after they were renumbered.
+fn identity() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Object {
-    pub key: String,
+    #[serde(skip, default = "identity")]
+    pub id: u64,
+    pub key: Arc<str>,
     pub length: u32,
     /// The last commit that added to it.
     pub born: u64,
@@ -120,9 +149,15 @@ pub struct State {
     pub deleted: bool,
     /// Every object that may still exist, whether in use or not.
     pub objects: Vec<Object>,
-    pub map: BTreeMap<u32, Place>,
+    pub map: Map,
     /// The position of the checkpoint that this state was read from.
     pub checkpoint: u64,
+    /// The position after the last commit that changed the contents.
+    pub changed: u64,
+    /// The timestamp of the last commit.
+    pub hlc: Timestamp,
+    /// The coordinator, and when it last said so.
+    pub lease: Option<(Lease, Timestamp)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -133,6 +168,10 @@ struct Saved {
     collected: u64,
     deleted: bool,
     objects: Vec<Object>,
+    #[serde(default)]
+    hlc: Timestamp,
+    #[serde(default)]
+    lease: Option<(Lease, Timestamp)>,
 }
 
 /// An entry in the list of a volume's checkpoints.
@@ -168,16 +207,17 @@ impl State {
     /// Apply a commit whose frame has this length, with its blocks at `payload`.
     pub fn apply(&mut self, base: &str, header: &Header, payload: usize, frame: usize) {
         if header.size < self.size {
-            self.map.split_off(&blocks(header.size));
+            self.map.truncate(blocks(header.size));
         }
         self.size = header.size;
         let end = self.offset + frame as u64;
         let key = page(base, self.seq);
         // Commits of one object need not follow each other in the list.
-        let current = self.objects.iter().rposition(|o| o.key == key);
+        let current = self.objects.iter().rposition(|o| *o.key == key);
         let current = current.filter(|_| self.offset > 0).unwrap_or_else(|| {
             self.objects.push(Object {
-                key,
+                id: identity(),
+                key: key.into(),
                 length: 0,
                 born: 0,
             });
@@ -192,7 +232,8 @@ impl State {
                 let key = format!("{data}-{}", at / PART);
                 let length = PART.min(total - at) as u32;
                 self.objects.push(Object {
-                    key,
+                    id: identity(),
+                    key: key.into(),
                     length,
                     born: self.seq,
                 });
@@ -221,6 +262,14 @@ impl State {
             });
         }
         self.seq += 1;
+        if !header.upkeep {
+            self.changed = self.seq;
+        }
+        // Versions without the logical part wrote what their clock said.
+        self.hlc = self.hlc.max(Timestamp::new(header.time_ms, header.tick));
+        if let Some(lease) = &header.lease {
+            self.lease = (lease.ms > 0).then(|| (lease.clone(), self.hlc));
+        }
         self.offset = if self.seq.is_multiple_of(PAGE) {
             0
         } else {
@@ -230,7 +279,7 @@ impl State {
 
     /// The objects that hold current blocks.
     pub fn used(&self) -> HashSet<u32> {
-        self.map.values().map(|place| place.object).collect()
+        self.map.iter().map(|(_, place)| place.object).collect()
     }
 
     /// Forget objects. Those that hold current blocks must stay.
@@ -244,9 +293,8 @@ impl State {
             }
         }
         self.objects = objects;
-        for place in self.map.values_mut() {
-            place.object = renumbered[place.object as usize];
-        }
+        self.map
+            .update(|place| place.object = renumbered[place.object as usize]);
     }
 }
 
@@ -260,11 +308,6 @@ pub fn base(name: &str) -> String {
 
 pub fn page(base: &str, seq: u64) -> String {
     format!("{base}/journal/{:016x}", seq / PAGE)
-}
-
-pub fn now() -> u64 {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    now.map_or(0, |now| now.as_millis() as u64)
 }
 
 pub fn unique() -> String {
@@ -392,43 +435,167 @@ pub async fn format(client: &AppendClient, base: &str) -> Result<Option<Format>>
     Ok(Some(format))
 }
 
+/// One commit as it is stored.
+#[derive(Clone, Debug)]
+pub struct Frame {
+    pub header: Header,
+    /// Where the blocks start in `bytes`, unless they are in data objects.
+    pub head: usize,
+    pub bytes: Bytes,
+}
+
+impl Frame {
+    /// The changed blocks, if they are stored in the journal.
+    pub fn blocks(&self) -> Option<BTreeMap<u32, Bytes>> {
+        let changed = self.header.runs.iter().flat_map(|&(at, n)| at..at + n);
+        // Do not keep all of what was read at once in memory for one block.
+        let blocks = self.bytes[self.head..].chunks(BLOCK);
+        let blocks = blocks.map(Bytes::copy_from_slice);
+        (self.header.data.is_none()).then(|| changed.zip(blocks).collect())
+    }
+}
+
+/// Split a part of the journal into its frames, of which the first is commit `seq`.
+pub fn parse(mut bytes: Bytes, mut seq: u64) -> Result<Vec<Frame>> {
+    let mut frames = Vec::new();
+    while !bytes.is_empty() {
+        let head = bytes.get(..8).context("short journal frame")?;
+        let head = u64::from_le_bytes(head.try_into()?) as usize;
+        let json = bytes.get(8..).and_then(|rest| rest.get(..head));
+        let header: Header = serde_json::from_slice(json.context("short journal header")?)?;
+        ensure!(header.seq == seq, "journal out of order");
+        let blocks = header.runs.iter().map(|r| r.1 as usize);
+        let inline = match header.data {
+            Some(_) => 0,
+            None => blocks.sum::<usize>() * BLOCK,
+        };
+        let head = 8 + head;
+        ensure!(head + inline <= bytes.len(), "short journal payload");
+        let bytes = bytes.split_to(head + inline);
+        frames.push(Frame {
+            header,
+            head,
+            bytes,
+        });
+        seq += 1;
+    }
+    Ok(frames)
+}
+
+/// Read the commits from this position on, up to the end of the journal object.
+pub async fn next(client: &AppendClient, base: &str, seq: u64, offset: u64) -> Result<Vec<Frame>> {
+    let key = page(base, seq);
+    let end = length(client, &key).await?.unwrap_or(0);
+    if end <= offset {
+        return Ok(Vec::new());
+    }
+    parse(get(client, &key, offset..end).await?, seq)
+}
+
 /// Read the commits after `state`. Returns whether any changed the contents.
 pub async fn replay(client: &AppendClient, base: &str, state: &mut State, at: At) -> Result<bool> {
-    let mut changed = false;
+    let changed = state.changed;
     loop {
-        let wanted = |seq| !matches!(at, At::Commit(end) if seq >= end);
-        if !wanted(state.seq) {
-            return Ok(changed);
+        if matches!(at, At::Commit(end) if state.seq >= end) {
+            break;
         }
-        let key = page(base, state.seq);
-        let end = length(client, &key).await?.unwrap_or(0);
-        if end <= state.offset {
-            return Ok(changed);
-        }
-        let bytes = get(client, &key, state.offset..end).await?;
-        let mut rest = bytes.as_ref();
-        while !rest.is_empty() && wanted(state.seq) {
-            let head = rest.get(..8).context("short journal frame")?;
-            let head = u64::from_le_bytes(head.try_into()?) as usize;
-            let json = rest.get(8..).and_then(|rest| rest.get(..head));
-            let header: Header = serde_json::from_slice(json.context("short journal header")?)?;
-            ensure!(header.seq == state.seq, "journal out of order");
-            if matches!(at, At::Time(end) if header.time_ms > end) {
-                return Ok(changed);
-            }
-            let inline = match header.data {
-                Some(_) => 0,
-                None => header.runs.iter().map(|r| r.1 as usize).sum::<usize>() * BLOCK,
+        let frames = next(client, base, state.seq, state.offset).await?;
+        for frame in &frames {
+            let header = &frame.header;
+            let late = match at {
+                At::Latest => false,
+                At::Commit(end) => state.seq >= end,
+                At::Time(end) => header.time_ms > end,
             };
-            let frame = 8 + head + inline;
-            rest = rest.get(frame..).context("short journal payload")?;
-            state.apply(base, &header, 8 + head, frame);
-            changed |= !header.upkeep;
+            if late {
+                return Ok(state.changed != changed);
+            }
+            state.apply(base, header, frame.head, frame.bytes.len());
         }
-        if !state.seq.is_multiple_of(PAGE) {
-            return Ok(changed);
+        if frames.is_empty() || !state.seq.is_multiple_of(PAGE) {
+            break;
         }
     }
+    hlc::observe(state.hlc);
+    Ok(state.changed != changed)
+}
+
+/// Store one commit at this position. A failure other than [`Conflict`] leaves open
+/// whether it was stored.
+pub async fn publish(
+    client: &AppendClient,
+    base: &str,
+    (seq, offset): (u64, u64),
+    header: Header,
+    contents: &BTreeMap<u32, Bytes>,
+    inline: usize,
+) -> Result<Frame> {
+    let id = unique();
+    let mut changed: Vec<(u32, u32)> = Vec::new();
+    for &block in contents.keys() {
+        match changed.last_mut() {
+            Some((first, n)) if *first + *n == block => *n += 1,
+            _ => changed.push((block, 1)),
+        }
+    }
+    let separate = contents.len() * BLOCK > inline;
+    let data = format!("{base}/data/{id}");
+    let time = hlc::next();
+    let header = Header {
+        seq,
+        time_ms: time.ms(),
+        tick: time.tick(),
+        runs: changed,
+        data: separate.then(|| data.clone()),
+        ..header
+    };
+    let mut frame = vec![0; 8];
+    serde_json::to_writer(&mut frame, &header)?;
+    let head = frame.len();
+    frame[..8].copy_from_slice(&(head as u64 - 8).to_le_bytes());
+    let blocks: Vec<&Bytes> = contents.values().collect();
+    let mut parts = Vec::new();
+    if separate {
+        for (i, part) in blocks.chunks(PART / BLOCK).enumerate() {
+            let mut bytes = BytesMut::with_capacity(PART);
+            part.iter().for_each(|block| bytes.extend_from_slice(block));
+            parts.push((format!("{data}-{i}"), bytes.freeze()));
+        }
+    } else {
+        blocks
+            .iter()
+            .for_each(|block| frame.extend_from_slice(block));
+    }
+    ensure!(
+        frame.len() <= FRAME,
+        "too many scattered pages in one transaction"
+    );
+    let uploads = parts.clone().into_iter().map(|(key, part)| {
+        let client = client.clone();
+        async move { put(&client, &key, "payload", part, Some(0)).await }
+    });
+    stream::iter(uploads)
+        .buffer_unordered(32)
+        .try_collect::<()>()
+        .await?;
+    let bytes = Bytes::from(frame);
+    let result = put(client, &page(base, seq), &id, bytes.clone(), Some(offset)).await;
+    if let Err(error) = result {
+        if error.is::<Conflict>() {
+            // No commit names these objects, so nobody else would ever remove them.
+            for (key, _) in &parts {
+                if !retire(client, key).await.unwrap_or(false) {
+                    break;
+                }
+            }
+        }
+        return Err(error);
+    }
+    Ok(Frame {
+        header,
+        head,
+        bytes,
+    })
 }
 
 pub async fn checkpoints(client: &AppendClient, base: &str) -> Result<Vec<Entry>> {
@@ -487,10 +654,11 @@ async fn restore(client: &AppendClient, entry: &Entry) -> Result<State> {
     let word = |c: &[u8]| u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
     let (rows, rest) = bytes[8 + head..].as_chunks::<12>();
     ensure!(rest.is_empty(), "short checkpoint");
-    let rows = rows.iter().map(|row| {
+    let mut map = Map::default();
+    for row in rows {
         let (object, offset) = (word(&row[4..8]), word(&row[8..]));
-        (word(&row[..4]), Place { object, offset })
-    });
+        map.insert(word(&row[..4]), Place { object, offset });
+    }
     Ok(State {
         seq: entry.seq,
         offset: saved.offset,
@@ -499,8 +667,11 @@ async fn restore(client: &AppendClient, entry: &Entry) -> Result<State> {
         collected: saved.collected,
         deleted: saved.deleted,
         objects: saved.objects,
-        map: rows.collect(),
+        map,
         checkpoint: entry.seq,
+        changed: entry.seq,
+        hlc: saved.hlc,
+        lease: saved.lease,
     })
 }
 
@@ -519,13 +690,15 @@ pub async fn upload(client: &AppendClient, base: &str, state: &State) -> Result<
         collected: state.collected,
         deleted: state.deleted,
         objects: state.objects.clone(),
+        hlc: state.hlc,
+        lease: state.lease.clone(),
     };
     let mut bytes = vec![0; 8];
     serde_json::to_writer(&mut bytes, &saved)?;
     let head = bytes.len() as u64 - 8;
     bytes[..8].copy_from_slice(&head.to_le_bytes());
-    for (block, place) in &state.map {
-        for word in [*block, place.object, place.offset] {
+    for (block, place) in state.map.iter() {
+        for word in [block, place.object, place.offset] {
             bytes.extend_from_slice(&word.to_le_bytes());
         }
     }
@@ -537,7 +710,7 @@ pub async fn upload(client: &AppendClient, base: &str, state: &State) -> Result<
     }
     Ok(Entry {
         seq: state.seq,
-        time_ms: now(),
+        time_ms: hlc::next().ms(),
         key,
     })
 }

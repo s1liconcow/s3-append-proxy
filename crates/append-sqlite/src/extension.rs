@@ -1,6 +1,6 @@
 //! The entry point for programs that load this library as a SQLite extension.
 use crate::{
-    vfs::{install, Find, Options, Register},
+    vfs::{install, Find, Options, Print, Register, Sqlite},
     AppendClient,
 };
 use anyhow::{ensure, Context, Result};
@@ -17,8 +17,6 @@ const MPRINTF: usize = 69;
 const VFS_FIND: usize = 141;
 const VFS_REGISTER: usize = 142;
 
-type Print = unsafe extern "C" fn(*const c_char, ...) -> *mut c_char;
-
 static RUNTIME: Mutex<Option<Runtime>> = Mutex::new(None);
 
 unsafe fn load(api: *const *const c_void) -> Result<()> {
@@ -28,14 +26,14 @@ unsafe fn load(api: *const *const c_void) -> Result<()> {
         return Ok(());
     }
     // SAFETY: SQLite passes its table of functions, and has had these since 3.5.
-    let (find, register) = unsafe {
+    let sqlite = unsafe {
         let (find, register) = (*api.add(VFS_FIND), *api.add(VFS_REGISTER));
         ensure!(!find.is_null() && !register.is_null(), "SQLite is too old");
-        let find = std::mem::transmute::<*const c_void, Find>(find);
-        (
-            find,
-            std::mem::transmute::<*const c_void, Register>(register),
-        )
+        Sqlite {
+            find: std::mem::transmute::<*const c_void, Find>(find),
+            register: std::mem::transmute::<*const c_void, Register>(register),
+            print: ptr::read(api.add(MPRINTF).cast::<Print>()),
+        }
     };
     let options = Options::from_env()?;
     let endpoint = std::env::var("APPEND_ENDPOINT");
@@ -53,17 +51,8 @@ unsafe fn load(api: *const *const c_void) -> Result<()> {
         .enable_all()
         .build()?;
     let handle = new.handle().clone();
-    // SAFETY: both come from the SQLite that will use the VFS.
-    unsafe {
-        install(
-            find,
-            register,
-            c"s3append",
-            handle,
-            client.build()?,
-            options,
-        )?
-    };
+    // SAFETY: all come from the SQLite that will use the VFS.
+    unsafe { install(sqlite, c"s3append", handle, client.build()?, options)? };
     *runtime = Some(new);
     Ok(())
 }
