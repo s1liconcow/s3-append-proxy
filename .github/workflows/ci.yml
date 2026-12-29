@@ -121,12 +121,15 @@ jobs:
           -- --mode mixed --time-limit 60 --skew
           -- --one-host --time-limit 60
           -- --staleness 5s --faults none --time-limit 20 --invalid
+      - name: Pack the histories, whose names have colons
+        if: always()
+        run: sudo tar -czf "$RUNNER_TEMP/jepsen.tgz" -C crates/append-sqlite/jepsen store
       - name: Retain verification evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: sqlite-jepsen-${{ github.sha }}
-          path: crates/append-sqlite/jepsen/store/
+          path: ${{ runner.temp }}/jepsen.tgz
           if-no-files-found: warn
           retention-days: 14
   redis:
