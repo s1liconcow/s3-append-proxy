@@ -21,6 +21,8 @@ const INLINE: usize = 256 * 1024;
 const CHUNK: usize = 1024 * 1024;
 /// Bounds how much one frame of a damaged part can ask a collector to retire.
 const MAX_TRACKED: u64 = 64 << 30;
+/// How long an append service may take to elect a leader.
+const ELECTION: Duration = Duration::from_secs(30);
 const HEADER: usize = 4 + 1 + 8 + 16 + 32;
 const MAGIC: &[u8; 4] = b"RJL1";
 const CLAIM: u8 = 0;
@@ -81,11 +83,18 @@ impl Journal {
                     .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
             "journal name must be 1 to 128 ASCII letters, digits, dots, underscores or dashes"
         );
+        // Several endpoints are the voters of one service, which elect a new
+        // leader when they lose theirs.
+        let election = if clients.len() > 1 {
+            ELECTION
+        } else {
+            Duration::ZERO
+        };
         Ok(Self {
             endpoints: Endpoints {
                 clients,
                 preferred: AtomicUsize::new(0),
-                election: Duration::ZERO,
+                election,
             },
             prefix: format!("{namespace}/{name}"),
             cursor: Cursor::default(),
@@ -96,7 +105,7 @@ impl Journal {
     /// Wait for a leader of the append service. A service in this process can be
     /// one of its voters, and giving up would take that voter from the others.
     pub fn wait_for_leader(mut self) -> Self {
-        self.endpoints.election = Duration::from_secs(30);
+        self.endpoints.election = ELECTION;
         self
     }
 
@@ -399,6 +408,8 @@ where
         clients.len().max(8)
     };
     let started = Instant::now();
+    // A dead voter refuses connections while the others elect a leader.
+    let mut leaderless = false;
     for attempt in 0.. {
         let index = (start + attempt) % clients.len();
         match request(&clients[index]).await {
@@ -414,7 +425,7 @@ where
                     Error::Timeout | Error::Transport(_) | Error::Response => true,
                     _ => false,
                 };
-                let leaderless = matches!(&error, Error::Status(status) if status.as_u16() == 503);
+                leaderless |= matches!(&error, Error::Status(status) if status.as_u16() == 503);
                 let last = attempt + 1 >= attempts
                     && !(leaderless && started.elapsed() < endpoints.election);
                 if !transient || last {

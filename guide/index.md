@@ -8,6 +8,8 @@ S3 Append Proxy is a small program that sits between your software and your clou
 
 **New here?** Read [how it works](how-it-works.md) in two minutes, then [get started](getting-started.md).
 
+**Is my data safe?** See [how we test it](tested.md).
+
 ## Choose what to run
 
 | You want to | Guide |

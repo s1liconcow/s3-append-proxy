@@ -4,6 +4,7 @@
     - {title: How it works, url: /guide/how-it-works.html}
     - {title: Get started, url: /guide/getting-started.html}
     - {title: Choose where data is saved, url: /guide/storage-modes.html}
+    - {title: How we test it, url: /guide/tested.html}
 - title: What you can run
   pages:
     - {title: Shared folder, url: /guide/filesystem.html}
