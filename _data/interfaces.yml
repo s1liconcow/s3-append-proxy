@@ -64,6 +64,7 @@
   points:
     - Use the SQL and the SQLite tools you already know.
     - No database server to run.
+    - Many programs can read and write at once.
     - Loads only the parts you read.
 - id: log
   name: Live event log

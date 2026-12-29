@@ -78,35 +78,124 @@ export APPEND_ENDPOINT=https://ADDRESS
 export APPEND_BEARER_TOKEN=TOKEN
 ```
 
-Everyone sees each saved change right away. Programs that change different parts of the database at the same moment do not disturb each other. If they change the same part, the first one wins and the other can get a "database is locked" error with nothing saved. Run that change again and it goes through.
+Everyone sees each saved change right away. Any number of programs can read while others write.
 
-## Many programs at once
+## Many programs writing at once
 
-Programs on one computer team up by themselves. When several of them write, one saves the changes of all in one go. If it closes, another takes over.
+Many programs can change one database at the same moment. A coordinator collects their changes and saves them together. There are three ways to run it, and you can switch at any time:
 
-Your computers can do the same with each other. Tell each one its own address, and use a private network:
+- **`in-process`** is on already, and the right choice for most. One of your programs coordinates. If it closes, another takes over.
+- **`standalone`** is for hundreds of programs on several computers. You start a separate coordinator.
+- **`none`** is for programs that rarely write at the same time. Each one saves its own changes.
+
+Your data is equally safe in all three. A coordinator only makes it faster.
+
+Choose the mode for a whole program:
+
+```sh
+export S3_APPEND_SQLITE_COORDINATION=standalone
+```
+
+Or for one database, when you open it:
+
+```python
+name = "file:app.db?vfs=s3append&coordination=none"
+db = sqlite3.connect(name, uri=True)
+```
+
+### Programs on one computer
+
+There is nothing to set up. They find each other.
+
+### Programs on several computers
+
+Tell each computer its own address, and use a private network:
 
 ```sh
 export S3_APPEND_SQLITE_HOST=10.0.0.5
 export APPEND_ALLOW_HTTP=1
 ```
 
-For hundreds of programs, start a separate coordinator next to the append service:
+### A separate coordinator
+
+Start it on a computer that all the others can reach. Create the database first:
 
 ```sh
-target/release/append-sqlite serve app.db --listen 0.0.0.0:8790 --url http://ADDRESS:8790
+export APPEND_ENDPOINT=https://ADDRESS
+export APPEND_BEARER_TOKEN=TOKEN
+target/release/append-sqlite serve app.db \
+  --listen 0.0.0.0:8790 --url http://10.0.0.5:8790
 ```
 
-It needs `APPEND_ENDPOINT` and `APPEND_BEARER_TOKEN` too. `ADDRESS` is where your other computers reach this one. They send the token there without encryption, so use a private network and set `APPEND_ALLOW_HTTP=1` on them, or put it behind HTTPS.
+`--url` is the address where the others reach it. To look after several databases, put their names one after the other. Set `APPEND_ALLOW_HTTP=1` on them and use a private network, or put the coordinator behind HTTPS and give its `https://` address.
 
-Your programs find the coordinator by themselves. It made 64 writers over 100 times faster in our test. If it stops, everyone carries on without it after a few seconds, and nothing that was saved is lost.
+Your programs find it by themselves. In our test with 64 writers, it saved over 100 times as many changes per second as before. If it stops, everyone carries on without it after a few seconds, and nothing that was saved is lost.
+
+## Write changes that always go through
+
+Two programs that change different parts of the database do not disturb each other. If they change the same part, the first one wins. The other gets a "database is locked" error with nothing saved, and runs its change again.
+
+This does it for you. Start with `BEGIN IMMEDIATE`, and try again when the database is locked:
+
+```python
+def change(db, work):
+    while True:
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            result = work(db)
+            db.execute("COMMIT")
+            return result
+        except sqlite3.OperationalError as error:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            if "locked" not in str(error):
+                raise
+
+def add_note(db):
+    db.execute("INSERT INTO notes VALUES ('one of many')")
+
+name = "file:app.db?vfs=s3append"
+db = sqlite3.connect(name, uri=True, timeout=10, isolation_level=None)
+change(db, add_note)
+```
+
+For the most speed, put several changes into one `change`, and keep unrelated data in separate databases.
+
+## Read faster
+
+Each read asks for the latest data. If a moment old is fine, such as for a dashboard, let your program answer from memory:
+
+```sh
+export S3_APPEND_SQLITE_STALENESS=500ms
+```
+
+A program always sees its own changes.
+
+## Keep it tidy
+
+Long-running programs clean up old data by themselves. If yours start, write and stop, run this once a day:
+
+```sh
+target/release/append-sqlite maintain app.db --keep 24h
+```
+
+To see the size of a database and when it last changed:
+
+```sh
+target/release/append-sqlite info app.db
+```
+
+## Update from an older version
+
+If you used this before December 29, 2026, update every program that opens the database at the same time. Older versions cannot open a database once a new one has written to it.
 
 ## Settings
 
 | Setting | What it does |
 | --- | --- |
-| `S3_APPEND_SQLITE_COORDINATION` | Who saves the changes of many programs together. `in-process` picks one of your programs and is the normal choice, `standalone` leaves it to the separate coordinator, and `none` lets every program save its own |
+| `S3_APPEND_SQLITE_COORDINATION` | `in-process`, `standalone` or `none`. See [Many programs writing at once](#many-programs-writing-at-once) |
 | `S3_APPEND_SQLITE_HOST` | The address of this computer, so that others can team up with it |
+| `APPEND_ALLOW_HTTP` | `1` allows connections without encryption, for private networks |
 | `S3_APPEND_SQLITE_KEEP` | How far you can go back, such as `24h` or `7d` |
 | `S3_APPEND_SQLITE_CACHE` | Memory for recently read data of each database, in MB. The normal size is 64 |
 | `S3_APPEND_SQLITE_STALENESS` | Read faster by allowing data that is a little old, such as `500ms` |
