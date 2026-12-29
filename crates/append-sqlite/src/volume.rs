@@ -45,7 +45,7 @@ impl Volume {
     pub async fn publish(&mut self, header: Header, contents: &BTreeMap<u32, Bytes>) -> Result<()> {
         let at = (self.state.seq, self.state.offset);
         let (client, base) = (&self.store.client, &self.store.base);
-        let frame = publish(client, base, at, header, contents, 0).await?;
+        let frame = publish(client, base, at, header, contents, 0, || ()).await?;
         let length = frame.bytes.len();
         self.state.apply(base, &frame.header, frame.head, length);
         self.store.insert(&self.state, contents);

@@ -2,7 +2,7 @@ use crate::{
     branch, create, delete,
     hub::{Hub, Outcome},
     info,
-    journal::BLOCK,
+    journal::{Lease, BLOCK},
     maintain, register,
     upkeep::exists,
     view::View,
@@ -22,7 +22,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tokio::runtime::Runtime;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    runtime::Runtime,
+};
 
 fn service(allow_retire: bool) -> (Runtime, AppendClient) {
     let runtime = Runtime::new().unwrap();
@@ -1230,4 +1233,156 @@ fn the_first_change_by_another_process_refuses_nothing() {
         b.hub.sync(Instant::now()).await.unwrap();
         assert!(b.commit().await.unwrap());
     });
+}
+
+#[test]
+fn a_coordinator_accepts_what_began_before_it_opened_the_database() {
+    let (runtime, client) = service(true);
+    runtime.block_on(async {
+        create(&client, "o").await.unwrap();
+        let mut a = Volume::open(&client, "o", 1 << 20).await.unwrap();
+        a.write_at(0, &[1; 5 * BLOCK]).await.unwrap();
+        assert!(a.commit().await.unwrap());
+        // Each reads one block and writes another, and counts up in the first.
+        let mut old = Vec::new();
+        for (read, write) in [(1, 2), (4, 2), (1, 3)] {
+            let mut volume = Volume::open(&client, "o", 1 << 20).await.unwrap();
+            let mut block = [0; BLOCK];
+            let at = |block: usize| (block * BLOCK) as u64;
+            volume.read_at(at(read), &mut block).await.unwrap();
+            volume.write_at(24, &[0, 0, 0, 9]).await.unwrap();
+            volume.write_at(at(write), &[7; BLOCK]).await.unwrap();
+            old.push(volume.view.txn(&volume.hub.store).await.unwrap().unwrap());
+        }
+        // One that reads what the first block says about the schema.
+        let mut schema = old[0].clone();
+        (schema.id, schema.rest) = ("schema".into(), true);
+        old.push(schema);
+        a.write_at(24, &[0, 0, 0, 8]).await.unwrap();
+        a.write_at(4 * BLOCK as u64, &[8; BLOCK]).await.unwrap();
+        assert!(a.commit().await.unwrap());
+        let b = Volume::open(&client, "o", 1 << 20).await.unwrap();
+        // The second has read what has changed since, and the third nothing that has.
+        for (txn, stored) in old.into_iter().zip([true, false, true, false]) {
+            let outcome = b.hub.accept(txn, None, None).await;
+            assert_eq!(
+                matches!(outcome, Outcome::Stored { .. }),
+                stored,
+                "{outcome:?}"
+            );
+        }
+        // The schema changes before another process opens the database.
+        a.refresh().await.unwrap();
+        a.write_at(24, &[0, 0, 0, 20]).await.unwrap();
+        a.write_at(BLOCK as u64, &[9; BLOCK]).await.unwrap();
+        let old = a.view.txn(&a.hub.store).await.unwrap().unwrap();
+        a.refresh().await.unwrap();
+        a.write_at(43, &[2]).await.unwrap();
+        assert!(a.commit().await.unwrap());
+        let c = Volume::open(&client, "o", 1 << 20).await.unwrap();
+        let outcome = c.hub.accept(old, None, None).await;
+        assert!(matches!(outcome, Outcome::Conflict), "{outcome:?}");
+    });
+}
+
+#[test]
+fn a_transaction_is_not_in_its_own_way_after_a_lease() {
+    let (runtime, client) = service(true);
+    runtime.block_on(async {
+        create(&client, "l").await.unwrap();
+        let mut a = Volume::open(&client, "l", 1 << 20).await.unwrap();
+        a.write_at(0, &[1; 2 * BLOCK]).await.unwrap();
+        assert!(a.commit().await.unwrap());
+        let b = Volume::open(&client, "l", 1 << 20).await.unwrap();
+        let lease = Lease {
+            url: "http://127.0.0.1:9".into(),
+            term: "elsewhere".into(),
+            ms: 300,
+            host: Some("another host".into()),
+            client: true,
+            doubt: 0,
+        };
+        assert!(b.hub.claim(lease).await.unwrap());
+        // The first process accepts this, learns of the lease only when it stores it, and
+        // accepts it again when the lease is over.
+        let mut block = [0; BLOCK];
+        a.read_at(BLOCK as u64, &mut block).await.unwrap();
+        a.write_at(BLOCK as u64, &[2; BLOCK]).await.unwrap();
+        assert!(a.commit().await.unwrap());
+    });
+}
+
+/// Another way to the service, on which all answers take a second while the flag is set.
+fn delayed(runtime: &Runtime, client: &AppendClient) -> (AppendClient, Arc<AtomicBool>) {
+    let slow = Arc::new(AtomicBool::new(false));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0");
+    let listener = runtime.block_on(listener).unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = client.endpoint().authority().unwrap().to_string();
+    let late = slow.clone();
+    runtime.spawn(async move {
+        while let Ok((mut from, _)) = listener.accept().await {
+            let mut to = tokio::net::TcpStream::connect(&service).await.unwrap();
+            let late = late.clone();
+            tokio::spawn(async move {
+                let ((mut a, mut b), (mut c, mut d)) = (from.split(), to.split());
+                let back = async {
+                    let mut bytes = vec![0; 1 << 16];
+                    while let Ok(n @ 1..) = c.read(&mut bytes).await {
+                        if late.load(Ordering::Relaxed) {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                        if b.write_all(&bytes[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                };
+                tokio::join!(tokio::io::copy(&mut a, &mut d), back)
+            });
+        }
+    });
+    let far = AppendClient::builder(format!("http://{address}").parse().unwrap());
+    (far.allow_http(true).build().unwrap(), slow)
+}
+
+#[test]
+fn nobody_misses_what_another_has_read_from_the_journal() {
+    let (runtime, client) = service(true);
+    let (far, slow) = delayed(&runtime, &client);
+    process(&runtime, &client, "seen-near", &Options::default());
+    let alone = Options {
+        coordination: Coordination::None,
+        ..Options::default()
+    };
+    process(&runtime, &client, "seen-alone", &alone);
+    let writer = connect("seen-near", "h").unwrap();
+    writer
+        .execute_batch("CREATE TABLE t(n); INSERT INTO t VALUES (0)")
+        .unwrap();
+    let (_leader, running) = lead(&far, "h", 5000);
+    let (near, alone) = (connect("seen-near", "h"), connect("seen-alone", "h"));
+    let (near, alone) = (near.unwrap(), alone.unwrap());
+    let read = |db: &Connection| number(db, "SELECT n FROM t");
+    assert_eq!((read(&near), read(&alone)), (0, 0));
+    // The coordinator stores a commit, and learns of it only later.
+    slow.store(true, Ordering::Relaxed);
+    thread::scope(|scope| {
+        scope.spawn(move || writer.execute("UPDATE t SET n = 1", []).unwrap());
+        while read(&alone) == 0 {}
+        assert_eq!(read(&near), 1);
+        slow.store(false, Ordering::Relaxed);
+    });
+    // The same when it ends its lease, and another process commits.
+    read(&near);
+    slow.store(true, Ordering::Relaxed);
+    drop(running.stop);
+    while runtime
+        .block_on(info(&client, "h"))
+        .unwrap()
+        .coordinator
+        .is_some()
+    {}
+    alone.execute("UPDATE t SET n = 2", []).unwrap();
+    assert_eq!(read(&near), 2);
+    slow.store(false, Ordering::Relaxed);
 }

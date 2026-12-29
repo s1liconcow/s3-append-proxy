@@ -219,6 +219,7 @@ async fn lead_with(
         ms: LEASE.as_millis() as u64,
         host: listen.is_none().then(|| host::here().to_owned()),
         client: true,
+        doubt: 0,
     };
     let database = Database::new(hub.clone());
     let databases = Arc::new(HashMap::from([(hub.name.clone(), database.clone())]));
@@ -260,6 +261,7 @@ async fn tend(name: &str, database: &Database, url: &str, ms: u64) {
                 ms,
                 host: local(url).then(|| host::here().to_owned()),
                 client: false,
+                doubt: 0,
             };
             match hub.claim(lease).await {
                 Ok(true) if hub.term() != had => println!("{name}: coordinating"),
@@ -336,7 +338,7 @@ async fn view(
 ) -> Reply {
     let database = led(&databases, &name, &asked.term)?;
     let hub = &database.hub;
-    hub.hold().await?;
+    hub.assure().await?;
     if hub.tip().state.seq < asked.after {
         // Someone else has committed, so this may not be the coordinator any more.
         hub.refresh().await.map_err(invalid)?;
