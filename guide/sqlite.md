@@ -78,7 +78,7 @@ export APPEND_ENDPOINT=https://ADDRESS
 export APPEND_BEARER_TOKEN=TOKEN
 ```
 
-Everyone sees each saved change right away. Any number of programs can read while others write.
+Any number of programs can read while others write.
 
 ## Many programs writing at once
 
@@ -86,9 +86,9 @@ Many programs can change one database at the same moment. A coordinator collects
 
 - **`in-process`** is on already, and the right choice for most. One of your programs coordinates. If it closes, another takes over.
 - **`standalone`** is for hundreds of programs on several computers. You start a separate coordinator.
-- **`none`** is for programs that rarely write at the same time. Each one saves its own changes.
+- **`none`** is for programs that rarely write at the same time. Each one saves its own changes. Choose it too if every read must include the newest change.
 
-Your data is equally safe in all three. A coordinator only makes it faster.
+Saved data is equally safe in all three. A coordinator makes it faster.
 
 Choose the mode for a whole program:
 
