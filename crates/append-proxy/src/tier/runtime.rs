@@ -555,6 +555,8 @@ impl Tier {
             etag,
             range,
             &self.config,
+            // The group also commits, and more reads at once would get in the way.
+            |_| self.config.prefetch,
             move |generation, entry| {
                 let key = key.clone();
                 let group = group.clone();
@@ -591,7 +593,7 @@ impl Tier {
                             } else {
                                 let mut cached = archived_snapshot.lock().await;
                                 if cached.as_ref().is_none_or(|(last, _)| *last < generation) {
-                                    let root = archive.head(&key).await?.root;
+                                    let root = Arc::unwrap_or_clone(archive.head(&key).await?.root);
                                     let last = root.generation;
                                     let entries = root.entries(&archive, selection, None).await?;
                                     *cached = Some((last, entries));

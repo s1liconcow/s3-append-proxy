@@ -135,10 +135,10 @@ impl Coordinator {
         let mut options = self.options;
         options.coordination = Coordination::Standalone;
         for name in names {
-            if !crate::exists(&client, name).await? {
+            crate::upkeep::check_name(name)?;
+            let Some(hub) = Hub::open(&client, name, &options).await? else {
                 bail!("there is no database {name}");
-            }
-            let hub = Hub::open(&client, name, &options).await?;
+            };
             databases.insert(name.clone(), Database::new(hub));
         }
         let databases: Databases = Arc::new(databases);

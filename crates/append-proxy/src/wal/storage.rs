@@ -2,9 +2,11 @@
 //! are immutable and belong to one candidate revision. This also
 //! lets the sweep distinguish abandoned PUTs from in-flight publications.
 use super::*;
+use hashlink::LinkedHashMap;
 use object_store::{GetOptions, PutMode, PutOptions, UpdateVersion};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::Mutex;
 
 pub(super) const MAX_BLOCK: usize = 64 << 20;
 const MAX_HEADER: usize = 16 << 20;
@@ -82,6 +84,35 @@ pub(super) fn encoded_len(rows: &[(Row, Bytes)]) -> Result<usize, ProxyError> {
 pub(super) struct Storage {
     pub service: Arc<AppendService>,
     pub prefix: String,
+    pub headers: Arc<Headers>,
+}
+
+/// Memory for the headers of recently used external blocks.
+const HEADERS: usize = 16 << 20;
+
+/// Another process can replace the tail or merge blocks, and then all are read again.
+#[derive(Default)]
+pub(super) struct Headers(Mutex<(usize, LinkedHashMap<String, Bytes>)>);
+
+impl Headers {
+    fn get(&self, block: &Block) -> Option<Bytes> {
+        self.0.lock().unwrap().1.to_back(&block.digest).cloned()
+    }
+
+    /// Takes the first part of a block. The copy lets go of the rest.
+    fn insert(&self, block: &Block, data: &[u8]) {
+        let header = Bytes::copy_from_slice(&data[..block.header_len as usize]);
+        let (size, headers) = &mut *self.0.lock().unwrap();
+        *size += header.len();
+        let old = headers.insert(block.digest.clone(), header);
+        *size -= old.map_or(0, |old| old.len());
+        while *size > HEADERS {
+            let Some((_, old)) = headers.pop_front() else {
+                break;
+            };
+            *size -= old.len();
+        }
+    }
 }
 
 impl Storage {
@@ -203,6 +234,7 @@ impl Storage {
             block.inline = Bytes::from(bytes);
             return Ok(block);
         }
+        self.headers.insert(&block, &bytes);
         self.service
             .put_immutable(&self.path(&block), Bytes::from(bytes))
             .await?;
@@ -210,6 +242,7 @@ impl Storage {
     }
     /// Write an inline block to the path that readers use once it is unloaded.
     pub async fn externalize(&self, block: &Block) -> Result<(), ProxyError> {
+        self.headers.insert(block, &block.inline);
         self.service
             .put_immutable(&self.path(block), block.inline.clone())
             .await
@@ -262,8 +295,15 @@ impl Storage {
         Ok(rows)
     }
     pub async fn header(&self, block: &Block) -> Result<Vec<Row>, ProxyError> {
+        if let Some(header) = self.headers.get(block) {
+            return Self::decode(block, &header);
+        }
         let header = self.range(block, 0..block.header_len).await?;
-        Self::decode(block, &header)
+        let rows = Self::decode(block, &header)?;
+        if block.inline.is_empty() {
+            self.headers.insert(block, &header);
+        }
+        Ok(rows)
     }
     pub async fn contents(&self, block: &Block) -> Result<Contents, ProxyError> {
         let data = self.range(block, 0..block.size).await?;

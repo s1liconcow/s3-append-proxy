@@ -575,6 +575,7 @@ impl World {
                     etag,
                     None,
                     &self.config,
+                    |_| self.config.prefetch,
                     move |index, entry| {
                         let local = local.get(&index).cloned();
                         let archive = archive.clone();

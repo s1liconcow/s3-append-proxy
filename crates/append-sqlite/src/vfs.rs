@@ -340,14 +340,21 @@ impl Context {
             return Ok(hub);
         }
         let client = &self.client;
-        if !upkeep::exists(client, name).await? {
-            ensure!(make, "there is no database {name}");
-            if let Err(error) = upkeep::create(client, name).await {
-                // Someone else can create it at the same moment.
-                ensure!(upkeep::exists(client, name).await?, error);
+        upkeep::check_name(name)?;
+        let hub = match Hub::open(client, name, options).await? {
+            Some(hub) => hub,
+            None => {
+                ensure!(make, "there is no database {name}");
+                let created = upkeep::create(client, name).await;
+                let hub = Hub::open(client, name, options).await?;
+                match (hub, created) {
+                    // Someone else can create it at the same moment.
+                    (Some(hub), _) => hub,
+                    (None, Err(error)) => return Err(error),
+                    (None, Ok(())) => bail!("there is no database {name}"),
+                }
             }
-        }
-        let hub = Hub::open(client, name, options).await?;
+        };
         *slot = Arc::downgrade(&hub);
         Ok(hub)
     }
@@ -401,7 +408,7 @@ impl Database {
                 Ok(state) => {
                     // SQLite reads the first page before anything tells what for.
                     let certain = match self.reveals(&state).await? {
-                        true => self.hub.settle(Some(&turn), &state.base).await,
+                        true => self.settle(Some(&turn), &state).await,
                         false => Ok(()),
                     };
                     snapshot = certain.is_ok().then_some(state);
@@ -488,13 +495,18 @@ impl Database {
         Ok(compare(&old, new).1)
     }
 
+    async fn settle(&self, turn: Option<&Turn>, snapshot: &Snapshot) -> Result<()> {
+        self.hub.settle(turn, &snapshot.base).await?;
+        self.hub.confirm(snapshot).await
+    }
+
     /// Wait until what a transaction has seen is stored. A writer need not do this,
     /// because it can only be stored after that. But nothing else may leave a transaction
     /// that could turn out never to have been.
     async fn ascertain(&mut self) -> c_int {
         if !self.certain {
-            let base = &self.view.snapshot.base;
-            if let Err(error) = self.hub.settle(self.turn.as_ref(), base).await {
+            let snapshot = &self.view.snapshot;
+            if let Err(error) = self.settle(self.turn.as_ref(), snapshot).await {
                 eprintln!("append-sqlite: {error:#}");
                 return ffi::SQLITE_BUSY_SNAPSHOT;
             }
@@ -692,6 +704,12 @@ unsafe extern "C" fn read(
             let result = database.view.read_at(&database.hub.store, offset, output);
             if let Err(error) = database.context.runtime.block_on(result) {
                 return code(Err(error), ffi::SQLITE_IOERR_READ);
+            }
+            let block = (offset / BLOCK as u64) as u32;
+            if let Some(blocks) = database.view.scan(block, database.hub.horizon()) {
+                let state = database.view.snapshot.state.clone();
+                let runtime = &database.context.runtime;
+                database.hub.prefetch(runtime, state, blocks);
             }
             if (offset, output.len()) == PROBE {
                 database.probe(output);

@@ -334,6 +334,7 @@ impl LocalService for Local {
             Ok(append::AppendReply {
                 receipt: reply.receipt,
                 replayed: reply.replayed,
+                refused: Vec::new(),
             })
         })
     }

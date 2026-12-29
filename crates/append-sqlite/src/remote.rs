@@ -321,12 +321,7 @@ impl Remote {
                         .values()
                         .for_each(|block| bytes.extend_from_slice(block));
                 }
-                let bytes = bytes.into();
-                let frame = Arc::new(Frame {
-                    header,
-                    head,
-                    bytes,
-                });
+                let frame = Arc::new(Frame::new(header, head, bytes.into()));
                 Outcome::Stored { frame, alone }
             }
         };

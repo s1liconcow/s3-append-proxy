@@ -9,7 +9,11 @@ use crate::{
     AppendClient, At, Coordination, Coordinator, Gone, Options,
 };
 use append_proxy::{router_with_retirement, AppendService, Config};
-use object_store::memory::InMemory;
+use object_store::{
+    memory::InMemory,
+    throttle::{ThrottleConfig, ThrottledStore},
+    ObjectStore,
+};
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -25,8 +29,22 @@ use std::{
 use tokio::runtime::Runtime;
 
 fn service(allow_retire: bool) -> (Runtime, AppendClient) {
+    service_on(Arc::new(InMemory::new()), allow_retire)
+}
+
+/// The requests of this one take as long as in a remote bucket.
+fn slow_service() -> (Runtime, AppendClient) {
+    let config = ThrottleConfig {
+        wait_get_per_call: Duration::from_millis(20),
+        wait_put_per_call: Duration::from_millis(40),
+        ..ThrottleConfig::default()
+    };
+    service_on(Arc::new(ThrottledStore::new(InMemory::new(), config)), true)
+}
+
+fn service_on(store: Arc<dyn ObjectStore>, allow_retire: bool) -> (Runtime, AppendClient) {
     let runtime = Runtime::new().unwrap();
-    let service = AppendService::new(Arc::new(InMemory::new()), Config::default()).unwrap();
+    let service = AppendService::new(store, Config::default()).unwrap();
     let app = router_with_retirement(Arc::new(service), None, 64, allow_retire);
     let listener = runtime
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
@@ -63,7 +81,7 @@ impl Volume {
             coordination: Coordination::Standalone,
             ..Options::default()
         };
-        let hub = Hub::open(client, name, &options).await?;
+        let hub = Hub::open(client, name, &options).await?.expect("it exists");
         let view = View::new(hub.snapshot());
         Ok(Self { hub, view })
     }
@@ -1229,4 +1247,60 @@ fn the_first_change_by_another_process_refuses_nothing() {
         b.hub.sync(Instant::now()).await.unwrap();
         assert!(b.commit().await.unwrap());
     });
+}
+
+#[test]
+fn histories_have_an_order_on_a_slow_store() {
+    let (runtime, client) = slow_service();
+    let vfs = ["slow-a", "slow-b"];
+    for vfs in vfs {
+        process(&runtime, &client, vfs, &Options::default());
+    }
+    check_history(&vfs, "h", 6, 12, || ());
+}
+
+#[test]
+fn a_slow_store_does_not_slow_down_scans_and_groups() {
+    let (runtime, client) = slow_service();
+    for vfs in ["fast-a", "fast-b"] {
+        process(&runtime, &client, vfs, &with(Coordination::None));
+    }
+    let db = connect("fast-a", "s").unwrap();
+    db.execute_batch(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, pad BLOB);
+         WITH RECURSIVE i(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM i WHERE i < 4000)
+         INSERT INTO t SELECT i, randomblob(3000) FROM i;",
+    )
+    .unwrap();
+    // 12 MB, which are about 90 chunks that would take 40 ms or more each.
+    let cold = connect("fast-b", "s").unwrap();
+    let started = Instant::now();
+    assert_eq!(number(&cold, "SELECT sum(length(pad)) FROM t"), 12_000_000);
+    assert!(
+        started.elapsed() < Duration::from_millis(2500),
+        "{:?}",
+        started.elapsed()
+    );
+    // Each commit takes 80 ms or more, and one for each change would take 13 s.
+    let started = Instant::now();
+    thread::scope(|scope| {
+        for id in 0..16 {
+            scope.spawn(move || {
+                let db = connect("fast-a", "s").unwrap();
+                db.busy_timeout(Duration::from_secs(20)).unwrap();
+                for _ in 0..10 {
+                    while let Err(error) =
+                        db.execute("UPDATE t SET pad = 'x' WHERE id = ?1", [id * 9 + 1])
+                    {
+                        assert!(busy(&error), "{error}");
+                    }
+                }
+            });
+        }
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
 }

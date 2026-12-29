@@ -7,8 +7,8 @@
 use crate::{
     hlc,
     journal::{
-        add, base, checkpoints, format, list, load, put, retire, save, unique, upload, At, Branch,
-        Conflict, Format, Gone, Header, State, BLOCK, PART,
+        add, base, checkpoints, find, format, list, load, put, replay, retire, save, unique,
+        upload, At, Branch, Conflict, Format, Gone, Header, State, BLOCK, PART,
     },
     volume::Volume,
 };
@@ -96,16 +96,12 @@ pub async fn branch(client: &AppendClient, from: &str, name: &str, at: At) -> Re
     check_name(from)?;
     check_name(name)?;
     let (parent, child) = (base(from), base(name));
-    ensure!(
-        format(client, &parent).await?.is_some(),
-        "there is no database {from}"
-    );
-    ensure!(
-        format(client, &child).await?.is_none(),
-        "{name} exists already"
-    );
     let started = hlc::next().ms();
-    let mut state = load(client, &parent, at).await?;
+    let (taken, state) = tokio::join!(format(client, &child), find(client, &parent, at));
+    ensure!(taken?.is_none(), "{name} exists already");
+    let Some(mut state) = state? else {
+        bail!("there is no database {from}");
+    };
     ensure!(!state.deleted, "this database was deleted");
     let seq = state.seq;
     let branches = format!("{parent}/branches");
@@ -115,17 +111,36 @@ pub async fn branch(client: &AppendClient, from: &str, name: &str, at: At) -> Re
         time_ms: started,
         cancelled,
     };
-    add(client, &branches, &entry(false)).await?;
-    let latest = load(client, &parent, At::Latest).await?;
-    if latest.floor > seq {
-        add(client, &branches, &entry(true)).await?;
-        bail!(Gone);
-    }
+    let mut latest = state.clone();
     let used = state.used();
     state.retain(|i, _| used.contains(&i));
     (state.offset, state.floor, state.collected) = (0, seq, seq);
     state.lease = None;
-    let start = upload(client, &child, &state).await?;
+    // The child is not there yet, so its first checkpoint can already be on the way.
+    let (listed, start) = tokio::join!(
+        async {
+            add(client, &branches, &entry(false)).await?;
+            let late = match replay(client, &parent, &mut latest, At::Latest).await {
+                // Maintenance has removed what follows.
+                Err(error) if error.is::<Gone>() => {
+                    latest = load(client, &parent, At::Latest).await?;
+                    latest.floor > seq
+                }
+                result => {
+                    result?;
+                    latest.floor > seq
+                }
+            };
+            if late {
+                add(client, &branches, &entry(true)).await?;
+                bail!(Gone);
+            }
+            Ok(())
+        },
+        upload(client, &child, &state)
+    );
+    listed?;
+    let start = start?;
     ensure!(
         hlc::wall() < started + UNFINISHED / 2,
         "creating the branch took too long"

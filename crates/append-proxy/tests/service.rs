@@ -10,8 +10,15 @@ use axum::{
 use bytes::Bytes;
 use futures::TryStreamExt;
 use http_body_util::BodyExt;
-use object_store::{memory::InMemory, ObjectStore};
-use std::sync::Arc;
+use object_store::{
+    memory::InMemory,
+    throttle::{ThrottleConfig, ThrottledStore},
+    ObjectStore,
+};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tower::ServiceExt;
 
 fn service(store: Arc<dyn ObjectStore>) -> Arc<AppendService> {
@@ -571,4 +578,191 @@ async fn a_client_can_decline_the_validator() {
         let other = send(method, &[minimal, ("if-none-match", "\"x\"")]).await;
         assert_eq!(other.unwrap().headers()["etag"], tag);
     }
+}
+
+/// A store where every request takes as long as in a remote bucket.
+fn slow(store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+    let config = ThrottleConfig {
+        wait_get_per_call: Duration::from_millis(20),
+        wait_put_per_call: Duration::from_millis(40),
+        ..ThrottleConfig::default()
+    };
+    Arc::new(ThrottledStore::new(store, config))
+}
+
+#[tokio::test]
+async fn overlapping_appends_share_commits_and_stay_exact() {
+    let memory: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    // Two processes, which cannot share with each other.
+    let services = [service(slow(memory.clone())), service(slow(memory.clone()))];
+    let started = Instant::now();
+    let tasks = (0..200).map(|i: usize| {
+        let service = services[i % 2].clone();
+        tokio::spawn(async move {
+            let payload = Bytes::from(format!("{i:04}"));
+            // Some come twice at once, as after a lost connection.
+            let id = format!("r{i}");
+            let append = || service.append("log", &id, payload.clone(), None);
+            let (a, b) = tokio::join!(append(), async {
+                match i % 5 {
+                    0 => Some(append().await.unwrap()),
+                    _ => None,
+                }
+            });
+            let a = a.unwrap();
+            if let Some(b) = b {
+                assert_eq!(a.receipt, b.receipt);
+                assert!(a.replayed != b.replayed);
+            }
+            (a.receipt.offset, format!("{i:04}"))
+        })
+    });
+    let mut receipts = Vec::new();
+    for task in tasks.collect::<Vec<_>>() {
+        receipts.push(task.await.unwrap());
+    }
+    // One commit for each would take 200 times 60 ms.
+    assert!(started.elapsed() < Duration::from_secs(3));
+    receipts.sort();
+    let expected: String = receipts.iter().map(|(_, text)| text.as_str()).collect();
+    assert!(receipts
+        .iter()
+        .zip(0..)
+        .all(|((start, _), i)| *start == i * 4));
+    let fresh = service(memory);
+    assert_eq!(contents(&fresh, "log", None).await, expected.as_bytes());
+}
+
+#[tokio::test]
+async fn overlapping_appends_with_offsets_form_a_chain() {
+    let service = service(slow(Arc::new(InMemory::new())));
+    let append = |id: String, offset: u64| {
+        let service = service.clone();
+        async move {
+            let payload = Bytes::from_static(b"ab");
+            service.append("log", &id, payload, Some(offset)).await
+        }
+    };
+    // Three for each offset. The later offsets are only right once the earlier are stored.
+    let tasks = (0..30u64).map(|i| append(format!("r{i}"), i / 3 * 2));
+    let results = futures::future::join_all(tasks).await;
+    let mut starts = Vec::new();
+    for result in results {
+        match result {
+            Ok(reply) => starts.push(reply.receipt.offset),
+            Err(error) => assert!(matches!(error, ProxyError::Conflict(_)), "{error}"),
+        }
+    }
+    let length = service.read("log", None).await.unwrap().full_length;
+    starts.sort();
+    assert!(!starts.is_empty());
+    assert_eq!(starts, (0..length).step_by(2).collect::<Vec<_>>());
+    // Every conflict was a decision about a stored state, so the chain can go on.
+    let reply = append("next".into(), length).await.unwrap();
+    assert_eq!(reply.receipt.offset, length);
+}
+
+#[tokio::test]
+async fn a_failing_append_does_not_harm_those_beside_it() {
+    let config = Config {
+        max_entries: 40,
+        ..Config::default()
+    };
+    let store = slow(Arc::new(InMemory::new()));
+    let service = Arc::new(AppendService::new(store, config).unwrap());
+    let tasks = (0..60).map(|i| {
+        let service = service.clone();
+        async move {
+            let payload = Bytes::from_static(b"x");
+            service.append("log", &format!("r{i}"), payload, None).await
+        }
+    });
+    // Those that are cut off must not hold up the others.
+    let cut = tokio::time::timeout(
+        Duration::from_millis(70),
+        futures::future::join_all((0..5).map(|i| {
+            let service = service.clone();
+            async move {
+                let payload = Bytes::from_static(b"y");
+                service.append("log", &format!("c{i}"), payload, None).await
+            }
+        })),
+    );
+    let (results, _) = tokio::join!(futures::future::join_all(tasks), cut);
+    let stored = results.iter().filter(|result| result.is_ok()).count();
+    let full = |error: &ProxyError| matches!(error, ProxyError::Full);
+    assert!(results.iter().all(|r| r.as_ref().err().is_none_or(full)));
+    let length = service.read("log", None).await.unwrap().full_length as usize;
+    assert!(
+        (35..=40).contains(&stored) && length == 40,
+        "{stored} {length}"
+    );
+}
+
+#[tokio::test]
+async fn a_read_of_a_known_object_sees_what_others_stored_since() {
+    let memory: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (reader, writer) = (service(slow(memory.clone())), service(memory));
+    let mut expected = Vec::new();
+    for i in 0..12u8 {
+        let payload = Bytes::from(vec![b'a' + i; 100]);
+        expected.extend_from_slice(&payload);
+        writer
+            .append("log", &format!("r{i}"), payload, None)
+            .await
+            .unwrap();
+        // The reader knows an older root each time, and guesses with it.
+        for (range, from) in [
+            ("bytes=50-", 50),
+            ("bytes=-120", expected.len().max(120) - 120),
+        ] {
+            let read = contents(&reader, "log", Some(range)).await;
+            assert_eq!(read, expected[from..]);
+        }
+        let started = Instant::now();
+        assert_eq!(
+            contents(&reader, "log", Some("bytes=0-99")).await,
+            [b'a'; 100]
+        );
+        // The segment came with the root.
+        assert!(started.elapsed() < Duration::from_millis(39));
+    }
+}
+
+#[tokio::test]
+async fn the_writer_that_wins_learns_who_was_refused() {
+    let app = router(service(Arc::new(InMemory::new())), None, 16);
+    let append = |id: &'static str, offset: u64, party: Option<&'static str>| {
+        let mut request = Request::post("/v1/objects/log")
+            .header("append-offset", offset)
+            .header("idempotency-key", id);
+        if let Some(party) = party {
+            request = request.header("append-party", party);
+        }
+        let request = request.body(Body::from("x")).unwrap();
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            (status, value["refused"].clone())
+        }
+    };
+    let none = serde_json::Value::Null;
+    assert_eq!(
+        append("1", 0, Some("a")).await,
+        (StatusCode::CREATED, none.clone())
+    );
+    for party in ["b", "c", "b"] {
+        assert_eq!(append("2", 0, Some(party)).await.0, StatusCode::CONFLICT);
+    }
+    // Others are not told, and do not take it away.
+    assert_eq!(
+        append("3", 1, None).await,
+        (StatusCode::CREATED, none.clone())
+    );
+    let (_, refused) = append("4", 2, Some("a")).await;
+    assert_eq!(refused, serde_json::json!(["b", "c"]));
+    assert_eq!(append("5", 3, Some("a")).await, (StatusCode::CREATED, none));
 }

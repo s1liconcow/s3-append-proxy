@@ -27,12 +27,12 @@ const CACHED_DIRECTORIES: usize = 128;
 type Result<T> = std::result::Result<T, ProxyError>;
 
 pub(super) struct Head {
-    pub root: Root,
+    pub root: Arc<Root>,
     pub version: UpdateVersion,
     pub etag: String,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Root {
     format: u32,
@@ -47,6 +47,13 @@ pub(super) struct Root {
     checksum: String,
 }
 
+/// The root of an object that does not exist yet.
+impl Default for Root {
+    fn default() -> Self {
+        Manifest::default().into()
+    }
+}
+
 impl From<Manifest> for Root {
     fn from(m: Manifest) -> Self {
         Self {
@@ -54,12 +61,14 @@ impl From<Manifest> for Root {
             generation: m.generation,
             length: m.length,
             entries: m.entries,
-            ..Self::default()
+            directories: Vec::new(),
+            pages: Vec::new(),
+            checksum: String::new(),
         }
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Span {
     start: u64,
@@ -67,7 +76,7 @@ struct Span {
     sha256: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Page {
     span: Span,
@@ -235,6 +244,22 @@ impl Root {
             .await
     }
 
+    /// The entries of a range, if they need no pages.
+    pub fn tail(&self, range: &Range<u64>) -> Option<Vec<Entry>> {
+        let start = self.entries.first()?.offset;
+        (start <= range.start && range.end <= self.length).then(|| {
+            let entries = self.entries.iter();
+            let within = |e: &&Entry| e.offset < range.end && e.offset + e.length > range.start;
+            entries.filter(within).cloned().collect()
+        })
+    }
+
+    /// Roughly the memory that this takes.
+    pub fn weight(&self) -> usize {
+        let ids = self.pages.len() * PAGE * size_of::<u32>();
+        512 + 512 * self.entries.len() + ids + 128 * self.directories.len()
+    }
+
     /// The tail may also contain earlier writes from this uncommitted batch.
     async fn find(
         &self,
@@ -354,9 +379,12 @@ impl Root {
             self.entries.drain(..cut);
             self.checksum = digest_hex(&encode(&self)?);
         }
-        publication.root = encode(&self)?.into();
+        publication.bytes = encode(&self)?.into();
+        // As it is after decoding.
+        self.checksum.clear();
+        publication.root = self;
         let max = service.config.max_manifest_bytes;
-        if publication.root.len() > max || publication.objects.iter().any(|(_, b)| b.len() > max) {
+        if publication.bytes.len() > max || publication.objects.iter().any(|(_, b)| b.len() > max) {
             return Err(ProxyError::Full);
         }
         Ok(publication)
@@ -421,7 +449,8 @@ impl Root {
 
 #[derive(Default)]
 pub(super) struct Publication {
-    pub root: Bytes,
+    pub root: Root,
+    pub bytes: Bytes,
     pub objects: Vec<(String, Bytes)>,
 }
 

@@ -10,7 +10,7 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use bytes::{Bytes, BytesMut};
-use futures::{stream, StreamExt, TryStreamExt};
+use futures::{stream, Stream, StreamExt, TryStreamExt};
 use s3_proxy_client::append::{AppendClient, Error};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
@@ -18,11 +18,12 @@ use std::{
     fmt,
     future::Future,
     ops::Range,
+    pin::pin,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const BLOCK: usize = 4096;
@@ -136,8 +137,13 @@ pub struct Header {
 
 /// Distinguishes objects in this process, also after they were renumbered.
 fn identity() -> u64 {
+    identities(1)
+}
+
+/// The first of several new ones in a row.
+fn identities(count: usize) -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    NEXT.fetch_add(count as u64, Ordering::Relaxed)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -217,19 +223,20 @@ pub enum At {
 }
 
 impl State {
-    /// Apply a commit whose frame has this length, with its blocks at `payload`.
-    pub fn apply(&mut self, base: &str, header: &Header, payload: usize, frame: usize) {
+    /// Apply a commit.
+    pub fn apply(&mut self, base: &str, frame: &Frame) {
+        let (header, payload) = (&frame.header, frame.head);
         if header.size < self.size {
             self.map.truncate(blocks(header.size));
         }
         self.size = header.size;
-        let end = self.offset + frame as u64;
+        let end = self.offset + frame.bytes.len() as u64;
         let key = page(base, self.seq);
         // Commits of one object need not follow each other in the list.
         let current = self.objects.iter().rposition(|o| *o.key == key);
         let current = current.filter(|_| self.offset > 0).unwrap_or_else(|| {
             self.objects.push(Object {
-                id: identity(),
+                id: frame.id,
                 key: key.into(),
                 length: 0,
                 born: 0,
@@ -245,7 +252,7 @@ impl State {
                 let key = format!("{data}-{}", at / PART);
                 let length = PART.min(total - at) as u32;
                 self.objects.push(Object {
-                    id: identity(),
+                    id: frame.id + 1 + (at / PART) as u64,
                     key: key.into(),
                     length,
                     born: self.seq,
@@ -373,8 +380,26 @@ pub async fn get(client: &AppendClient, key: &str, range: Range<u64>) -> Result<
     bytes.with_context(|| format!("read {key}"))
 }
 
-pub async fn length(client: &AppendClient, key: &str) -> Result<Option<u64>> {
-    retry(|| client.length(key)).await
+/// Read an object from an offset to its end, or nothing if it is not longer. Returns `None`
+/// if there is no such object.
+async fn rest(client: &AppendClient, key: &str, start: u64) -> Result<Option<Bytes>> {
+    // One request is enough for most, and tells how much there is.
+    let first = retry(|| client.read_from(key, start, FRAME)).await;
+    let Some((first, end)) = first.with_context(|| format!("read {key}"))? else {
+        return Ok(None);
+    };
+    let from = start + first.len() as u64;
+    if from >= end {
+        return Ok(Some(first));
+    }
+    let ranges = (from..end).step_by(FRAME);
+    let ranges = ranges.map(|at| get(client, key, at..(at + FRAME as u64).min(end)));
+    let mut parts = vec![first];
+    let mut others = stream::iter(ranges).buffered(8);
+    while let Some(part) = others.try_next().await? {
+        parts.push(part);
+    }
+    Ok(Some(parts.concat().into()))
 }
 
 /// Whether the service removes objects at all. It needs `--allow-retire`.
@@ -404,15 +429,15 @@ pub async fn retire(client: &AppendClient, key: &str) -> Result<bool> {
 /// Add to a list that nobody has to read in one piece.
 pub async fn add(client: &AppendClient, list: &str, entry: &impl Serialize) -> Result<()> {
     let mut part = 0;
-    while length(client, &format!("{list}/{}", part + 1))
-        .await?
-        .is_some()
-    {
+    let (first, second) = (format!("{list}/0"), format!("{list}/1"));
+    let (mut bytes, mut next) =
+        tokio::try_join!(rest(client, &first, 0), rest(client, &second, 0))?;
+    while next.is_some() {
         part += 1;
+        bytes = next;
+        next = rest(client, &format!("{list}/{}", part + 1), 0).await?;
     }
-    let key = format!("{list}/{part}");
-    if let Some(length) = length(client, &key).await? {
-        let bytes = get(client, &key, 0..length).await?;
+    if let Some(bytes) = bytes {
         if bytes.iter().filter(|&&b| b == b'\n').count() >= ENTRIES {
             part += 1;
         }
@@ -425,12 +450,10 @@ pub async fn add(client: &AppendClient, list: &str, entry: &impl Serialize) -> R
 
 pub async fn list<T: DeserializeOwned>(client: &AppendClient, list: &str) -> Result<Vec<T>> {
     let mut entries = Vec::new();
-    for part in 0.. {
-        let key = format!("{list}/{part}");
-        let Some(length) = length(client, &key).await? else {
-            break;
-        };
-        let bytes = get(client, &key, 0..length).await?;
+    // Most have one part. The second is read at the same time to see that there is none.
+    let parts = (0..).map(|part| async move { rest(client, &format!("{list}/{part}"), 0).await });
+    let mut parts = stream::iter(parts).buffered(2);
+    while let Some(Some(bytes)) = parts.try_next().await? {
         for line in bytes.split(|&b| b == b'\n').filter(|line| !line.is_empty()) {
             entries.push(serde_json::from_slice(line)?);
         }
@@ -439,11 +462,10 @@ pub async fn list<T: DeserializeOwned>(client: &AppendClient, list: &str) -> Res
 }
 
 pub async fn format(client: &AppendClient, base: &str) -> Result<Option<Format>> {
-    let key = format!("{base}/format");
-    let Some(length) = length(client, &key).await? else {
+    let Some(bytes) = rest(client, &format!("{base}/format"), 0).await? else {
         return Ok(None);
     };
-    let format: Format = serde_json::from_slice(&get(client, &key, 0..length).await?)?;
+    let format: Format = serde_json::from_slice(&bytes)?;
     ensure!(format.version == 1, "unknown volume format");
     Ok(Some(format))
 }
@@ -455,9 +477,26 @@ pub struct Frame {
     /// Where the blocks start in `bytes`, unless they are in data objects.
     pub head: usize,
     pub bytes: Bytes,
+    /// Identifies the objects that this adds, so that all states of this process that
+    /// include it share what is cached of them.
+    id: u64,
 }
 
 impl Frame {
+    pub fn new(header: Header, head: usize, bytes: Bytes) -> Self {
+        let blocks = header.runs.iter().map(|run| run.1 as usize).sum::<usize>();
+        let parts = header
+            .data
+            .as_ref()
+            .map_or(0, |_| blocks.div_ceil(PART / BLOCK));
+        Self {
+            id: identities(1 + parts),
+            header,
+            head,
+            bytes,
+        }
+    }
+
     /// The changed blocks, if they are stored in the journal.
     pub fn blocks(&self) -> Option<BTreeMap<u32, Bytes>> {
         let changed = self.header.runs.iter().flat_map(|&(at, n)| at..at + n);
@@ -485,11 +524,7 @@ pub fn parse(mut bytes: Bytes, mut seq: u64) -> Result<Vec<Frame>> {
         let head = 8 + head;
         ensure!(head + inline <= bytes.len(), "short journal payload");
         let bytes = bytes.split_to(head + inline);
-        frames.push(Frame {
-            header,
-            head,
-            bytes,
-        });
+        frames.push(Frame::new(header, head, bytes));
         seq += 1;
     }
     Ok(frames)
@@ -497,22 +532,44 @@ pub fn parse(mut bytes: Bytes, mut seq: u64) -> Result<Vec<Frame>> {
 
 /// Read the commits from this position on, up to the end of the journal object.
 pub async fn next(client: &AppendClient, base: &str, seq: u64, offset: u64) -> Result<Vec<Frame>> {
-    let key = page(base, seq);
-    let end = length(client, &key).await?.unwrap_or(0);
-    if end <= offset {
-        return Ok(Vec::new());
-    }
-    parse(get(client, &key, offset..end).await?, seq)
+    let bytes = rest(client, &page(base, seq), offset).await?;
+    parse(bytes.unwrap_or_default(), seq)
+}
+
+/// Read the journal objects from this position on, in order. Several at once, because
+/// after a checkpoint there can be many.
+fn pages<'a>(
+    client: &'a AppendClient,
+    base: &'a str,
+    seq: u64,
+    offset: u64,
+) -> impl Stream<Item = Result<Vec<Frame>>> + 'a {
+    let starts = (0..).map(move |i| match i {
+        0 => (seq, offset),
+        _ => ((seq / PAGE + i) * PAGE, 0),
+    });
+    // The first two tell whether there are more, and whether to read many at once. Where
+    // each takes little time, that would only get in the way of others.
+    let started = Instant::now();
+    let read = move |(seq, offset)| next(client, base, seq, offset);
+    let few = stream::iter(starts.clone().take(2)).map(read).buffered(2);
+    let more = stream::once(async move {
+        let slow = started.elapsed() > Duration::from_millis(60);
+        let window = if slow { 8 } else { 1 };
+        stream::iter(starts.skip(2)).map(read).buffered(window)
+    });
+    few.chain(more.flatten())
 }
 
 /// Read the commits after `state`. Returns whether any changed the contents.
 pub async fn replay(client: &AppendClient, base: &str, state: &mut State, at: At) -> Result<bool> {
     let changed = state.changed;
+    let mut pages = pin!(pages(client, base, state.seq, state.offset));
     loop {
         if matches!(at, At::Commit(end) if state.seq >= end) {
             break;
         }
-        let frames = next(client, base, state.seq, state.offset).await?;
+        let frames = pages.next().await.expect("there is no last page")?;
         for frame in &frames {
             let header = &frame.header;
             let late = match at {
@@ -523,7 +580,7 @@ pub async fn replay(client: &AppendClient, base: &str, state: &mut State, at: At
             if late {
                 return Ok(state.changed != changed);
             }
-            state.apply(base, header, frame.head, frame.bytes.len());
+            state.apply(base, frame);
         }
         if frames.is_empty() || !state.seq.is_multiple_of(PAGE) {
             break;
@@ -533,7 +590,8 @@ pub async fn replay(client: &AppendClient, base: &str, state: &mut State, at: At
     Ok(state.changed != changed)
 }
 
-/// Store one commit at this position. A failure other than [`Conflict`] leaves open
+/// Store one commit at this position. Also returns the hosts of others who tried to commit
+/// meanwhile and were refused, as far as the append service knows. A failure other than [`Conflict`] leaves open
 /// whether it was stored.
 pub async fn publish(
     client: &AppendClient,
@@ -542,7 +600,7 @@ pub async fn publish(
     header: Header,
     contents: &BTreeMap<u32, Bytes>,
     inline: usize,
-) -> Result<Frame> {
+) -> Result<(Frame, Vec<String>)> {
     let id = unique();
     let mut changed: Vec<(u32, u32)> = Vec::new();
     for &block in contents.keys() {
@@ -592,37 +650,48 @@ pub async fn publish(
         .try_collect::<()>()
         .await?;
     let bytes = Bytes::from(frame);
-    let result = put(client, &page(base, seq), &id, bytes.clone(), Some(offset)).await;
-    if let Err(error) = result {
-        if error.is::<Conflict>() {
-            // No commit names these objects, so nobody else would ever remove them.
-            for (key, _) in &parts {
-                if !retire(client, key).await.unwrap_or(false) {
-                    break;
+    let (key, party) = (page(base, seq), header.host.as_deref());
+    let result = retry(|| client.append_from(&key, &id, bytes.clone(), Some(offset), party)).await;
+    let refused = match result {
+        Ok(reply) => reply.refused,
+        Err(error) => {
+            if error.is::<Conflict>() {
+                // No commit names these objects, so nobody else would ever remove them.
+                for (key, _) in &parts {
+                    if !retire(client, key).await.unwrap_or(false) {
+                        break;
+                    }
                 }
             }
+            return Err(error);
         }
-        return Err(error);
-    }
-    Ok(Frame {
-        header,
-        head,
-        bytes,
-    })
+    };
+    Ok((Frame::new(header, head, bytes), refused))
 }
 
 pub async fn checkpoints(client: &AppendClient, base: &str) -> Result<Vec<Entry>> {
+    let found = find_checkpoints(client, base).await?;
+    Ok(found.unwrap_or_default())
+}
+
+/// The checkpoints of a volume, or `None` if it does not exist.
+async fn find_checkpoints(client: &AppendClient, base: &str) -> Result<Option<Vec<Entry>>> {
     let name = format!("{base}/checkpoints");
-    let (format, entries) = tokio::join!(format(client, base), list(client, &name));
-    let mut entries: Vec<Entry> = entries?;
-    entries.extend(format?.and_then(|format| format.start));
+    let (format, entries) = tokio::try_join!(format(client, base), list(client, &name))?;
+    let mut entries: Vec<Entry> = entries;
+    let Some(format) = format else {
+        return Ok(None);
+    };
+    entries.extend(format.start);
     entries.sort_by_key(|entry| entry.seq);
-    Ok(entries)
+    Ok(Some(entries))
 }
 
 /// Read a state, without checking that it is still kept.
-async fn load_once(client: &AppendClient, base: &str, at: At) -> Result<State> {
-    let entries = checkpoints(client, base).await?;
+async fn load_once(client: &AppendClient, base: &str, at: At) -> Result<Option<State>> {
+    let Some(entries) = find_checkpoints(client, base).await? else {
+        return Ok(None);
+    };
     let entry = entries.iter().rfind(|entry| match at {
         At::Latest => true,
         At::Commit(seq) => entry.seq <= seq,
@@ -636,11 +705,17 @@ async fn load_once(client: &AppendClient, base: &str, at: At) -> Result<State> {
     if let At::Commit(seq) = at {
         ensure!(state.seq == seq, "there is no commit {seq} yet");
     }
-    Ok(state)
+    Ok(Some(state))
 }
 
 /// Read a state of a volume. Fails with [`Gone`] if it is no longer kept.
 pub async fn load(client: &AppendClient, base: &str, at: At) -> Result<State> {
+    let state = find(client, base, at).await?;
+    state.context("there is no such database")
+}
+
+/// Like `load`, but returns `None` if there is no such volume.
+pub async fn find(client: &AppendClient, base: &str, at: At) -> Result<Option<State>> {
     let mut attempt = 0;
     loop {
         match load_once(client, base, at).await {
@@ -652,14 +727,8 @@ pub async fn load(client: &AppendClient, base: &str, at: At) -> Result<State> {
 }
 
 async fn restore(client: &AppendClient, entry: &Entry) -> Result<State> {
-    let end = length(client, &entry.key).await?;
-    let end = end.context("missing checkpoint")?;
-    let ranges = (0..end).step_by(FRAME).map(|at| {
-        let range = at..(at + FRAME as u64).min(end);
-        get(client, &entry.key, range)
-    });
-    let parts: Vec<Bytes> = stream::iter(ranges).buffered(8).try_collect().await?;
-    let bytes = parts.concat();
+    let bytes = rest(client, &entry.key, 0).await?;
+    let bytes = bytes.context("missing checkpoint")?;
     let head = bytes.get(..8).context("short checkpoint")?;
     let head = u64::from_le_bytes(head.try_into()?) as usize;
     let json = bytes.get(8..).and_then(|rest| rest.get(..head));
