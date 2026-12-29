@@ -2,7 +2,7 @@ use crate::{
     branch, create, delete,
     hub::{Hub, Outcome},
     info,
-    journal::BLOCK,
+    journal::{Lease, BLOCK},
     maintain, register,
     upkeep::exists,
     view::View,
@@ -1279,5 +1279,31 @@ fn a_coordinator_accepts_what_began_before_it_opened_the_database() {
         let c = Volume::open(&client, "o", 1 << 20).await.unwrap();
         let outcome = c.hub.accept(old, None, None).await;
         assert!(matches!(outcome, Outcome::Conflict), "{outcome:?}");
+    });
+}
+
+#[test]
+fn a_transaction_is_not_in_its_own_way_after_a_lease() {
+    let (runtime, client) = service(true);
+    runtime.block_on(async {
+        create(&client, "l").await.unwrap();
+        let mut a = Volume::open(&client, "l", 1 << 20).await.unwrap();
+        a.write_at(0, &[1; 2 * BLOCK]).await.unwrap();
+        assert!(a.commit().await.unwrap());
+        let b = Volume::open(&client, "l", 1 << 20).await.unwrap();
+        let lease = Lease {
+            url: "http://127.0.0.1:9".into(),
+            term: "elsewhere".into(),
+            ms: 300,
+            host: Some("another host".into()),
+            client: true,
+        };
+        assert!(b.hub.claim(lease).await.unwrap());
+        // The first process accepts this, learns of the lease only when it stores it, and
+        // accepts it again when the lease is over.
+        let mut block = [0; BLOCK];
+        a.read_at(BLOCK as u64, &mut block).await.unwrap();
+        a.write_at(BLOCK as u64, &[2; BLOCK]).await.unwrap();
+        assert!(a.commit().await.unwrap());
     });
 }

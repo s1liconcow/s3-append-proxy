@@ -127,6 +127,8 @@ struct Pending {
     base: u64,
     order: u64,
     reply: oneshot::Sender<Outcome>,
+    /// What had last changed its blocks, the size or free pages, and the rest before it.
+    previous: (Vec<(u32, Option<u64>)>, u64, u64),
 }
 
 struct Held {
@@ -274,8 +276,9 @@ impl Tip {
         }
         self.order += 1;
         let order = self.order;
+        let mut previous = (Vec::new(), self.pages, self.rest);
         for (&block, bytes) in &txn.writes {
-            self.last.insert(block, order);
+            previous.0.push((block, self.last.insert(block, order)));
             self.overlay.insert(block, (order, bytes.clone()));
         }
         if txn.pages {
@@ -289,7 +292,24 @@ impl Tip {
             base,
             order,
             reply,
+            previous,
         });
+    }
+
+    /// Take back everything that is not stored, as if it had never been accepted. It must
+    /// not be in the way of others, nor of itself when it is accepted again.
+    fn withdraw(&mut self) -> VecDeque<Pending> {
+        let pending = std::mem::take(&mut self.pending);
+        for Pending { previous, .. } in pending.iter().rev() {
+            for &(block, order) in &previous.0 {
+                match order {
+                    Some(order) => self.last.insert(block, order),
+                    None => self.last.remove(&block),
+                };
+            }
+            (self.pages, self.rest) = (previous.1, previous.2);
+        }
+        pending
     }
 
     /// The size after everything accepted.
@@ -309,7 +329,7 @@ impl Tip {
 
     /// Give up everything that is not stored.
     fn drop_pending(&mut self, outcome: impl Fn() -> Outcome) {
-        for pending in std::mem::take(&mut self.pending) {
+        for pending in self.withdraw() {
             let _ = pending.reply.send(outcome());
         }
         self.end_epoch();
@@ -623,6 +643,7 @@ impl Hub {
         contents: Option<&BTreeMap<u32, Bytes>>,
     ) {
         let (before, stored) = (tip.order, tip.stored());
+        let pending = tip.withdraw();
         tip.order += 1;
         let order = tip.order;
         let blocks = header.runs.iter().flat_map(|&(at, n)| at..at + n);
@@ -643,7 +664,6 @@ impl Hub {
         if rest {
             tip.rest = order;
         }
-        let pending = std::mem::take(&mut tip.pending);
         tip.end_epoch();
         tip.note(order);
         let leads = tip.leads();
