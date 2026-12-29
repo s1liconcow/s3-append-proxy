@@ -83,7 +83,7 @@ jobs:
       - run: cargo build --release --locked -p append-proxy -p append-sqlite
       - run: python3 scripts/install-verifier.py
       - name: Fault and crash writers, maintenance and branches
-        run: .tools/bin/verify-local run verify.sqlite.json --out .verify/sqlite --runs 12 --steps 12 --seconds 240 --timeout 30 --seed 17
+        run: .tools/bin/verify-local run verify.sqlite.json --out .verify/sqlite --runs 16 --steps 12 --seconds 400 --timeout 30 --seed 17
       - name: Catch a store that ignores append offsets
         run: |
           (.tools/bin/verify-local run verify.sqlite-mutant.json --out .verify/sqlite-mutant --runs 12 --steps 12 --seconds 120 --timeout 30 --seed 17 || true) | tee /dev/stderr | grep -q '"outcome":"FOUND"'
@@ -94,6 +94,42 @@ jobs:
           name: sqlite-verification-${{ github.sha }}
           path: .verify/
           include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
+  sqlite-jepsen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install what Jepsen uses
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y libfaketime gnuplot-nox graphviz
+          curl -fsSL --retry 5 --retry-all-errors https://raw.githubusercontent.com/technomancy/leiningen/2.11.2/bin/lein -o "$RUNNER_TEMP/lein"
+          chmod +x "$RUNNER_TEMP/lein"
+      - run: cargo build --release --locked -p append-proxy -p append-sqlite --bins --examples
+      - name: Check strict serializability while hosts and networks fail
+        run: >-
+          sudo env "PATH=$RUNNER_TEMP:$PATH" "JAVA_HOME=$JAVA_HOME" LEIN_ROOT=1
+          crates/append-sqlite/jepsen/run.py
+          --mode in-process --time-limit 90 --skew
+          -- --mode standalone --time-limit 60
+          -- --mode none --time-limit 60
+          -- --mode mixed --time-limit 60 --skew
+          -- --one-host --time-limit 60
+          -- --staleness 5s --faults none --time-limit 20 --invalid
+      - name: Pack the histories, whose names have colons
+        if: always()
+        run: sudo tar -czf "$RUNNER_TEMP/jepsen.tgz" -C crates/append-sqlite/jepsen store
+      - name: Retain verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sqlite-jepsen-${{ github.sha }}
+          path: ${{ runner.temp }}/jepsen.tgz
           if-no-files-found: warn
           retention-days: 14
   redis:

@@ -9,7 +9,7 @@ build=$(mktemp -d "$root/.tools/append-etcd-build.XXXXXXXX")
 trap 'rm -rf -- "$build"' EXIT
 archive="$root/.tools/etcd-source-$revision.tar.gz"
 if ! printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --status 2>/dev/null; then
-  curl -fsSL --retry 3 "https://codeload.github.com/etcd-io/etcd/tar.gz/$revision" -o "$build/source.tar.gz"
+  curl -fsSL --retry 5 --retry-all-errors "https://codeload.github.com/etcd-io/etcd/tar.gz/$revision" -o "$build/source.tar.gz"
   printf '%s  %s\n' "$digest" "$build/source.tar.gz" | sha256sum --check - >&2
   mv -- "$build/source.tar.gz" "$archive"
 fi

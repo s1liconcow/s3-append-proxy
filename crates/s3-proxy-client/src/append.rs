@@ -3,10 +3,8 @@
 pub use append_core::Receipt;
 use append_core::{validate_object_key, validate_request_id};
 use bytes::Bytes;
-use http::{
-    header, uri::PathAndQuery, HeaderMap, HeaderName, HeaderValue, Method, Request, Response,
-    StatusCode, Uri,
-};
+use http::{header, uri::PathAndQuery, HeaderMap, HeaderName, HeaderValue, Request, Response, Uri};
+pub use http::{Method, StatusCode};
 use http_body_util::{BodyExt, Either, Full, Limited};
 use hyper::body::Incoming;
 use percent_encoding::utf8_percent_encode;
@@ -97,6 +95,7 @@ impl AppendClientBuilder {
             config: Arc::new(Config {
                 endpoint: self.endpoint,
                 authorization,
+                allow_http: self.allow_http,
                 timeout: self.timeout,
             }),
             route,
@@ -107,6 +106,7 @@ impl AppendClientBuilder {
 struct Config {
     endpoint: Uri,
     authorization: Option<HeaderValue>,
+    allow_http: bool,
     timeout: Duration,
 }
 
@@ -165,6 +165,52 @@ impl AppendClient {
             allow_http: false,
             timeout: Duration::from_secs(30),
         }
+    }
+
+    /// A client for another service that takes the same token. Unencrypted requests to
+    /// it are allowed if they were to this one, or by `allow_http`.
+    pub fn at(&self, endpoint: Uri, allow_http: bool) -> Result<AppendClient, Error> {
+        let allow_http = allow_http || self.config.allow_http;
+        endpoint_host(&endpoint, allow_http)?;
+        Ok(AppendClient {
+            config: Arc::new(Config {
+                endpoint,
+                authorization: self.config.authorization.clone(),
+                allow_http,
+                timeout: self.config.timeout,
+            }),
+            route: Route::Http(Box::new(new_transport()?)),
+        })
+    }
+
+    /// The same client without its token.
+    pub fn anonymous(self) -> Self {
+        let config = Config {
+            endpoint: self.config.endpoint.clone(),
+            authorization: None,
+            allow_http: self.config.allow_http,
+            timeout: self.config.timeout,
+        };
+        let config = Arc::new(config);
+        Self { config, ..self }
+    }
+
+    /// Send any request, and read a response of up to `limit` bytes whatever its status.
+    pub async fn call(
+        &self,
+        method: Method,
+        target: &str,
+        body: Bytes,
+        limit: usize,
+    ) -> Result<(StatusCode, Bytes), Error> {
+        let target = target.parse().map_err(|_| Error::Key)?;
+        timeout(self.config.timeout, async {
+            let response = self.send(method, target, HeaderMap::new(), body).await?;
+            let status = response.status();
+            Ok((status, response_bytes(response, limit).await?))
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
     }
 
     /// Append bytes, optionally requiring the object's current length to match
@@ -230,6 +276,10 @@ impl AppendClient {
             .await
             .map_err(|_| Error::Timeout)?
             .map_err(Error::Status)
+    }
+
+    pub fn endpoint(&self) -> &Uri {
+        &self.config.endpoint
     }
 
     /// Whether the service runs in this process.

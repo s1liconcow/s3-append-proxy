@@ -14,7 +14,7 @@ if [ ! -x "$install/etcd" ] || [ ! -x "$install/etcdctl" ] || [ ! -x "$install/e
   mkdir -p "$root/.tools"
   tmp=$(mktemp -d "$root/.tools/etcd-download.XXXXXXXX")
   trap 'rm -rf -- "$tmp"' EXIT
-  curl -fsSL --retry 3 "https://github.com/etcd-io/etcd/releases/download/$version/$release.tar.gz" -o "$tmp/etcd.tar.gz"
+  curl -fsSL --retry 5 --retry-all-errors "https://github.com/etcd-io/etcd/releases/download/$version/$release.tar.gz" -o "$tmp/etcd.tar.gz"
   (cd "$tmp" && printf '%s  etcd.tar.gz\n' "$digest" | sha256sum -c - >&2)
   tar --no-same-owner -xzf "$tmp/etcd.tar.gz" -C "$tmp"
   mv -T -- "$tmp/$release" "$install"

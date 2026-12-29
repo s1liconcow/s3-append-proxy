@@ -5,9 +5,10 @@
 //! reads which branches exist. A branch is listed before it checks that position. So
 //! either the collector sees the branch, or the branch sees that it came too late.
 use crate::{
+    hlc,
     journal::{
-        add, base, checkpoints, format, list, load, now, put, retire, save, unique, upload, At,
-        Branch, Conflict, Format, Gone, Header, State, BLOCK, PART,
+        add, base, checkpoints, format, list, load, put, retire, save, unique, upload, At, Branch,
+        Conflict, Format, Gone, Header, State, BLOCK, PART,
     },
     volume::Volume,
 };
@@ -20,6 +21,7 @@ use std::{
     fmt,
     time::Duration,
 };
+use tokio::sync::Mutex;
 
 /// Blocks that one commit moves. Readers and writers wait for it only briefly.
 const MOVE: usize = 4 * 1024 * 1024 / BLOCK;
@@ -102,7 +104,7 @@ pub async fn branch(client: &AppendClient, from: &str, name: &str, at: At) -> Re
         format(client, &child).await?.is_none(),
         "{name} exists already"
     );
-    let started = now();
+    let started = hlc::next().ms();
     let mut state = load(client, &parent, at).await?;
     ensure!(!state.deleted, "this database was deleted");
     let seq = state.seq;
@@ -122,9 +124,10 @@ pub async fn branch(client: &AppendClient, from: &str, name: &str, at: At) -> Re
     let used = state.used();
     state.retain(|i, _| used.contains(&i));
     (state.offset, state.floor, state.collected) = (0, seq, seq);
+    state.lease = None;
     let start = upload(client, &child, &state).await?;
     ensure!(
-        now() < started + UNFINISHED / 2,
+        hlc::wall() < started + UNFINISHED / 2,
         "creating the branch took too long"
     );
     let format = Format {
@@ -140,19 +143,26 @@ pub async fn branch(client: &AppendClient, from: &str, name: &str, at: At) -> Re
 pub async fn delete(client: &AppendClient, name: &str) -> Result<Report> {
     ensure!(exists(client, name).await?, "there is no database {name}");
     let mut volume = Volume::open(client, name, 0).await?;
-    update(&mut volume, |_| Header {
+    let gate = Mutex::default();
+    update(&mut volume, &gate, |_| Header {
         deleted: true,
         ..Header::default()
     })
     .await?;
-    collect(client, name, volume, Duration::ZERO).await
+    collect(client, name, volume, Duration::ZERO, &gate).await
 }
 
 /// Commit something that does not depend on the contents, whoever else is writing.
-async fn update(volume: &mut Volume, header: impl Fn(&State) -> Header) -> Result<()> {
+async fn update(
+    volume: &mut Volume,
+    gate: &Mutex<()>,
+    header: impl Fn(&State) -> Header,
+) -> Result<()> {
+    let _turn = gate.lock().await;
+    volume.follow().await?;
     loop {
         let header = header(&volume.state);
-        match volume.publish(header, BTreeMap::new(), 0).await {
+        match volume.publish(header, &BTreeMap::new()).await {
             Err(error) if error.is::<Conflict>() => volume.follow().await?,
             result => return result,
         }
@@ -162,18 +172,29 @@ async fn update(volume: &mut Volume, header: impl Fn(&State) -> Header) -> Resul
 /// Do all maintenance. States that were current less than `keep` ago stay available for
 /// `branch`, and for transactions that are still reading them.
 pub async fn maintain(client: &AppendClient, name: &str, keep: Duration) -> Result<Report> {
+    maintain_with(client, name, keep, &Mutex::default()).await
+}
+
+/// Do all maintenance while writers in this process hold `gate` for each commit.
+/// Otherwise busy ones would never let a commit of the maintenance through.
+pub async fn maintain_with(
+    client: &AppendClient,
+    name: &str,
+    keep: Duration,
+    gate: &Mutex<()>,
+) -> Result<Report> {
     ensure!(exists(client, name).await?, "there is no database {name}");
     let mut volume = Volume::open(client, name, 2 * MOVE * BLOCK).await?;
-    let moved = compact(&mut volume).await?;
-    let report = collect(client, name, volume, keep).await?;
+    let moved = compact(&mut volume, gate).await?;
+    let report = collect(client, name, volume, keep, gate).await?;
     Ok(Report { moved, ..report })
 }
 
 /// Copy blocks from complete journal objects, and from data objects that are mostly
 /// obsolete, into dense data objects in the order of the file.
-async fn compact(volume: &mut Volume) -> Result<u64> {
+async fn compact(volume: &mut Volume, gate: &Mutex<()>) -> Result<u64> {
     let mut live: BTreeMap<u32, u32> = BTreeMap::new();
-    for place in volume.state.map.values() {
+    for (_, place) in volume.state.map.iter() {
         *live.entry(place.object).or_default() += BLOCK as u32;
     }
     let own = format!("{}/", volume.base());
@@ -181,10 +202,10 @@ async fn compact(volume: &mut Volume) -> Result<u64> {
         let object = &volume.state.objects[object as usize];
         let journal = object
             .key
-            .strip_prefix(&own)
+            .strip_prefix(&*own)
             .is_some_and(|key| key.starts_with("journal/"));
         let complete = object.born / crate::journal::PAGE < volume.state.seq / crate::journal::PAGE;
-        object.key.starts_with(&own) && complete && (journal || live < object.length / 2)
+        object.key.starts_with(&*own) && complete && (journal || live < object.length / 2)
     };
     live.retain(|&object, live| sparse(object, *live));
     // Copying little would free little and start over soon.
@@ -194,21 +215,20 @@ async fn compact(volume: &mut Volume) -> Result<u64> {
     // Objects can be renumbered on the way, so remember them by name.
     let sources: HashSet<String> = live
         .keys()
-        .map(|&i| volume.state.objects[i as usize].key.clone())
+        .map(|&i| volume.state.objects[i as usize].key.to_string())
         .collect();
     let mut moved = 0;
     let mut next = 0;
     loop {
-        let numbers: HashSet<u32> = (0u32..)
-            .zip(&volume.state.objects)
-            .filter(|(_, object)| sources.contains(&object.key))
-            .map(|(i, _)| i)
-            .collect();
-        let batch: Vec<u32> = (volume.state.map.range(next..))
-            .filter(|(_, place)| numbers.contains(&place.object))
-            .map(|(&block, _)| block)
-            .take(MOVE)
-            .collect();
+        let batch = scattered(&volume.state, &sources, next);
+        if batch.is_empty() {
+            return Ok(moved);
+        }
+        // Get what is probably needed into memory before others have to wait.
+        volume.read_blocks(&batch).await?;
+        let _turn = gate.lock().await;
+        volume.refresh().await?;
+        let batch = scattered(&volume.state, &sources, next);
         let Some(&last) = batch.last() else {
             return Ok(moved);
         };
@@ -220,13 +240,25 @@ async fn compact(volume: &mut Volume) -> Result<u64> {
             upkeep: true,
             ..Header::default()
         };
-        match volume.publish(header, contents, 0).await {
+        match volume.publish(header, &contents).await {
             Ok(()) => (moved, next) = (moved + bytes, last + 1),
-            // Someone may have changed these blocks. Read them again.
-            Err(error) if error.is::<Conflict>() => volume.refresh().await?,
+            // Another process may have changed these blocks. Read them again.
+            Err(error) if error.is::<Conflict>() => {}
             Err(error) => return Err(error),
         }
     }
+}
+
+/// The next blocks from `first` that are stored in these objects.
+fn scattered(state: &State, sources: &HashSet<String>, first: u32) -> Vec<u32> {
+    let numbers: HashSet<u32> = (0u32..)
+        .zip(&state.objects)
+        .filter(|(_, object)| sources.contains(&*object.key))
+        .map(|(i, _)| i)
+        .collect();
+    let blocks = state.map.iter_from(first);
+    let blocks = blocks.filter(|(_, place)| numbers.contains(&place.object));
+    blocks.map(|(block, _)| block).take(MOVE).collect()
 }
 
 /// Objects under `prefix` that a branch in `parent`, or a branch of that, still needs.
@@ -251,7 +283,7 @@ async fn needed(
             // Another database can have got the name first.
             Some(format) if format.parent != Some((name(parent), branch.seq)) => continue,
             Some(_) => oldest(client, &child).await?,
-            None if now() > branch.time_ms + UNFINISHED => continue,
+            None if hlc::wall() > branch.time_ms + UNFINISHED => continue,
             None => match load(client, parent, At::Commit(branch.seq)).await {
                 Err(error) if error.is::<Gone>() => bail!(Unfinished),
                 result => result?,
@@ -261,8 +293,8 @@ async fn needed(
         let used = (0u32..)
             .zip(&state.objects)
             .filter(|(i, _)| used.contains(i));
-        let used = used.map(|(_, object)| &object.key);
-        found.extend(used.filter(|key| key.starts_with(prefix)).cloned());
+        let used = used.map(|(_, object)| object.key.to_string());
+        found.extend(used.filter(|key| key.starts_with(prefix)));
         Box::pin(needed(client, &child, prefix, found)).await?;
     }
     Ok(())
@@ -290,6 +322,7 @@ async fn collect(
     name: &str,
     mut volume: Volume,
     keep: Duration,
+    gate: &Mutex<()>,
 ) -> Result<Report> {
     let base = base(name);
     let mut entries = checkpoints(client, &base).await?;
@@ -301,7 +334,7 @@ async fn collect(
         entries = checkpoints(client, &base).await?;
     }
     // A state between two checkpoints was replaced before the second was stored.
-    let limit = now().saturating_sub(keep.as_millis() as u64);
+    let limit = hlc::wall().saturating_sub(keep.as_millis() as u64);
     let floor = entries.iter().rfind(|entry| entry.time_ms <= limit);
     let mut report = Report {
         floor: volume.state.floor,
@@ -318,7 +351,7 @@ async fn collect(
         return Ok(report);
     }
     let deleted = volume.state.deleted;
-    update(&mut volume, |state| Header {
+    update(&mut volume, gate, |state| Header {
         size: state.size,
         floor: Some(floor),
         upkeep: !deleted,
@@ -342,13 +375,13 @@ async fn collect(
     let mut kept = HashSet::new();
     let mut unused = Vec::new();
     for (i, object) in (0u32..).zip(&old.objects) {
-        if !object.key.starts_with(&prefix) {
+        if !object.key.starts_with(&*prefix) {
             continue;
         }
-        if used.contains(&i) || pinned.contains(&object.key) || object.key == current {
-            kept.insert(object.key.clone());
+        if used.contains(&i) || pinned.contains(&*object.key) || *object.key == *current {
+            kept.insert(object.key.to_string());
         } else {
-            unused.push(object.key.clone());
+            unused.push(object.key.to_string());
         }
     }
     let past = entries.iter().filter(|entry| entry.seq < floor);
@@ -364,18 +397,18 @@ async fn collect(
         .buffer_unordered(16)
         .try_collect::<Vec<_>>()
         .await?;
-    update(&mut volume, |state| {
+    update(&mut volume, gate, |state| {
         let used = state.used();
         let used = (0u32..)
             .zip(&state.objects)
             .filter(|(i, _)| used.contains(i));
-        let used: HashSet<&String> = used.map(|(_, object)| &object.key).collect();
+        let used: HashSet<&str> = used.map(|(_, object)| &*object.key).collect();
         Header {
             size: state.size,
             collected: Some(floor),
             kept: kept
                 .iter()
-                .filter(|key| !used.contains(key))
+                .filter(|key| !used.contains(key.as_str()))
                 .cloned()
                 .collect(),
             upkeep: !deleted,

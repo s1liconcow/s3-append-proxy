@@ -9,7 +9,10 @@ if [ ! -x "$install/bin/kafka-server-start.sh" ]; then
   mkdir -p "$root/.tools"
   tmp=$(mktemp -d "$root/.tools/kafka-download.XXXXXXXX")
   trap 'rm -rf -- "$tmp"' EXIT
-  curl -fsSL --retry 3 "https://archive.apache.org/dist/kafka/4.4.0/$release.tgz" -o "$tmp/kafka.tgz"
+  for site in https://dlcdn.apache.org https://archive.apache.org/dist; do
+    # The archive has every release, but is sometimes very slow.
+    curl -fsSL --retry 5 --retry-all-errors --speed-limit 50000 --speed-time 30 "$site/kafka/4.4.0/$release.tgz" -o "$tmp/kafka.tgz" && break
+  done
   (cd "$tmp" && printf '%s  kafka.tgz\n' "$digest" | sha512sum -c - >&2)
   tar -xzf "$tmp/kafka.tgz" -C "$tmp" --no-same-owner
   mv -T -- "$tmp/$release" "$install"

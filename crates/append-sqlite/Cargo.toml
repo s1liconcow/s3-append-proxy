@@ -12,18 +12,20 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 anyhow.workspace = true
+axum.workspace = true
 bytes.workspace = true
 clap.workspace = true
 futures.workspace = true
 getrandom = "0.4"
 hex.workspace = true
+libc = "0.2"
 rusqlite = { version = "0.37", features = ["bundled"] }
 s3-proxy-client = { path = "../s3-proxy-client" }
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 append-proxy = { path = "../append-proxy" }
-axum.workspace = true
 object_store.workspace = true

@@ -78,6 +78,8 @@ class Gate(BaseHTTPRequestHandler):
         headers = dict(self.headers)
         gate = self.server
         commit = self.command == "POST" and "/journal/" in unquote(self.path)
+        # Without this, a renewed lease could be hit instead of a transaction.
+        commit = commit and b'"ids"' in body[:4096]
         fault = gate.fault if commit else None
         if fault in ("before", "after"):
             gate.fault = None
@@ -186,12 +188,33 @@ class Rig:
         threading.Thread(target=lambda: self.gate.serve_forever(.01), daemon=True).start()
         stack.callback(self.gate.shutdown)
         stack.callback(self.gate.release.set)
-        self.environment = dict(os.environ, APPEND_ENDPOINT=f"http://127.0.0.1:{self.gate.server_port}")
+        self.coordinator = None
+        # Otherwise time would decide when a client coordinates. Jepsen tests that.
+        self.environment = dict(
+            os.environ, APPEND_ENDPOINT=f"http://127.0.0.1:{self.gate.server_port}",
+            S3_APPEND_SQLITE_COORDINATION="standalone")
         self.direct = dict(os.environ, APPEND_ENDPOINT=f"http://127.0.0.1:{upstream}")
 
     def tool(self, *args):
         return subprocess.run([RELEASE / "append-sqlite", *args], env=self.direct, check=True,
                               capture_output=True, text=True, timeout=20).stdout
+
+    def coordinate(self):
+        """Start a coordinator, and wait until everyone can know of it."""
+        self.coordinator = self.stack.enter_context(process(
+            [RELEASE / "append-sqlite", "serve", "main", "--listen", "127.0.0.1:0", "--lease", "1s"],
+            env=self.environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True))
+        url = self.coordinator.stdout.readline().split()[-1]
+        if "coordinating" not in self.coordinator.stdout.readline():
+            raise RuntimeError("the coordinator failed to start")
+        if f"coordinator: {url}\n" not in self.tool("info", "main"):
+            raise RuntimeError("the journal does not name the coordinator")
+
+    def stop(self, kill):
+        self.coordinator.kill() if kill else self.coordinator.terminate()
+        self.coordinator.wait(timeout=10)
+        self.coordinator = None
 
     def commits(self):
         """The number of commits, or None if the stored history does not fit together."""
@@ -205,18 +228,24 @@ def put(key, value):
     return ["INSERT OR REPLACE INTO t VALUES (?, ?)", [key, value]]
 
 
-ACTIONS = ("write", "large", "overlap", "undo", "upkeep", "upkeep-overlap", "branch",
+ACTIONS = ("write", "large", "overlap", "merge", "skew", "undo", "upkeep", "upkeep-overlap", "branch",
            "branch-write", "delete-branch")
 FAULTS = ("before", "after", "crash-before", "crash-after")
+# These start a coordinator if there is none.
+LEADING = ("lead", "lead-stop", "lead-kill", "lead-kill-before", "lead-kill-after")
 
 
 def run(stack, mutant):
     rig = Rig(stack, mutant)
     model = {}
+    wide = {k: 0 for k in range(1, 6)}
     branches = {}
     witnesses = set()
     clients = []
     enabled = []
+    refused = -10
+    # A lease adds commits by time, so what depends on their number cannot be repeated.
+    led = False
     made = 0
     for step, line in enumerate(sys.stdin):
         req = json.loads(line)
@@ -233,6 +262,8 @@ def run(stack, mutant):
             random = Random(req["seed"])
             clients = [Client(rig, "main") for _ in range(CONTRACT["workers"])]
             clients[0].run("CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT)")
+            clients[0].run("CREATE TABLE wide(k INTEGER PRIMARY KEY, v INTEGER, pad BLOB)")
+            clients[0].run("INSERT INTO wide SELECT value, 0, zeroblob(3500) FROM json_each('[1,2,3,4,5]')")
             # Fill a journal object and more, so that maintenance has something to do.
             for i in range(CONTRACT["seed_commits"]):
                 model[i] = f"{i} " * 1500
@@ -246,6 +277,12 @@ def run(stack, mutant):
             key, value = random.randrange(90), f"step {step} " * random.randrange(1, 900)
             before = rig.commits()
             expected = 1
+            if op in LEADING and rig.coordinator is None:
+                rig.coordinate()
+                led = True
+            if op in ("overlap", "merge", "skew", "upkeep-overlap"):
+                # After a conflict, writers take turns for 2 s and would wait for each other.
+                time.sleep(max(0, refused + 2.2 - time.monotonic()))
             if op in ("write", "before", "after"):
                 rig.gate.fault = op if op != "write" else None
                 reply = writer.run("BEGIN", put(key, value), put(200, str(step)), "COMMIT")
@@ -269,7 +306,55 @@ def run(stack, mutant):
                 reply = writer.run("COMMIT")
                 check("atomicity", reply.get("error") == "SQLITE_BUSY_SNAPSHOT")
                 model[key] = value
+                refused = time.monotonic()
                 witnesses.add("refused")
+            elif op == "merge":
+                # Rows in pages of their own, so that both commits can stand. The first one
+                # makes the writer forget the pages of its last query, which would count.
+                check("contents", "rows" in other.run(["UPDATE wide SET v = ? WHERE k = 2", [-step]]))
+                writer.run("BEGIN", ["UPDATE wide SET v = ? WHERE k = 1", [step]])
+                check("contents", "rows" in other.run(["UPDATE wide SET v = ? WHERE k = 2", [step]]))
+                reply = writer.run("COMMIT")
+                check("atomicity", "rows" in reply)
+                wide.update({1: step, 2: step})
+                expected = 3
+                witnesses.add("merged")
+            elif op == "skew":
+                # Each changes a row after reading the one that the other changes.
+                read = "SELECT sum(v) FROM wide WHERE k IN (3, 4)"
+                writer.run("BEGIN", read, ["UPDATE wide SET v = ? WHERE k = 3", [-step]])
+                check("contents", "rows" in other.run("BEGIN", read, ["UPDATE wide SET v = ? WHERE k = 4", [step]], "COMMIT"))
+                reply = writer.run("COMMIT")
+                check("atomicity", reply.get("error") == "SQLITE_BUSY_SNAPSHOT")
+                wide[4] = step
+                refused = time.monotonic()
+                witnesses.add("skew-refused")
+            elif op == "lead":
+                expected = None
+            elif op in ("lead-stop", "lead-kill"):
+                rig.stop(kill=op == "lead-kill")
+                # The next transaction has to go on without it.
+                check("contents", "rows" in writer.run(put(key, value)))
+                model[key] = value
+                expected = None
+                witnesses.add(op)
+            elif op in ("lead-kill-before", "lead-kill-after"):
+                # It dies with a transaction in its hands. The writer finds out what became
+                # of that, and stores it itself if need be.
+                rig.gate.held.clear()
+                rig.gate.release.clear()
+                rig.gate.fault = "hold-" + op.rsplit("-")[-1]
+                writer.send("BEGIN", put(key, value), ["UPDATE wide SET v = v + 1 WHERE k = 5"], "COMMIT")
+                if not rig.gate.held.wait(10):
+                    raise TimeoutError("no commit arrived")
+                rig.gate.fault = None
+                rig.stop(kill=True)
+                rig.gate.release.set()
+                check("recovery", "rows" in writer.receive())
+                model[key] = value
+                wide[5] += 1
+                expected = None
+                witnesses.add(op)
             elif op in ("crash-before", "crash-after"):
                 rig.gate.held.clear()
                 rig.gate.release.clear()
@@ -295,9 +380,9 @@ def run(stack, mutant):
                     check("contents", "rows" in writer.run("COMMIT"))
                     model[key] = value
                     witnesses.add("commit-across-upkeep")
-                if re.search(r"main: moved [1-9]", report):
+                if not led and re.search(r"main: moved [1-9]", report):
                     witnesses.add("moved")
-                if re.search(r"main: .*removed [1-9]", report):
+                if not led and re.search(r"main: .*removed [1-9]", report):
                     witnesses.add("removed")
                 expected = None
             elif op == "branch":
@@ -320,12 +405,14 @@ def run(stack, mutant):
                 del branches[name]
                 expected = 0
                 witnesses.add("branch-deleted")
-            if expected is not None:
+            if expected is not None and not led:
                 check("publication", rig.commits() == before + expected)
         # A history that is already known to be wrong may not open any more.
         if all(checks.values()):
             fresh = Client(rig, "main")
             check("contents", all(c.rows() == model for c in (*clients, fresh)))
+            rows = [list(row) for row in wide.items()]
+            check("contents", all(c.run("SELECT k, v FROM wide").get("rows") == rows for c in (*clients, fresh)))
             check("contents", fresh.run("PRAGMA integrity_check").get("rows") == [["ok"]])
             fresh.kill()
             for name, rows in branches.items():
@@ -337,12 +424,17 @@ def run(stack, mutant):
         terminal = step == 12 or any(not c["ok"] for c in checks)
         names = [op for op in ACTIONS + FAULTS
                  if branches or op not in ("branch-write", "delete-branch")]
+        names += LEADING[1:] if rig.coordinator else LEADING
+        if rig.coordinator:
+            # The faults hit the coordinator instead of a writer, which has its own cases.
+            # Branches do not involve it.
+            names = [op for op in names if not op.startswith("crash") and "branch" not in op]
         enabled = [] if terminal else [
-            {"id": op, "kind": "fault" if op in FAULTS else "workload"} for op in names]
-        state = sha256(json.dumps([step, model, branches], sort_keys=True).encode()).hexdigest()
+            {"id": op, "kind": "fault" if op in FAULTS or op.startswith("lead-kill") else "workload"} for op in names]
+        state = sha256(json.dumps([step, model, wide, branches], sort_keys=True).encode()).hexdigest()
         print(json.dumps(dict(protocol=1, request_id=step, state=state, enabled=enabled, checks=checks,
                               witnesses=sorted(witnesses), terminal=terminal,
-                              observation={"commits": rig.commits(), "branches": len(branches)})), flush=True)
+                              observation={"commits": None if led else rig.commits(), "branches": len(branches)})), flush=True)
         if terminal:
             return
 
