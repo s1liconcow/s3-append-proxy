@@ -37,6 +37,7 @@ description: Add to files in cloud storage, and run shared folders, databases an
         <div class="panel" role="tabpanel" id="panel-{{ i.id }}" aria-labelledby="tab-{{ i.id }}">
           <h3>{{ i.name }}</h3>
           <p>{{ i.what }}</p>
+          <blockquote>{{ i.tech }}</blockquote>
           <ul>{% for p in i.points %}<li>{{ p }}</li>{% endfor %}</ul>
           {% if i.lang == "python" %}{% highlight python %}{{ i.code }}{% endhighlight %}{% else %}{% highlight sh %}{{ i.code }}{% endhighlight %}{% endif %}
           <a class="next" href="guide/{{ i.guide }}.html">Set it up step by step</a>
