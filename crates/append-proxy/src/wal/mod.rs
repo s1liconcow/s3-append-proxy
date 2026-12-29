@@ -483,21 +483,20 @@ impl Shard {
             check = Some((since, self.storage.load(known.as_ref()).await?));
         }
         let mut slot = self.index.lock().await;
-        let ahead = |(_, loaded): &(u64, Option<(Root, Version)>)| {
-            let rev = loaded.as_ref().map_or(0, |(root, _)| root.rev);
-            rev >= self.publishing.load(Ordering::Relaxed)
-                && slot.as_ref().is_some_and(|index| index.root.rev < rev)
-        };
-        if check.as_ref().is_some_and(ahead) {
+        let loaded = check.as_ref().and_then(|(_, loaded)| loaded.as_ref());
+        let rev = loaded.map_or(0, |(root, _)| root.rev);
+        let behind = |slot: &Option<Index>| slot.as_ref().is_none_or(|i| i.root.rev < rev);
+        if rev >= self.publishing.load(Ordering::Relaxed) && slot.is_some() && behind(&slot) {
             // Most likely this is what a commit here has just stored. It knows how the index
             // changes, which otherwise has to be made again.
             drop(slot);
-            // Others can check meanwhile.
+            // Others can check meanwhile, and the root need not stay in memory.
             drop(check_permit);
+            check = check.map(|(since, _)| (since, None));
             let _turn = self.turn.lock().await;
             slot = self.index.lock().await;
         }
-        if slot.is_none() {
+        if slot.is_none() || (check.as_ref().is_some_and(|c| c.1.is_none()) && behind(&slot)) {
             // The check tells nothing without what it was compared with.
             self.refresh(&mut slot).await?;
         } else if let Some((since, loaded)) = check {
