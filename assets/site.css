@@ -152,6 +152,7 @@ td { min-width: 90px; }
 .pick [role=tab][aria-selected=true] { background: var(--field); color: #0b0b10; }
 .panel h3 { font-size: 28px; margin: 0 0 8px; }
 .panel > p { max-width: 68ch; margin: 0 0 14px; }
+.panel blockquote { max-width: 68ch; margin: 0 0 18px; padding: 2px 0 2px 16px; border-left: 3px solid var(--green); color: var(--soft); font-size: 15px; }
 .panel ul { margin: 16px 0; padding-left: 20px; }
 .panel li { margin: 6px 0; }
 .panel li::marker { color: var(--green); }
