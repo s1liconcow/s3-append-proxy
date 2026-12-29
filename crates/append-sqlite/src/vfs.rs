@@ -408,7 +408,7 @@ impl Database {
                 Ok(state) => {
                     // SQLite reads the first page before anything tells what for.
                     let certain = match self.reveals(&state).await? {
-                        true => self.settle(Some(&turn), &state).await,
+                        true => self.hub.settle(Some(&turn), &state.base).await,
                         false => Ok(()),
                     };
                     snapshot = certain.is_ok().then_some(state);
@@ -495,18 +495,13 @@ impl Database {
         Ok(compare(&old, new).1)
     }
 
-    async fn settle(&self, turn: Option<&Turn>, snapshot: &Snapshot) -> Result<()> {
-        self.hub.settle(turn, &snapshot.base).await?;
-        self.hub.confirm(snapshot).await
-    }
-
     /// Wait until what a transaction has seen is stored. A writer need not do this,
     /// because it can only be stored after that. But nothing else may leave a transaction
     /// that could turn out never to have been.
     async fn ascertain(&mut self) -> c_int {
         if !self.certain {
-            let snapshot = &self.view.snapshot;
-            if let Err(error) = self.settle(self.turn.as_ref(), snapshot).await {
+            let base = &self.view.snapshot.base;
+            if let Err(error) = self.hub.settle(self.turn.as_ref(), base).await {
                 eprintln!("append-sqlite: {error:#}");
                 return ffi::SQLITE_BUSY_SNAPSHOT;
             }

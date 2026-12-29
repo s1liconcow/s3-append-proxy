@@ -1304,3 +1304,37 @@ fn a_slow_store_does_not_slow_down_scans_and_groups() {
         started.elapsed()
     );
 }
+
+#[test]
+fn a_query_of_the_first_page_is_not_stale() {
+    let (runtime, client) = slow_service();
+    for vfs in ["page-a", "page-b"] {
+        process(&runtime, &client, vfs, &with(Coordination::None));
+    }
+    let c1 = connect("page-a", "p").unwrap();
+    c1.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, v); INSERT INTO t VALUES(1,0),(2,0);")
+        .unwrap();
+    let c2 = connect("page-a", "p").unwrap();
+    let c3 = connect("page-b", "p").unwrap();
+    assert_eq!(number(&c3, "PRAGMA user_version"), 0);
+    // Two writers get in each other's way, so that writers take turns.
+    c1.execute_batch("BEGIN; SELECT * FROM t;").unwrap();
+    c2.execute_batch("UPDATE t SET v = v + 1").unwrap();
+    assert!(c1.execute_batch("UPDATE t SET v = v + 1; COMMIT").is_err());
+    let _ = c1.execute_batch("ROLLBACK");
+
+    c1.execute_batch("BEGIN").unwrap();
+    number(&c1, "SELECT sum(v) FROM t");
+    c2.execute_batch("BEGIN").unwrap();
+    number(&c2, "SELECT sum(v) FROM t");
+    // Another process commits, and is told so.
+    c3.execute_batch("PRAGMA user_version = 7").unwrap();
+    let writer = thread::spawn(move || c1.execute_batch("UPDATE t SET v = v + 1; COMMIT"));
+    thread::sleep(Duration::from_millis(6));
+    // This waits for the turn, which it keeps for the next transaction.
+    let _ = c2.execute_batch("UPDATE t SET v = v + 1");
+    let _ = c2.execute_batch("ROLLBACK");
+    let seen = number(&c2, "PRAGMA user_version");
+    let _ = writer.join().unwrap();
+    assert_eq!(seen, 7, "a query saw a state from before it began");
+}

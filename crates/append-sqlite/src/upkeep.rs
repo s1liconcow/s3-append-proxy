@@ -139,7 +139,13 @@ pub async fn branch(client: &AppendClient, from: &str, name: &str, at: At) -> Re
         },
         upload(client, &child, &state)
     );
-    listed?;
+    if let Err(error) = listed {
+        // Nothing names it, so nobody else would ever remove it.
+        if let Ok(start) = start {
+            let _ = retire(client, &start.key).await;
+        }
+        return Err(error);
+    }
     let start = start?;
     ensure!(
         hlc::wall() < started + UNFINISHED / 2,

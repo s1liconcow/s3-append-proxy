@@ -475,7 +475,7 @@ impl Shard {
     async fn fresh(&self) -> Result<MutexGuard<'_, Option<Index>>, ProxyError> {
         let since = self.tick();
         let fresh = || self.checked.load(Ordering::Relaxed) > since;
-        let _check = self.checks.acquire().await;
+        let check_permit = self.checks.acquire().await;
         let mut check = None;
         if !fresh() {
             let since = self.tick();
@@ -492,6 +492,8 @@ impl Shard {
             // Most likely this is what a commit here has just stored. It knows how the index
             // changes, which otherwise has to be made again.
             drop(slot);
+            // Others can check meanwhile.
+            drop(check_permit);
             let _turn = self.turn.lock().await;
             slot = self.index.lock().await;
         }

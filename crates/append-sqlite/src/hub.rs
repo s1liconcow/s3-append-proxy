@@ -422,9 +422,6 @@ pub struct Snapshot {
     /// Newer contents of some blocks, from transactions that are not stored yet.
     pub layer: Arc<BTreeMap<u32, Bytes>>,
     pub size: u64,
-    /// When this was taken, if another process can have committed something before then
-    /// that it does not contain. That does not matter to a transaction that is stored.
-    pub unchecked: Option<Instant>,
 }
 
 pub struct Hub {
@@ -826,7 +823,6 @@ impl Hub {
             },
             size: state.size,
             layer: Arc::default(),
-            unchecked: None,
             state,
         }
     }
@@ -853,22 +849,10 @@ impl Hub {
                 },
                 layer: Arc::new(view.layer),
                 size: view.size,
-                unchecked: None,
             });
         }
-        let now = Instant::now();
-        // While a commit is being stored, whether it succeeds tells more than a check now.
-        // The transaction can only be stored after it, and at the position after it.
-        let checked = {
-            let tip = self.tip();
-            tip.pending.is_empty() || tip.held.is_some() || tip.foreign().is_some()
-        };
-        if checked {
-            self.sync(now).await?;
-        }
+        self.sync(Instant::now()).await?;
         let snapshot = self.until(|tip| {
-            // What this was to follow can be stored by now.
-            let checked = checked || tip.checked.is_some_and(|checked| checked >= now);
             if tip.overlay.len() > SPECULATE || tip.shrinks() {
                 return None;
             }
@@ -882,7 +866,6 @@ impl Hub {
                 },
                 layer: Arc::new(layer.collect()),
                 size: tip.size(),
-                unchecked: (!checked).then_some(now),
             })
         });
         Ok(snapshot.await)
@@ -939,20 +922,6 @@ impl Hub {
             Some(ended.is_some_and(|&(_, stored)| stored >= order))
         });
         ensure!(stored.await, "what a transaction has read was never stored");
-        Ok(())
-    }
-
-    /// Make sure that a transaction which has settled began with everything that was stored
-    /// before. Fails if another process had committed something.
-    pub async fn confirm(self: &Arc<Self>, snapshot: &Snapshot) -> Result<()> {
-        let (Some(since), Some((epoch, _))) = (snapshot.unchecked, snapshot.base.accepted) else {
-            return Ok(());
-        };
-        self.sync(since).await?;
-        ensure!(
-            self.tip().epoch == epoch,
-            "another process has committed before the transaction began"
-        );
         Ok(())
     }
 

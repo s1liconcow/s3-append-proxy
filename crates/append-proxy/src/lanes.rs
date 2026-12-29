@@ -327,13 +327,19 @@ impl AppendService {
         };
         loop {
             let mut root = known.root();
-            let before = root.generation;
+            let (before, length) = (root.generation, root.length);
             let mut replies: Vec<Option<Reply>> = vec![None; jobs.len()];
-            loop {
-                let generation = root.generation;
+            // An append with an offset may only be on its way to a root that ends there. A
+            // later root with another length then proves that it was not stored. So it cannot
+            // follow another one of the same batch.
+            let place = |job: &Job| match job.write.input.expected_offset {
+                Some(at) if at == length => 1,
+                Some(_) => 0,
+                None => 2,
+            };
+            for turn in 0..3 {
                 for (job, reply) in jobs.iter().zip(&mut replies) {
-                    // One that was refused may follow another of this batch.
-                    if matches!(reply, Some(Ok(_))) {
+                    if place(job) != turn {
                         continue;
                     }
                     let write = std::slice::from_ref(&job.write);
@@ -342,9 +348,6 @@ impl AppendService {
                         Err(ProxyError::Backend) => return Err(ProxyError::Backend),
                         result => *reply = Some(result),
                     }
-                }
-                if root.generation == generation {
-                    break;
                 }
             }
             let fresh = jobs.iter().all(|job| job.started < known.since);
@@ -375,8 +378,22 @@ impl AppendService {
             self.put_metadata(&prepared.objects).await?;
             let since = lane.tick();
             let head = self.put_root(key, known.head.as_ref(), prepared).await?;
-            // Now everything holds that was decided from the new root.
-            lane.send_all(jobs, replies);
+            // Now everything holds that was decided from the new root. An append whose offset
+            // comes later may follow one that still waits.
+            let length = head.root.length;
+            let offset = |job: &Job| job.write.input.expected_offset;
+            let first = {
+                let queue = lane.queue.lock().unwrap();
+                let offsets = queue.iter().filter_map(|job| offset(job));
+                offsets.filter(|&at| at >= length).min()
+            };
+            for (job, reply) in jobs.iter().zip(replies) {
+                let follows = offset(job)
+                    .is_some_and(|at| at == length || first.is_some_and(|first| first < at));
+                if !matches!(reply, Some(Err(_))) || !follows {
+                    lane.send(job, reply.expect("every append was planned"));
+                }
+            }
             let head = Some(head);
             return Ok(Known { head, since });
         }
