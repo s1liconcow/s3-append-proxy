@@ -19,11 +19,11 @@ use s3_proxy_client::append::AppendClient;
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::{net::TcpListener, sync::Semaphore, task::JoinHandle};
 
 #[derive(Default)]
 pub struct Faults {
@@ -35,11 +35,36 @@ pub struct Faults {
     pub delay_appends: AtomicBool,
     /// The storage behind the service takes no more appends.
     pub full: AtomicBool,
+    /// The next read of an object whose path contains this waits for a permit.
+    held: Mutex<Vec<(String, Arc<Semaphore>)>>,
     pub injected: AtomicU64,
     seed: AtomicU64,
 }
 
 impl Faults {
+    /// Hold the next read of this object until the result gets a permit.
+    pub fn hold(&self, object: &str) -> Arc<Semaphore> {
+        let gate = Arc::new(Semaphore::new(0));
+        let entry = (object.to_owned(), gate.clone());
+        self.held.lock().unwrap().push(entry);
+        gate
+    }
+
+    /// Wait until reads have reached all but this many holds.
+    pub async fn holding(&self, left: usize) {
+        while self.held.lock().unwrap().len() > left {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    fn held(&self, request: &Request) -> Option<Arc<Semaphore>> {
+        let mut held = self.held.lock().unwrap();
+        let path = request.uri().path();
+        let index = (request.method() == Method::GET)
+            .then(|| held.iter().position(|(object, _)| path.contains(object)))??;
+        Some(held.remove(index).1)
+    }
+
     fn roll(&self) -> u64 {
         let n = self.seed.fetch_add(1, Ordering::Relaxed);
         let mut x = n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -57,6 +82,9 @@ impl Faults {
 async fn inject(State(faults): State<Arc<Faults>>, request: Request, next: Next) -> Response {
     let read = request.method() == Method::GET && request.uri().path().contains("pack");
     let post = request.method() == Method::POST;
+    if let Some(gate) = faults.held(&request) {
+        let _ = gate.acquire().await;
+    }
     if post && faults.delay_appends.load(Ordering::SeqCst) {
         let (parts, body) = request.into_parts();
         let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
