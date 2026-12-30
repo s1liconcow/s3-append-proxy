@@ -1118,11 +1118,15 @@ fn a_standalone_coordinator_replaces_a_client() {
     let at = || runtime.block_on(info(&client, "y")).unwrap().coordinator;
     let started = Instant::now();
     let before = at();
-    while at() == before && started.elapsed() < Duration::from_secs(5) {
+    // The client ends its lease before the other can take over, so there can be nobody.
+    let after = loop {
+        let now = at();
+        if now.is_some() && now != before {
+            break now;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "{now:?}");
         thread::sleep(Duration::from_millis(20));
-    }
-    let after = at();
-    assert!(after.is_some());
+    };
     for db in [&a, &b] {
         bump(db);
     }
