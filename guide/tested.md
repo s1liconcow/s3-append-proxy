@@ -109,7 +109,7 @@ A checker that never fails proves nothing. So we plant known bugs, as in mutatio
 | Acknowledged appends could be lost on an SSD shard after a 30-second S3 outage and then `kill -9` | Crash testing during a separate review | Fixed, with a regression test |
 | A read-only SQLite transaction could see changes that were refused later | Jepsen | Fixed |
 | A SQLite read through the coordinator could briefly miss a commit that another process had already seen, if the coordinator lost its storage connection right after storing that commit | Jepsen | Fixed: if a commit goes unanswered for too long, the coordinator checks the journal before it answers a read |
-| A shared file system gateway can briefly miss changes just after the journal moves to a new epoch | Randomized test in CI on macOS | Open: a fix is [in review](https://github.com/s1liconcow/s3-append-proxy/pull/26) |
+| A shared file system gateway could briefly miss changes just after the journal moved to a new epoch | Randomized test in CI on macOS | Fixed, with a test that forces the exact order of events |
 | A SQLite commit could be lost when the coordinator changed in the middle of a transaction | Unit test, before release | Fixed |
 | The Kafka broker stopped if electing a new Raft leader took more than about 2 seconds | Voter kill test in CI | Fixed: it waits up to 30 seconds |
 | 1 of 477 acknowledged Kafka transactions stayed invisible to `read_committed` consumers after a single broker was killed | Crash testing | Open: the logs point to Kafka's own transaction coordinator, not confirmed yet |
