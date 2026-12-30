@@ -60,7 +60,10 @@ if $demo; then
     "$fly" storage create --app "$app" --name "$app-log" --no-default-permissions >/dev/null
     secrets=$("$fly" secrets list --app "$app" --json)
   fi
-  has AWS_ACCESS_KEY_ID && has AWS_SECRET_ACCESS_KEY || { echo "Missing Tigris credentials" >&2; exit 1; }
+  if ! has AWS_ACCESS_KEY_ID || ! has AWS_SECRET_ACCESS_KEY; then
+    echo "Missing Tigris credentials" >&2
+    exit 1
+  fi
 elif has DEMO_PEER_KEY; then
   echo "Use sqlite mode to update a demo app." >&2
   exit 1
