@@ -178,6 +178,19 @@ PRAGMA s3append_hlc;
 PRAGMA s3append_after = 117870357428109312;
 ```
 
+## How fast it is on Cloudflare R2
+
+We measured an 8 MB database with an R2 bucket and one computer in the cloud:
+
+| What | Time or speed |
+| --- | --- |
+| Open it and read the first row | 0.6 seconds |
+| Read all of it | 1.7 seconds |
+| Read one random row | 0.13 seconds |
+| Save changes from 16 writers at once, in 4 programs | 20 per second |
+
+A coordinator was on. [All results](../crates/append-sqlite/README.md#on-cloudflare-r2-december-29-2026)
+
 ## Keep it tidy
 
 Long-running programs clean up old data by themselves. If yours start, write and stop, run this once a day:

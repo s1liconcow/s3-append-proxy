@@ -40,7 +40,7 @@ The linearizability checker works like Knossos or Porcupine: it searches for one
 - **Workload.** List-append transactions over eight keys, checked by [Elle](https://arxiv.org/abs/2003.10554) for strict serializability, the strongest standard isolation level.
 - **Faults.** Killed and paused processes, network partitions (single nodes, majorities and majority rings), nodes cut off from storage, and, in two of the setups, clocks up to 20 seconds wrong that run at different speeds.
 - **Setups.** In-process coordination, a standalone coordinator, no coordination, a mix of them, and all processes on one host. CI runs all five on every change to the code, plus one with a storage fault or partition every second.
-- **Result.** On the current code, 11 runs committed about 76,400 transactions. Ten had a storage fault or partition every second, and one had every fault plus clock skew. Every history was strictly serializable.
+- **Result.** After the last fix, 11 runs committed about 76,400 transactions. Ten had a storage fault or partition every second, and one had every fault plus clock skew. The [speed-up for remote buckets](https://github.com/s1liconcow/s3-append-proxy/pull/25) that followed got 16 more runs with storage and network faults at once. Every history was strictly serializable.
 - **Control.** One more setup allows stale reads on purpose, and Elle has to report the violation.
 
 Jepsen found two real bugs. In the first, a read-only transaction could see changes of a commit that was refused later. In the second, a read through the coordinator could miss a commit that another process had already seen. With a storage fault every second, 1 of 4 runs of the old code showed it. Both are fixed. [Details](../crates/append-sqlite/README.md#verification)
@@ -69,7 +69,7 @@ Differential testing sends the same requests to the original server and to ours,
 These tests run the release binaries and end them with SIGKILL, so nothing gets a chance to flush or clean up. Then a fresh process recovers, and we compare every acknowledged write.
 
 - **Shared WAL on RustFS.** After each of 39 benchmark trials we killed the proxy and then RustFS, restarted both on ext4 and checked 310,035 records and their positions. [Details](../docs/s2-benchmark.md)
-- **Shared WAL on Cloudflare R2.** Two proxies wrote 192 records while one was killed. Three runs on December 24, 2026, and a cold recovery matched every acknowledged receipt. [Details](../docs/shared-wal.md#real-bucket-qualification)
+- **Shared WAL on Cloudflare R2.** Two proxies wrote 192 records while one was killed. Three runs on December 24, 2026, and one more on December 29 after the speed-up. A cold recovery matched every acknowledged receipt each time. [Details](../docs/shared-wal.md#real-bucket-qualification)
 - **Raft failover.** We killed the leader of three voters while uploads to the bucket were blocked. The survivors elected a new leader and kept accepting writes. A new proxy then recovered all 24 records from the bucket alone. [Details](../docs/s2-benchmark.md#separate-raft-recovery-test)
 - **Deployment image.** Three voters run from the container image that our cloud setups install. With one stopped, the others continue and it catches up later. A voter whose disk was erased refuses to start.
 - **Redis.** We kill Redis and the append service together and replay the journal from SSD and from RustFS. Another test kills Redis before and after every single storage write of a checkpoint.
