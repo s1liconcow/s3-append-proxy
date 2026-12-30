@@ -3,10 +3,14 @@
 //! Backend requirements: strongly consistent GET, atomic create/update
 //! preconditions, and an exclusively owned prefix. Direct bucket GET returns
 //! the storage representation; the proxy presents concatenated virtual objects.
+mod ahead;
 mod gc;
+mod lanes;
 mod prepare;
 mod snapshots;
-use snapshots::{DirectoryCache, Head, Root};
+use ahead::{Ahead, Seen};
+use lanes::{overlap, Lanes};
+use snapshots::{DirectoryCache, Head, Publication, Root};
 pub mod s3;
 pub mod server;
 mod sessions;
@@ -31,6 +35,7 @@ use futures::{
     stream::{self, BoxStream},
     StreamExt, TryStreamExt,
 };
+use hashlink::LinkedHashMap;
 use object_store::{
     path::Path, GetOptions, GetRange, GetResult, ObjectStore, PutMode, PutOptions, UpdateVersion,
 };
@@ -39,9 +44,10 @@ use std::{
     borrow::Borrow,
     future::Future,
     ops::Range,
+    pin::pin,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -207,6 +213,16 @@ pub struct AppendReply {
     pub replayed: bool,
 }
 
+/// What the client of an append gets.
+#[derive(Serialize)]
+struct Answer {
+    #[serde(flatten)]
+    reply: AppendReply,
+    /// Parties whose offset was refused since the last append that asked.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    refused: Vec<String>,
+}
+
 pub struct ReadResult {
     pub full_length: u64,
     pub range: Range<u64>,
@@ -220,12 +236,23 @@ pub struct AppendService {
     store: Arc<dyn ObjectStore>,
     config: Config,
     directories: Arc<DirectoryCache>,
+    seen: Arc<Seen>,
+    lanes: Arc<Lanes>,
     flat_manifests: bool,
 }
 
 struct Write<'a> {
     input: AppendInput,
     committed: Option<&'a Receipt>,
+}
+
+impl Write<'_> {
+    fn new(input: AppendInput) -> Self {
+        Self {
+            input,
+            committed: None,
+        }
+    }
 }
 
 impl AppendService {
@@ -235,6 +262,8 @@ impl AppendService {
             store,
             config,
             directories: Arc::default(),
+            seen: Arc::default(),
+            lanes: Arc::default(),
             flat_manifests: false,
         })
     }
@@ -282,9 +311,11 @@ impl AppendService {
         .await
         .map_err(|_| ProxyError::Backend)??;
         if bytes.as_ref() == gc::TOMBSTONE {
+            self.seen.remove(key);
             return Err(ProxyError::Retired);
         }
-        let root = Root::decode(&bytes, &self.config)?;
+        let root = Arc::new(Root::decode(&bytes, &self.config)?);
+        self.seen.insert(key, &root);
         // The root commits to every immutable descendant by digest.
         let etag = format!("\"{}\"", digest_hex(&bytes));
         Ok(Some(Head {
@@ -306,7 +337,7 @@ impl AppendService {
             etag,
         } = self.head(key).await?;
         Ok(Snapshot {
-            manifest: root.materialize(self, None).await?,
+            manifest: Arc::unwrap_or_clone(root).materialize(self, None).await?,
             version,
             etag,
         })
@@ -326,18 +357,10 @@ impl AppendService {
         }
         let input = AppendInput::from_bytes(key, request_id, &payload, expected_offset);
         input.validate().map_err(core_error)?;
-        self.publish(
-            key,
-            payload,
-            &[Write {
-                input,
-                committed: None,
-            }],
-        )
-        .await
+        self.enqueue(key, input, payload).await
     }
 
-    // Single appends and ordered archive batches share one publication path.
+    // Ordered archive batches have an object to themselves.
     // A failed conditional write always causes fresh planning against the store.
     async fn publish(
         &self,
@@ -363,8 +386,9 @@ impl AppendService {
             }
             // A last CAS may have committed despite a lost response. Only
             // resolve existing receipts here, never issue another write.
-            if let Ok(Some(mut head)) = self.load(key).await {
-                if let Ok(reply) = head.root.plan(self, writes, &segment).await {
+            if let Ok(Some(head)) = self.load(key).await {
+                let mut root = Arc::unwrap_or_clone(head.root);
+                if let Ok(reply) = root.plan(self, writes, &segment).await {
                     if reply.replayed {
                         return Ok(reply);
                     }
@@ -384,36 +408,65 @@ impl AppendService {
         writes: &[Write<'_>],
         uploaded: &mut bool,
     ) -> Result<AppendReply, ProxyError> {
-        let (mut root, mode) = match self.load(key).await? {
-            Some(head) => (head.root, PutMode::Update(head.version)),
-            None => (Root::from(Manifest::default()), PutMode::Create),
+        let mut upload = pin!(async {
+            if !*uploaded {
+                self.put_immutable(segment, payload.clone()).await?;
+                *uploaded = true;
+            }
+            Ok::<_, ProxyError>(())
+        });
+        // Only a large batch gains much from an early start. Nobody waits for small ones,
+        // and storing them faster only makes more of them, in the way of new appends.
+        let (head, stored) = match payload.len() < EARLY {
+            true => (self.load(key).await, None),
+            false => overlap(self.load(key), &mut upload).await,
         };
+        let head = head?;
+        let root = head.as_ref().map(|head| (*head.root).clone());
+        let mut root = root.unwrap_or_default();
         let reply = root.plan(self, writes, segment).await?;
         if reply.replayed {
             return Ok(reply);
         }
         let prepared = root.prepare(self)?;
         let data = async {
-            if !*uploaded {
-                self.put_immutable(segment, payload.clone()).await?;
-                *uploaded = true;
+            match stored {
+                Some(result) => result,
+                None => upload.await,
             }
-            Ok::<_, ProxyError>(())
         };
-        let uploads: Vec<_> = prepared
-            .objects
+        tokio::try_join!(biased; data, self.put_metadata(&prepared.objects))?;
+        self.put_root(key, head.as_ref(), prepared).await?;
+        Ok(reply)
+    }
+
+    async fn put_metadata(&self, objects: &[(String, Bytes)]) -> Result<(), ProxyError> {
+        let uploads: Vec<_> = objects
             .iter()
             .map(|(path, bytes)| self.put_immutable(path, bytes.clone()))
             .collect();
-        let metadata = stream::iter(uploads)
+        stream::iter(uploads)
             .buffer_unordered(self.config.prefetch)
-            .try_collect::<()>();
-        tokio::try_join!(biased; data, metadata)?;
-        timeout(
+            .try_collect()
+            .await
+    }
+
+    /// Commit a root in place of the one that it was planned from.
+    async fn put_root(
+        &self,
+        key: &str,
+        old: Option<&Head>,
+        new: Publication,
+    ) -> Result<Head, ProxyError> {
+        let mode = old.map_or(PutMode::Create, |head| {
+            PutMode::Update(head.version.clone())
+        });
+        let etag = format!("\"{}\"", digest_hex(&new.bytes));
+        let result = timeout(
             self.config.io_timeout,
             self.store.put_opts(
                 &self.location(&manifest_key(key)),
-                prepared.root.into(),
+                new.bytes.into(),
                 PutOptions {
                     mode,
                     ..Default::default()
@@ -423,7 +476,13 @@ impl AppendService {
         .await
         .map_err(|_| ProxyError::Backend)?
         .map_err(|_| ProxyError::Backend)?;
-        Ok(reply)
+        let root = Arc::new(new.root);
+        self.seen.insert(key, &root);
+        Ok(Head {
+            root,
+            version: result.into(),
+            etag,
+        })
     }
 
     async fn put_immutable(&self, path: &str, bytes: Bytes) -> Result<(), ProxyError> {
@@ -469,14 +528,41 @@ impl AppendService {
         key: &str,
         range_header: Option<&str>,
     ) -> Result<ReadResult, ProxyError> {
-        self.read_head(self.head(key).await?, range_header).await
+        let (head, ahead) = self.head_and_ahead(key, range_header).await?;
+        self.read_head(head, ahead, range_header).await
     }
 
-    async fn read_head(&self, head: Head, range: Option<&str>) -> Result<ReadResult, ProxyError> {
+    async fn read_head(
+        &self,
+        head: Head,
+        ahead: Ahead,
+        range: Option<&str>,
+    ) -> Result<ReadResult, ProxyError> {
         let length = head.root.length;
         let selection = parse_range(range, length)?;
-        let entries = head.root.entries(self, selection, None).await?;
-        self.read_entries(length, entries, head.etag, range)
+        let root = Arc::unwrap_or_clone(head.root);
+        let entries = root.entries(self, selection, None).await?;
+        let segments = ahead.finish().await;
+        let service = self.clone();
+        read_entries(
+            length,
+            entries,
+            head.etag,
+            range,
+            &self.config,
+            |largest| window(&self.config, largest),
+            move |_, entry| {
+                // The entry comes from the root just read, and its digest is checked.
+                let bytes = segments.get(&entry.segment).cloned();
+                let service = service.clone();
+                async move {
+                    match bytes {
+                        Some(bytes) => Ok(bytes),
+                        None => service.segment_bytes(&entry).await,
+                    }
+                }
+            },
+        )
     }
 
     pub fn read_snapshot(
@@ -506,6 +592,7 @@ impl AppendService {
             etag,
             range_header,
             &self.config,
+            |largest| window(&self.config, largest),
             move |_, entry| {
                 let service = service.clone();
                 async move { service.segment_bytes(&entry).await }
@@ -540,6 +627,16 @@ impl AppendService {
     }
 }
 
+/// Archive batches from this size on are uploaded while their root is read.
+const EARLY: usize = 1 << 20;
+
+/// How many segments of up to this size to fetch at once. Small ones cost little memory,
+/// and otherwise each would cost a part of a round trip.
+fn window(config: &Config, largest: u64) -> usize {
+    let small = config.prefetch as u64 * (1 << 20) / largest.max(1);
+    config.prefetch.max(small.min(64) as usize)
+}
+
 fn manifest_etag(manifest: &Manifest) -> Result<String, ProxyError> {
     let encoded = serde_json::to_vec(manifest).map_err(|_| ProxyError::Corrupt)?;
     Ok(format!("\"{}\"", digest_hex(&encoded)))
@@ -551,6 +648,7 @@ fn read_entries<F, Fetch>(
     etag: String,
     range_header: Option<&str>,
     config: &Config,
+    window: impl FnOnce(u64) -> usize,
     fetch: F,
 ) -> Result<ReadResult, ProxyError>
 where
@@ -573,6 +671,8 @@ where
         })
         .collect();
     let duration = config.io_timeout;
+    let largest = selected.iter().map(|(_, entry, _)| entry.length).max();
+    let window = window(largest.unwrap_or(0));
     let stream = stream::iter(selected)
         .map(move |(generation, entry, slice)| {
             let length = entry.length;
@@ -588,7 +688,7 @@ where
                 Ok(bytes.slice(slice))
             }
         })
-        .buffered(config.prefetch)
+        .buffered(window)
         .boxed();
     Ok(ReadResult {
         full_length,
@@ -742,7 +842,12 @@ impl Backend {
     ) -> Result<Pinned<'_>, ProxyError> {
         match self {
             Self::Wal(service) => Ok(Pinned::Wal(service.view(key, range, head).await?)),
-            Self::Direct(service) => Ok(Pinned::Direct(service, service.head(key).await?)),
+            Self::Direct(service) => {
+                // HEAD needs no data.
+                let range = range.filter(|_| !head);
+                let (head, ahead) = service.head_and_ahead(key, range).await?;
+                Ok(Pinned::Direct(service, head, ahead))
+            }
             Self::Tiered(service) => Ok(Pinned::Tiered(service, service.record(key).await?)),
         }
     }
@@ -752,7 +857,7 @@ impl Backend {
 // same pinned root even if another writer commits during page selection.
 enum Pinned<'a> {
     Wal(wal::View),
-    Direct(&'a AppendService, Head),
+    Direct(&'a AppendService, Head, Ahead),
     Tiered(&'a tier::Tier, Arc<tier::Record>),
 }
 
@@ -760,7 +865,7 @@ impl Pinned<'_> {
     fn length(&self) -> u64 {
         match self {
             Self::Wal(view) => view.length,
-            Self::Direct(_, head) => head.root.length,
+            Self::Direct(_, head, _) => head.root.length,
             Self::Tiered(_, record) => record.manifest.length,
         }
     }
@@ -769,7 +874,7 @@ impl Pinned<'_> {
     fn etag(&self) -> &str {
         match self {
             Self::Wal(view) => &view.etag,
-            Self::Direct(_, head) => &head.etag,
+            Self::Direct(_, head, _) => &head.etag,
             Self::Tiered(_, record) => record.etag(),
         }
     }
@@ -782,7 +887,7 @@ impl Pinned<'_> {
     ) -> Result<ReadResult, ProxyError> {
         match self {
             Self::Wal(view) => Ok(view.read()),
-            Self::Direct(service, head) => service.read_head(head, range).await,
+            Self::Direct(service, head, ahead) => service.read_head(head, ahead, range).await,
             Self::Tiered(service, record) => {
                 service.read_committed(key, &record.manifest, etag, range)
             }
@@ -797,6 +902,30 @@ struct AppState {
     permits: Arc<Semaphore>,
     sessions: Arc<Semaphore>,
     internal: bool,
+    refusals: Arc<Refusals>,
+}
+
+/// Which parties had their offset refused, by object. The writer that wins cannot see
+/// this in the object, and may go on winning without knowing that there are others.
+#[derive(Default)]
+struct Refusals(Mutex<LinkedHashMap<String, Vec<String>>>);
+
+impl Refusals {
+    fn note(&self, key: &str, party: &str) {
+        let mut objects = self.0.lock().unwrap();
+        let mut parties = objects.remove(key).unwrap_or_default();
+        if parties.len() < 8 && !parties.iter().any(|other| other == party) {
+            parties.push(party.to_owned());
+        }
+        objects.insert(key.to_owned(), parties);
+        if objects.len() > 1024 {
+            objects.pop_front();
+        }
+    }
+
+    fn take(&self, key: &str) -> Vec<String> {
+        self.0.lock().unwrap().remove(key).unwrap_or_default()
+    }
 }
 
 pub fn router(service: Arc<AppendService>, bearer: Option<String>, max_inflight: usize) -> Router {
@@ -853,6 +982,7 @@ fn object_routes(
         permits: Arc::new(Semaphore::new(max_inflight.max(1))),
         sessions: Arc::new(Semaphore::new(max_inflight.max(1))),
         internal,
+        refusals: Arc::default(),
     };
     let mut router = Router::new();
     if !internal {
@@ -977,6 +1107,15 @@ async fn object_request(
                     })
             })
             .transpose()?;
+        let party = parts.headers.get("append-party");
+        let party = party
+            .map(|v| {
+                v.to_str()
+                    .ok()
+                    .filter(|party| (1..=128).contains(&party.len()))
+                    .ok_or_else(|| ProxyError::Invalid("invalid Append-Party header".into()))
+            })
+            .transpose()?;
         let payload = timeout(
             state.backend.config().io_timeout,
             to_bytes(body, state.backend.config().max_append_bytes),
@@ -984,13 +1123,22 @@ async fn object_request(
         .await
         .map_err(|_| ProxyError::RequestTimeout)?
         .map_err(|_| ProxyError::TooLarge)?;
-        let result = state.backend.append(&key, id, payload, offset).await?;
-        let status = if result.replayed {
+        let result = state.backend.append(&key, id, payload, offset).await;
+        let mut refused = Vec::new();
+        if let Some(party) = party {
+            match &result {
+                Ok(_) => refused = state.refusals.take(&key),
+                Err(ProxyError::Conflict(_)) => state.refusals.note(&key, party),
+                Err(_) => {}
+            }
+        }
+        let reply = result?;
+        let status = if reply.replayed {
             StatusCode::OK
         } else {
             StatusCode::CREATED
         };
-        return Ok((status, Json(result)).into_response());
+        return Ok((status, Json(Answer { reply, refused })).into_response());
     }
     let head = parts.method == Method::HEAD;
     let range = if head {

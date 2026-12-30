@@ -26,6 +26,8 @@
     "crates/append-core/src/lib.rs",
     "crates/append-proxy/src/gc.rs",
     "crates/append-proxy/src/snapshots.rs",
+    "crates/append-proxy/src/ahead.rs",
+    "crates/append-proxy/src/lanes.rs",
     "crates/append-proxy/src/lib.rs"
   ],
   "contract_files": [

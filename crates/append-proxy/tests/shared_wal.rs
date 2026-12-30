@@ -11,8 +11,11 @@ use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use http_body_util::BodyExt;
 use object_store::{
-    memory::InMemory, path::Path, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    memory::InMemory,
+    path::Path,
+    throttle::{ThrottleConfig, ThrottledStore},
+    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use std::{
     sync::{
@@ -796,4 +799,133 @@ async fn competing_writers_keep_large_groups_through_maintenance() {
             assert_eq!(read(reader, &format!("writer-{w}"), None).await, expected);
         }
     }
+}
+
+/// Requests that take as long as in a remote bucket. There, readers overlap with commits,
+/// maintenance and each other in every way.
+fn slow(store: Arc<dyn ObjectStore>) -> Arc<AppendService> {
+    let config = ThrottleConfig {
+        wait_get_per_call: Duration::from_millis(4),
+        wait_put_per_call: Duration::from_millis(9),
+        ..ThrottleConfig::default()
+    };
+    let store = ThrottledStore::new(store, config);
+    Arc::new(AppendService::new(Arc::new(store), Config::default()).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_beside_commits_have_everything_acknowledged_before() {
+    for (inline_bytes, commit_bytes) in [(0, 0), (300, 600)] {
+        let store = Arc::new(InMemory::new());
+        let options = Options {
+            inline_bytes,
+            commit_bytes,
+            compact_after: 4,
+            flush: Duration::ZERO,
+            ..opts()
+        };
+        let mut wals = Vec::new();
+        for _ in 0..2 {
+            let wal = Wal::open(slow(store.clone()), options.clone()).await;
+            wals.push(wal.unwrap());
+        }
+        let acked = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let mut writers = Vec::new();
+        for w in 0..6 {
+            let (wal, acked) = (wals[w % 2].clone(), acked.clone());
+            writers.push(tokio::spawn(async move {
+                for i in 0..25 {
+                    // Each record tells where it ends.
+                    let record = Bytes::from(format!("{w}:{i:<96}\n"));
+                    let id = format!("{w}-{i}");
+                    let reply = loop {
+                        match wal.append("k", &id, record.clone(), None).await {
+                            Ok(reply) => break reply,
+                            Err(ProxyError::Unavailable) => {}
+                            Err(error) => panic!("{error}"),
+                        }
+                    };
+                    let end = reply.receipt.offset + reply.receipt.length;
+                    acked.fetch_max(end as usize, Ordering::SeqCst);
+                }
+            }));
+        }
+        let mut others = Vec::new();
+        for r in 0..8 {
+            let (wal, acked, done) = (wals[r % 2].clone(), acked.clone(), done.clone());
+            others.push(tokio::spawn(async move {
+                let mut last: Vec<u8> = Vec::new();
+                while !done.load(Ordering::SeqCst) {
+                    let before = acked.load(Ordering::SeqCst);
+                    if before == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        continue;
+                    }
+                    let now = read(&wal, "k", None).await;
+                    assert!(now.len() >= before && now.starts_with(&last));
+                    let part = read(&wal, "k", Some(&format!("bytes={}-", before - 50))).await;
+                    let common = part.len().min(now.len() - (before - 50));
+                    assert_eq!(part[..common], now[before - 50..][..common]);
+                    last = now;
+                }
+            }));
+        }
+        for wal in wals.clone() {
+            let done = done.clone();
+            others.push(tokio::spawn(async move {
+                while !done.load(Ordering::SeqCst) {
+                    // It can lose against a commit of the other process.
+                    let _ = wal.maintain().await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }));
+        }
+        for writer in writers {
+            writer.await.unwrap();
+        }
+        done.store(true, Ordering::SeqCst);
+        for other in others {
+            other.await.unwrap();
+        }
+        let all = String::from_utf8(read(&wals[0], "k", None).await).unwrap();
+        assert_eq!(all.len(), 6 * 25 * 99);
+        for w in 0..6 {
+            let own = all.lines().filter(|l| l.starts_with(&format!("{w}:")));
+            let order: Vec<usize> = own.map(|l| l[2..].trim().parse().unwrap()).collect();
+            assert_eq!(order, (0..25).collect::<Vec<_>>());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn readers_share_checks_and_do_not_wait_for_commits() {
+    let config = ThrottleConfig {
+        wait_get_per_call: Duration::from_millis(80),
+        wait_put_per_call: Duration::from_millis(260),
+        ..ThrottleConfig::default()
+    };
+    let store = Arc::new(ThrottledStore::new(InMemory::new(), config));
+    let service = AppendService::new(store, Config::default()).unwrap();
+    let wal = Wal::open(Arc::new(service), opts()).await.unwrap();
+    for i in 0..3 {
+        let payload = Bytes::from(vec![i; 100]);
+        wal.append("k", &i.to_string(), payload, None)
+            .await
+            .unwrap();
+    }
+    let started = tokio::time::Instant::now();
+    let commit = wal.append("k", "last", "x".into(), None);
+    let reads = futures::future::join_all((0..40).map(|_| async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(read(&wal, "k", Some("bytes=0-99")).await == [0; 100]);
+        started.elapsed()
+    }));
+    let (reply, times) = tokio::join!(commit, reads);
+    reply.unwrap();
+    // One after the other would take 40 times 160 ms, after the commit of 520 ms.
+    assert!(
+        times.iter().max().unwrap() < &Duration::from_millis(400),
+        "{times:?}"
+    );
 }

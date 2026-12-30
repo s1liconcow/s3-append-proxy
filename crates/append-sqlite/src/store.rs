@@ -8,7 +8,7 @@ use bytes::Bytes;
 use futures::{stream, StreamExt, TryStreamExt};
 use s3_proxy_client::append::AppendClient;
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
@@ -174,6 +174,24 @@ impl Store {
             pieces.iter().for_each(|piece| piece.copy(&bytes, output));
         }
         Ok(())
+    }
+
+    /// Fetch what these blocks need that is not in memory yet.
+    pub async fn prefetch(&self, state: &State, blocks: std::ops::Range<u32>) -> Result<()> {
+        let places = blocks.filter_map(|block| state.map.get(block));
+        let places = places.filter(|&place| self.blocks.get(cached(state, place)).is_none());
+        let chunks: BTreeSet<_> = places
+            .flat_map(|place| {
+                let last = place.offset + BLOCK as u32 - 1;
+                [place.offset, last].map(|at| (place.object, at / CHUNK))
+            })
+            .collect();
+        let fetches = chunks.into_iter().map(|(object, chunk)| {
+            let object = &state.objects[object as usize];
+            async move { self.chunk(object, chunk, Some(1)).await.map(drop) }
+        });
+        let fetches = stream::iter(fetches).buffer_unordered(16);
+        fetches.try_collect().await
     }
 
     /// Fetch a chunk once for all who want it.

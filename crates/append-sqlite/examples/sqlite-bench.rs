@@ -35,6 +35,12 @@ fn main() -> Result<()> {
         }
         println!("load {mib} MiB: {:.2} s", ms(start) / 1e3);
     }
+    let db = connect(name)?;
+    let start = Instant::now();
+    let _: i64 = db.query_row("SELECT sum(length(body)) FROM t", [], |r| r.get(0))?;
+    println!("read all rows: {:.0} ms", ms(start));
+    drop(db);
+
     let start = Instant::now();
     let mut db = connect(name)?;
     let read = "SELECT length(body) FROM t WHERE id = ?1";
@@ -56,7 +62,7 @@ fn main() -> Result<()> {
         db.execute(update, [n * 104_729 % rows])?;
         n += 1;
     }
-    println!("one-row commits: {:.0}/s", n as f64 / ms(start) * 1e3);
+    println!("one-row commits: {:.2}/s", n as f64 / ms(start) * 1e3);
 
     let (start, mut n) = (Instant::now(), 0u64);
     let tx = db.transaction()?;
@@ -66,7 +72,7 @@ fn main() -> Result<()> {
     }
     drop(tx);
     println!(
-        "warm reads in one transaction: {:.0}/s",
+        "warm reads in one transaction: {:.2}/s",
         n as f64 / ms(start) * 1e3
     );
 

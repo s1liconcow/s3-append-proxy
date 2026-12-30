@@ -19,6 +19,10 @@ use crate::{endpoint_host, new_transport, request, RequestBody, Transport, QUERY
 pub struct AppendReply {
     pub receipt: Receipt,
     pub replayed: bool,
+    /// The parties of writers whose offset was refused shortly before. Only for
+    /// [`AppendClient::append_from`], and only if the service tells.
+    #[serde(default)]
+    pub refused: Vec<String>,
 }
 
 #[derive(Debug, Error)]
@@ -223,6 +227,20 @@ impl AppendClient {
         payload: Bytes,
         expected_offset: Option<u64>,
     ) -> Result<AppendReply, Error> {
+        self.append_from(key, request_id, payload, expected_offset, None)
+            .await
+    }
+
+    /// Like `append`, and tell the service of which party this writer is. If its offset is
+    /// refused, the next writer that names a party learns of it.
+    pub async fn append_from(
+        &self,
+        key: &str,
+        request_id: &str,
+        payload: Bytes,
+        expected_offset: Option<u64>,
+        party: Option<&str>,
+    ) -> Result<AppendReply, Error> {
         validate_request_id(request_id).map_err(|_| Error::Intent)?;
         if payload.is_empty() {
             return Err(Error::Intent);
@@ -252,6 +270,10 @@ impl AppendClient {
         );
         if let Some(offset) = expected_offset {
             headers.insert("append-offset", offset.into());
+        }
+        if let Some(party) = party {
+            let party = HeaderValue::from_str(party).map_err(|_| Error::Intent)?;
+            headers.insert("append-party", party);
         }
         timeout(self.config.timeout, async {
             let response = self.send(Method::POST, target, headers, payload).await?;
@@ -410,6 +432,80 @@ impl AppendClient {
                 return Err(Error::Response);
             }
             Ok(bytes)
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+
+    /// Read up to `limit` bytes from an offset on, and return them with the length of the
+    /// object. There are none at its end. Returns `None` for an absent object.
+    pub async fn read_from(
+        &self,
+        key: &str,
+        start: u64,
+        limit: usize,
+    ) -> Result<Option<(Bytes, u64)>, Error> {
+        let end = start.checked_add(limit as u64).ok_or(Error::Range)?;
+        if start == end {
+            return Err(Error::Range);
+        }
+        if self.is_local() {
+            let Some(length) = self.length(key).await? else {
+                return Ok(None);
+            };
+            let end = end.min(length);
+            if start >= end {
+                return Ok(Some((Bytes::new(), length)));
+            }
+            return Ok(Some((self.read_range(key, start..end).await?, length)));
+        }
+        let target = object_target(key)?;
+        let mut headers = without_validator();
+        headers.insert(
+            header::RANGE,
+            HeaderValue::from_str(&format!("bytes={start}-{}", end - 1)).expect("numeric range"),
+        );
+        timeout(self.config.timeout, async {
+            let response = self
+                .send(Method::GET, target, headers, Bytes::new())
+                .await?;
+            let status = response.status();
+            if status == StatusCode::NOT_FOUND {
+                // An answer that was read to its end leaves the connection to the next.
+                let _ = response_bytes(response, 4096).await;
+                return Ok(None);
+            }
+            let content_range = response
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok()?.strip_prefix("bytes "))
+                .and_then(|value| value.split_once('/'));
+            let content_range = content_range.map(|(range, total)| (range.to_owned(), total));
+            let total = content_range
+                .as_ref()
+                .and_then(|(_, total)| total.parse::<u64>().ok());
+            match status {
+                StatusCode::RANGE_NOT_SATISFIABLE => {
+                    let _ = response_bytes(response, 4096).await;
+                    let total = total.filter(|total| *total <= start);
+                    Ok(Some((Bytes::new(), total.ok_or(Error::Response)?)))
+                }
+                StatusCode::PARTIAL_CONTENT => {
+                    let total = total.filter(|total| *total > start);
+                    let total = total.ok_or(Error::Response)?;
+                    let end = end.min(total);
+                    let expected = format!("{start}-{}", end - 1);
+                    if content_range.is_none_or(|(range, _)| range != expected) {
+                        return Err(Error::Response);
+                    }
+                    let bytes = response_bytes(response, limit).await?;
+                    if bytes.len() as u64 != end - start {
+                        return Err(Error::Response);
+                    }
+                    Ok(Some((bytes, total)))
+                }
+                status => Err(Error::Status(status)),
+            }
         })
         .await
         .map_err(|_| Error::Timeout)?

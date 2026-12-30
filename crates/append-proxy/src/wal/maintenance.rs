@@ -78,12 +78,14 @@ impl Shard {
             }
         }
         rows.sort_unstable_by(|a, b| (&a.0.key, a.0.generation).cmp(&(&b.0.key, b.0.generation)));
+        let _turn = self.turn.lock().await;
         let mut slot = self.index.lock().await;
         let index = self.refresh(&mut slot).await?;
         if index.root.blocks.get(selected.clone()) != Some(&old) {
             return Ok(());
         }
-        let mut root = index.root.clone();
+        let (mut root, version) = (index.root.clone(), index.version.clone());
+        drop(slot);
         root.rev = root.rev.checked_add(1).ok_or(ProxyError::Full)?;
         let replacement = if rows.is_empty() {
             None
@@ -91,19 +93,18 @@ impl Shard {
             Some(self.storage.upload(root.rev, &rows, true, 0).await?)
         };
         root.blocks.splice(selected, replacement.clone());
-        let previous = index.version.clone();
-        // A lost reply may still have changed the root. Keep the cache empty
-        // until publication succeeds, even in the event of cancellation.
-        let mut index = slot.take().ok_or(ProxyError::Corrupt)?;
-        for b in old {
-            index.discarded.remove(&b.digest);
+        let version = self.replace(&root, version).await?;
+        let mut slot = self.index.lock().await;
+        if let Some(mut index) = slot.take_if(|index| index.root.rev < root.rev) {
+            for b in old {
+                index.discarded.remove(&b.digest);
+            }
+            if let Some(b) = replacement {
+                index.relocate(&b, rows.into_iter().map(|r| r.0))?;
+            }
+            (index.root, index.version) = (root, version);
+            self.install(&mut slot, index);
         }
-        if let Some(b) = replacement {
-            index.relocate(&b, rows.into_iter().map(|r| r.0))?;
-        }
-        index.version = self.storage.publish(&root, previous).await?;
-        index.root = root;
-        *slot = Some(index);
         Ok(())
     }
 
@@ -151,19 +152,20 @@ impl Shard {
     /// Once appends pause, publish a root without the payloads that have
     /// external copies. A busy shard does this as part of its next commit.
     async fn trim(&self) -> Result<(), ProxyError> {
+        let _turn = self.turn.lock().await;
         let mut slot = self.index.lock().await;
         let rev = self.refresh(&mut slot).await?.root.rev;
         if self.idle_rev.swap(rev, Ordering::Relaxed) != rev {
             return Ok(());
         }
         let mut index = slot.take().ok_or(ProxyError::Corrupt)?;
-        self.spill(&mut index);
+        self.spill(&index.root, &mut index.spills);
         if !index.spills.is_empty() {
             self.settle(&mut index, 0).await?;
             index.root.rev = rev.checked_add(1).ok_or(ProxyError::Full)?;
             index.version = self.storage.publish(&index.root, index.version).await?;
         }
-        *slot = Some(index);
+        self.install(&mut slot, index);
         Ok(())
     }
 

@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{ensure, Result};
 use bytes::Bytes;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 pub struct View {
     pub snapshot: Snapshot,
@@ -16,7 +16,21 @@ pub struct View {
     size: u64,
     /// Every block that the owner may have read and still know.
     pub reads: Blocks,
+    scans: [Scan; 2],
 }
+
+/// Reads of blocks one after the other. A few may be left out, because the owner knows
+/// them or they are of another kind.
+#[derive(Clone, Copy, Default)]
+struct Scan {
+    last: u32,
+    count: u32,
+    /// Everything before this block was asked for.
+    ahead: u32,
+}
+
+/// Blocks that a scan may leave out at once.
+const GAP: u32 = 16;
 
 impl View {
     pub fn new(snapshot: Snapshot) -> Self {
@@ -25,7 +39,35 @@ impl View {
             snapshot,
             dirty: BTreeMap::new(),
             reads: Blocks::default(),
+            scans: Default::default(),
         }
+    }
+
+    /// Note a read, and tell what a scan will probably read soon: at first a little, then up
+    /// to `limit` blocks.
+    pub fn scan(&mut self, block: u32, limit: u32) -> Option<Range<u32>> {
+        let follows = |scan: &Scan| (1..=GAP).contains(&block.wrapping_sub(scan.last));
+        let Some(i) = self.scans.iter().position(follows) else {
+            // Forget the one that was not used last. A scan also reads other blocks between.
+            self.scans.swap(0, 1);
+            self.scans[0] = Scan {
+                last: block,
+                ..Scan::default()
+            };
+            return None;
+        };
+        let scan = &mut self.scans[i];
+        (scan.last, scan.count) = (block, scan.count.saturating_add(1));
+        let window = scan.count.saturating_mul(8).min(limit);
+        let range = scan.ahead.max(block + 1)..block.saturating_add(window);
+        let due = scan.count >= 4 && scan.ahead <= block.saturating_add(window / 2);
+        if due && !range.is_empty() {
+            scan.ahead = range.end;
+        }
+        if i == 1 {
+            self.scans.swap(0, 1);
+        }
+        (due && !range.is_empty()).then_some(range)
     }
 
     /// Move to another state, and forget unwritten changes. The reads stay.
@@ -182,8 +224,7 @@ impl View {
         match frame.filter(|frame| frame.header.seq == snapshot.state.seq) {
             Some(frame) => {
                 let state = Arc::make_mut(&mut snapshot.state);
-                let length = frame.bytes.len();
-                state.apply(&store.base, &frame.header, frame.head, length);
+                state.apply(&store.base, frame);
                 snapshot.base.seq = state.seq;
                 snapshot.base.accepted = None;
                 snapshot.layer = Arc::default();

@@ -14,14 +14,14 @@ use std::{
     collections::{HashMap, VecDeque},
     ops::Range,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
 };
 use storage::{Block, Contents, Root, Row, Storage, Version, MAX_BLOCK};
 use tokio::{
-    sync::{mpsc, oneshot, watch, Mutex, RwLock},
+    sync::{mpsc, oneshot, watch, Mutex, MutexGuard, RwLock, Semaphore},
     task::JoinHandle,
     time::{timeout, Instant},
 };
@@ -75,6 +75,19 @@ struct Shard {
     storage: Storage,
     options: Options,
     index: Mutex<Option<Index>>,
+    /// Held by whoever replaces the root, from planning until the index has it too.
+    turn: Mutex<()>,
+    /// The revision that was last sent from here. The index may not have it yet.
+    publishing: AtomicU64,
+    /// The outcome of the last commit is not known.
+    doubt: AtomicBool,
+    /// The version of the last root in `index`, for those who do not hold it.
+    latest: std::sync::Mutex<Version>,
+    /// Counts steps, to tell which began first.
+    clock: AtomicU64,
+    /// `index` has everything that was committed before this step.
+    checked: AtomicU64,
+    checks: Semaphore,
     readers: Arc<RwLock<()>>,
     notify: watch::Sender<()>,
     /// Root revision seen by the previous maintenance pass.
@@ -88,8 +101,9 @@ struct Index {
     objects: HashMap<String, Log>,
     /// Background copies of committed inline blocks, by digest. Losing this
     /// map is harmless because the root still holds every payload.
-    spills: HashMap<String, JoinHandle<Result<(), ProxyError>>>,
+    spills: Spills,
 }
+type Spills = HashMap<String, JoinHandle<Result<(), ProxyError>>>;
 #[derive(Default)]
 struct Log {
     ids: HashMap<String, Arc<Record>>,
@@ -155,11 +169,19 @@ impl Wal {
             let storage = Storage {
                 service: service.clone(),
                 prefix: format!("wal/v1/{number}"),
+                headers: Arc::default(),
             };
             let shard = Arc::new(Shard {
                 storage,
                 options: options.clone(),
                 index: Mutex::new(None),
+                turn: Mutex::new(()),
+                publishing: AtomicU64::new(0),
+                doubt: AtomicBool::new(false),
+                latest: Default::default(),
+                clock: AtomicU64::new(1),
+                checked: AtomicU64::new(0),
+                checks: Semaphore::new(2),
                 readers: Arc::default(),
                 notify: watch::channel(()).0,
                 idle_rev: AtomicU64::new(0),
@@ -436,14 +458,67 @@ impl Pending {
 impl Shard {
     async fn refresh<'a>(&self, slot: &'a mut Option<Index>) -> Result<&'a mut Index, ProxyError> {
         let known = slot.as_ref().and_then(|c| c.version.as_ref());
-        let Some((root, version)) = self.storage.load(known).await? else {
-            return slot.as_mut().ok_or(ProxyError::Corrupt);
-        };
-        if slot
-            .as_ref()
-            .is_some_and(|c| c.root.rev == root.rev && c.version == version)
-        {
-            return Ok(slot.as_mut().unwrap());
+        let since = self.tick();
+        if let Some((root, version)) = self.storage.load(known).await? {
+            self.apply(slot, root, version).await?;
+        }
+        self.checked.fetch_max(since, Ordering::Relaxed);
+        slot.as_mut().ok_or(ProxyError::Corrupt)
+    }
+
+    fn tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// The index with everything that was committed before this call. Readers who wait
+    /// at the same time share a check, and none holds the index meanwhile.
+    async fn fresh(&self) -> Result<MutexGuard<'_, Option<Index>>, ProxyError> {
+        let since = self.tick();
+        let fresh = || self.checked.load(Ordering::Relaxed) > since;
+        let check_permit = self.checks.acquire().await;
+        let mut check = None;
+        if !fresh() {
+            let since = self.tick();
+            let known = self.latest.lock().unwrap().clone();
+            check = Some((since, self.storage.load(known.as_ref()).await?));
+        }
+        let mut slot = self.index.lock().await;
+        let loaded = check.as_ref().and_then(|(_, loaded)| loaded.as_ref());
+        let rev = loaded.map_or(0, |(root, _)| root.rev);
+        let behind = |slot: &Option<Index>| slot.as_ref().is_none_or(|i| i.root.rev < rev);
+        if rev >= self.publishing.load(Ordering::Relaxed) && slot.is_some() && behind(&slot) {
+            // Most likely this is what a commit here has just stored. It knows how the index
+            // changes, which otherwise has to be made again.
+            drop(slot);
+            // Others can check meanwhile, and the root need not stay in memory.
+            drop(check_permit);
+            check = check.map(|(since, _)| (since, None));
+            let _turn = self.turn.lock().await;
+            slot = self.index.lock().await;
+        }
+        if slot.is_none() || (check.as_ref().is_some_and(|c| c.1.is_none()) && behind(&slot)) {
+            // The check tells nothing without what it was compared with.
+            self.refresh(&mut slot).await?;
+        } else if let Some((since, loaded)) = check {
+            if let Some((root, version)) = loaded {
+                self.apply(&mut slot, root, version).await?;
+            }
+            self.checked.fetch_max(since, Ordering::Relaxed);
+        }
+        Ok(slot)
+    }
+
+    /// Move the index to a root, unless it is already there or further.
+    async fn apply(
+        &self,
+        slot: &mut Option<Index>,
+        root: Root,
+        version: Version,
+    ) -> Result<(), ProxyError> {
+        if slot.as_ref().is_some_and(|c| {
+            c.root.rev > root.rev || (c.root.rev == root.rev && c.version == version)
+        }) {
+            return Ok(());
         }
         let mut index = slot.take().unwrap_or_default();
         if !root.blocks.starts_with(&index.root.blocks) {
@@ -465,26 +540,32 @@ impl Shard {
         }
         index.root = root;
         index.version = version;
-        Ok(slot.insert(index))
+        self.install(slot, index);
+        Ok(())
+    }
+
+    fn install(&self, slot: &mut Option<Index>, index: Index) {
+        self.latest.lock().unwrap().clone_from(&index.version);
+        *slot = Some(index);
     }
 
     /// Copy every inline block that can no longer grow to its own object.
-    fn spill(&self, index: &mut Index) {
-        let last = index.root.blocks.len().saturating_sub(1);
+    fn spill(&self, root: &Root, copies: &mut Spills) {
+        let last = root.blocks.len().saturating_sub(1);
         let mut spills = HashMap::new();
         // Start copies in log order so a replayed schedule is deterministic.
-        for (i, block) in index.root.blocks.iter().enumerate() {
+        for (i, block) in root.blocks.iter().enumerate() {
             let growing = i == last && block.size <= self.options.inline_bytes as u64;
             if block.inline.is_empty() || growing {
                 continue;
             }
-            let task = index.spills.remove(&block.digest).unwrap_or_else(|| {
+            let task = copies.remove(&block.digest).unwrap_or_else(|| {
                 let (storage, block) = (self.storage.clone(), block.clone());
                 tokio::spawn(async move { storage.externalize(&block).await })
             });
             spills.insert(block.digest.clone(), task);
         }
-        index.spills = spills;
+        *copies = spills;
     }
 
     /// Drop inline payloads whose copies are durable. Wait for more copies,
@@ -525,24 +606,34 @@ impl Shard {
         Ok(())
     }
 
+    /// Publish a root that the index does not have yet.
+    async fn replace(&self, root: &Root, old: Version) -> Result<Version, ProxyError> {
+        // Without an answer, or when this is cut off, it may still be stored.
+        self.doubt.store(true, Ordering::Relaxed);
+        self.publishing.store(root.rev, Ordering::Relaxed);
+        let version = self.storage.publish(root, old).await?;
+        self.doubt.store(false, Ordering::Relaxed);
+        Ok(version)
+    }
+
     async fn attempt(&self, jobs: &[Job]) -> Result<Vec<Replies>, ProxyError> {
+        let _turn = self.turn.lock().await;
         let mut guard = self.index.lock().await;
-        if guard.is_none() {
+        if guard.is_none() || self.doubt.load(Ordering::Relaxed) {
             self.refresh(&mut guard).await?;
+            self.doubt.store(false, Ordering::Relaxed);
         }
-        let mut index = guard.take().ok_or(ProxyError::Corrupt)?;
+        let mut index = guard.as_mut().ok_or(ProxyError::Corrupt)?;
         let mut pending = Pending::default();
-        let mut replies: Vec<_> = jobs.iter().map(|job| pending.plan(&index, job)).collect();
+        let mut replies: Vec<_> = jobs.iter().map(|job| pending.plan(index, job)).collect();
         if pending.rows.is_empty() {
             // No CAS will validate this read-only result against other writers.
-            *guard = Some(index);
-            let latest = self.refresh(&mut guard).await?;
+            index = self.refresh(&mut guard).await?;
             pending = Pending::default();
-            replies = jobs.iter().map(|job| pending.plan(latest, job)).collect();
+            replies = jobs.iter().map(|job| pending.plan(index, job)).collect();
             if pending.rows.is_empty() {
                 return Ok(replies);
             }
-            index = guard.take().ok_or(ProxyError::Corrupt)?;
         }
         let rev = index.root.rev.checked_add(1).ok_or(ProxyError::Full)?;
         // A group within the commit limit takes one CAS that carries its
@@ -550,34 +641,61 @@ impl Shard {
         let limit = self.options.commit_limit();
         let size = storage::encoded_len(&pending.rows)?;
         let external = size > limit;
-        self.spill(&mut index);
+        self.spill(&index.root, &mut index.spills);
         let room = if external { limit } else { limit - size };
-        self.settle(&mut index, room).await?;
+        if let Err(error) = self.settle(index, room).await {
+            *guard = None;
+            return Err(error);
+        }
+        // Readers go on with the committed state until the next one is stored.
+        let (mut root, version) = (index.root.clone(), index.version.clone());
+        let mut spills = std::mem::take(&mut index.spills);
+        drop(guard);
         // Extend a small tail while it stays small. An external block absorbs
         // it too. Otherwise the tail freezes and is copied after this commit.
         let small = self.options.inline_bytes;
         let mut rows = Vec::new();
-        if let Some(old) = index.root.blocks.last().filter(|b| !b.inline.is_empty()) {
+        let mut replaced = None;
+        if let Some(old) = root.blocks.last().filter(|b| !b.inline.is_empty()) {
             let tail = old.inline.len();
             if tail <= small && size + tail <= if external { MAX_BLOCK } else { small } {
                 rows = self.storage.contents(old).await?;
-                index.discarded.remove(&old.digest);
-                index.root.blocks.pop();
+                replaced = root.blocks.pop();
             }
         }
         let previous = rows.len();
         rows.append(&mut pending.rows);
         let block = self.storage.upload(rev, &rows, false, limit).await?;
-        let mut iter = rows.into_iter().map(|r| r.0);
-        let pos = index.relocate(&block, iter.by_ref().take(previous))?;
-        index.add(&block, iter, self.options.retain_records, pos)?;
-        index.root.blocks.push(block);
-        index.root.rev = rev;
+        root.blocks.push(block.clone());
+        root.rev = rev;
         // The copy races this commit. Until the root lists it, its revision
         // protects it from sweeps, like any block uploaded ahead of a commit.
-        self.spill(&mut index);
-        index.version = self.storage.publish(&index.root, index.version).await?;
-        *guard = Some(index);
+        self.spill(&root, &mut spills);
+        let since = self.tick();
+        let version = self.replace(&root, version).await?;
+
+        let mut guard = self.index.lock().await;
+        if let Some(mut index) = guard.take_if(|index| index.root.rev < rev) {
+            let mut rows = rows.into_iter().map(|r| r.0);
+            let update = |index: &mut Index| {
+                if let Some(old) = replaced {
+                    index.discarded.remove(&old.digest);
+                }
+                let pos = index.relocate(&block, rows.by_ref().take(previous))?;
+                index.add(&block, rows, self.options.retain_records, pos)
+            };
+            // The commit is stored whatever this finds. It is only read again then.
+            match update(&mut index) {
+                Ok(()) => {
+                    (index.root, index.version) = (root, version);
+                    index.spills = spills;
+                    self.install(&mut guard, index);
+                    self.checked.fetch_max(since, Ordering::Relaxed);
+                }
+                Err(error) => tracing::error!(%error, "WAL index will be read again"),
+            }
+        }
+        drop(guard);
         self.notify.send_replace(());
         Ok(replies)
     }

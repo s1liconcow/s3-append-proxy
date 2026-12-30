@@ -340,14 +340,21 @@ impl Context {
             return Ok(hub);
         }
         let client = &self.client;
-        if !upkeep::exists(client, name).await? {
-            ensure!(make, "there is no database {name}");
-            if let Err(error) = upkeep::create(client, name).await {
-                // Someone else can create it at the same moment.
-                ensure!(upkeep::exists(client, name).await?, error);
+        upkeep::check_name(name)?;
+        let hub = match Hub::open(client, name, options).await? {
+            Some(hub) => hub,
+            None => {
+                ensure!(make, "there is no database {name}");
+                let created = upkeep::create(client, name).await;
+                let hub = Hub::open(client, name, options).await?;
+                match (hub, created) {
+                    // Someone else can create it at the same moment.
+                    (Some(hub), _) => hub,
+                    (None, Err(error)) => return Err(error),
+                    (None, Ok(())) => bail!("there is no database {name}"),
+                }
             }
-        }
-        let hub = Hub::open(client, name, options).await?;
+        };
         *slot = Arc::downgrade(&hub);
         Ok(hub)
     }
@@ -692,6 +699,12 @@ unsafe extern "C" fn read(
             let result = database.view.read_at(&database.hub.store, offset, output);
             if let Err(error) = database.context.runtime.block_on(result) {
                 return code(Err(error), ffi::SQLITE_IOERR_READ);
+            }
+            let block = (offset / BLOCK as u64) as u32;
+            if let Some(blocks) = database.view.scan(block, database.hub.horizon()) {
+                let state = database.view.snapshot.state.clone();
+                let runtime = &database.context.runtime;
+                database.hub.prefetch(runtime, state, blocks);
             }
             if (offset, output.len()) == PROBE {
                 database.probe(output);

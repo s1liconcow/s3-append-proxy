@@ -14,6 +14,8 @@
     "crates/append-core/Cargo.toml",
     "crates/append-core/src/lib.rs",
     "crates/append-proxy/Cargo.toml",
+    "crates/append-proxy/src/ahead.rs",
+    "crates/append-proxy/src/lanes.rs",
     "crates/append-proxy/src/lib.rs",
     "crates/append-proxy/src/sessions.rs",
     "crates/append-proxy/src/wal/mod.rs",

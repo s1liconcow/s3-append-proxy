@@ -16,7 +16,8 @@
 use crate::{
     hlc, host,
     journal::{
-        blocks, load, next, publish, At, Conflict, Frame, Gone, Header, Lease, State, BLOCK, PAGE,
+        blocks, find, load, next, publish, At, Conflict, Frame, Gone, Header, Lease, State, BLOCK,
+        PAGE,
     },
     map::Blocks,
     remote::{Refusal, Remote},
@@ -30,6 +31,7 @@ use bytes::Bytes;
 use s3_proxy_client::append::AppendClient;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
+    ops::Range,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex, MutexGuard, PoisonError,
@@ -37,6 +39,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
+    runtime::Handle,
     sync::{oneshot, Notify, OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
     time::{sleep, timeout},
@@ -75,16 +78,18 @@ const DOUBT: std::ops::RangeInclusive<Duration> =
     Duration::from_millis(200)..=Duration::from_secs(2);
 /// Hosts' clocks may differ by this much before an old lease is mistaken.
 const SKEW: u64 = 60_000;
+/// How many checks for newer commits run at once.
+const CHECKS: u32 = 2;
 
 /// The parts of the first page's header that every commit changes, and those that
 /// describe the size and the free pages.
-const COUNTER: std::ops::Range<usize> = 24..28;
-const PAGES: std::ops::Range<usize> = 28..40;
-const STAMP: std::ops::Range<usize> = 92..100;
+const COUNTER: Range<usize> = 24..28;
+const PAGES: Range<usize> = 28..40;
+const STAMP: Range<usize> = 92..100;
 
 /// Which of the shared parts of the first block differ: (pages, anything else).
 pub fn compare(old: &[u8], new: &[u8]) -> (bool, bool) {
-    let same = |range: std::ops::Range<usize>| old[range.clone()] == new[range];
+    let same = |range: Range<usize>| old[range.clone()] == new[range];
     let rest = same(0..COUNTER.start) && same(PAGES.end..STAMP.start) && same(STAMP.end..BLOCK);
     (!same(PAGES), !rest)
 }
@@ -171,6 +176,18 @@ struct Election {
     leader: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
 }
 
+/// The last commit with transactions.
+#[derive(Clone, Copy, Default)]
+struct Group {
+    /// Its transactions and those that already waited for the next one.
+    count: usize,
+    time: Duration,
+    end: Option<Instant>,
+    /// Commits to go before waiting for its writers again, and after the next failure.
+    rest: u32,
+    pause: u32,
+}
+
 pub struct Tip {
     /// After everything that is known to be stored.
     pub state: Arc<State>,
@@ -184,6 +201,8 @@ pub struct Tip {
     pace: Duration,
     /// When a check began that found nothing newer.
     checked: Option<Instant>,
+    /// How long the last such check took.
+    check_time: Duration,
     /// Counts everything that changed the contents, stored or not.
     order: u64,
     /// Which of these each recent position contains.
@@ -202,6 +221,9 @@ pub struct Tip {
     epochs: VecDeque<(u64, u64)>,
     publishing: bool,
     renew: bool,
+    group: Group,
+    /// The commit that is being stored renews the lease.
+    renewing: bool,
     pub ring: VecDeque<Arc<Frame>>,
     ring_bytes: usize,
     hot: Option<Instant>,
@@ -231,6 +253,7 @@ impl Tip {
             sent: None,
             pace: Duration::ZERO,
             checked: None,
+            check_time: Duration::ZERO,
             order: 0,
             last: HashMap::new(),
             pages: 0,
@@ -241,6 +264,8 @@ impl Tip {
             epochs: VecDeque::new(),
             publishing: false,
             renew: false,
+            renewing: false,
+            group: Group::default(),
             ring: VecDeque::new(),
             ring_bytes: 0,
             hot: None,
@@ -469,22 +494,32 @@ pub struct Hub {
     /// Connections.
     users: AtomicUsize,
     tip: Mutex<Tip>,
-    check: tokio::sync::Mutex<()>,
+    /// Checks of whether the tip is the latest, see `sync`.
+    checks: Semaphore,
     /// Held for each commit, so that maintenance gets its turn too.
     gate: Arc<tokio::sync::Mutex<()>>,
     turns: Arc<Semaphore>,
     /// Something was stored or dropped, or a lease has changed.
     progress: Notify,
+    /// A transaction was accepted.
+    arrival: Notify,
     remote: Mutex<Option<(String, Arc<Remote>)>>,
     /// The term of a coordinator that did not answer, and when to try again.
     silent: Mutex<Option<(String, Instant)>>,
 }
 
 impl Hub {
-    pub async fn open(client: &AppendClient, name: &str, options: &Options) -> Result<Arc<Self>> {
+    /// Returns `None` if there is no such database.
+    pub async fn open(
+        client: &AppendClient,
+        name: &str,
+        options: &Options,
+    ) -> Result<Option<Arc<Self>>> {
         let store = Store::new(client, name, options.cache);
         let started = Instant::now();
-        let state = load(client, &store.base, At::Latest).await?;
+        let Some(state) = find(client, &store.base, At::Latest).await? else {
+            return Ok(None);
+        };
         ensure!(!state.deleted, "this database was deleted");
         let mut tip = Tip::new(state);
         // Rather ask a coordinator, if there is one.
@@ -494,19 +529,20 @@ impl Hub {
             // first anyway, and then it is in the cache.
             tip.first = first(&store, &tip.state).await.ok();
         }
-        Ok(Arc::new(Self {
+        Ok(Some(Arc::new(Self {
             name: name.to_owned(),
             store,
             options: options.clone(),
             users: AtomicUsize::new(0),
             tip: Mutex::new(tip),
-            check: Default::default(),
+            checks: Semaphore::new(CHECKS as usize),
             gate: Default::default(),
             turns: Arc::new(Semaphore::new(1)),
             progress: Notify::new(),
+            arrival: Notify::new(),
             remote: Mutex::default(),
             silent: Mutex::default(),
-        }))
+        })))
     }
 
     pub fn tip(&self) -> MutexGuard<'_, Tip> {
@@ -576,6 +612,17 @@ impl Hub {
         *silent = Some((remote.term.clone(), Instant::now() + REST));
     }
 
+    /// Read ahead of a scan. If this fails, the scan finds out itself.
+    pub fn prefetch(self: &Arc<Self>, runtime: &Handle, state: Arc<State>, blocks: Range<u32>) {
+        let hub = self.clone();
+        runtime.spawn(async move { drop(hub.store.prefetch(&state, blocks).await) });
+    }
+
+    /// The most that is read ahead of a scan, in blocks. The cache must hold it for a while.
+    pub fn horizon(&self) -> u32 {
+        (self.options.cache / 16 / BLOCK).min(1024) as u32
+    }
+
     /// Move the tip over a commit, unless it is there already.
     pub fn advance(&self, frame: Arc<Frame>) {
         self.step(&mut self.tip(), frame, None);
@@ -591,7 +638,7 @@ impl Hub {
         let contents = contents.or(known.as_ref());
         let size = tip.state.size;
         let state = Arc::make_mut(&mut tip.state);
-        state.apply(&self.store.base, header, frame.head, frame.bytes.len());
+        state.apply(&self.store.base, &frame);
         hlc::observe(state.hlc);
         tip.seen = Instant::now();
         if let Some(contents) = contents {
@@ -649,7 +696,11 @@ impl Hub {
 
     /// Remember whether another process could reach this one as the coordinator.
     fn witness(&self, tip: &mut Tip, header: &Header) {
-        let host = header.host.as_deref();
+        self.met(tip, header.host.as_deref());
+    }
+
+    /// Remember a commit of another process, on some host.
+    fn met(&self, tip: &mut Tip, host: Option<&str>) {
         let near = host.is_some_and(|at| at == host::here() || self.options.listen.is_some());
         let when = match near {
             true => &mut tip.election.company,
@@ -785,8 +836,11 @@ impl Hub {
         if fresh(&self.tip()) {
             return deleted(&self.tip());
         }
-        // Everybody who waits here is served by the next check.
-        let _one = self.check.lock().await;
+        // Everybody who waits here is served by the next check. It does not wait for the one
+        // before if that takes long.
+        let fast = self.tip().check_time < Duration::from_millis(10);
+        let permits = if fast { CHECKS } else { 1 };
+        let _permit = self.checks.acquire_many(permits).await?;
         if fresh(&self.tip()) {
             return deleted(&self.tip());
         }
@@ -815,6 +869,7 @@ impl Hub {
         }
         let mut tip = self.tip();
         tip.checked = tip.checked.max(Some(started));
+        tip.check_time = started.elapsed();
         deleted(&tip)
     }
 
@@ -876,8 +931,7 @@ impl Hub {
             let own = Arc::make_mut(&mut state);
             for frame in &view.frames {
                 ensure!(frame.header.seq == own.seq, "commits out of order");
-                let base = &self.store.base;
-                own.apply(base, &frame.header, frame.head, frame.bytes.len());
+                own.apply(&self.store.base, frame);
             }
             ensure!(own.seq == view.seq, "the coordinator is behind");
             ensure_exists(own)?;
@@ -1155,6 +1209,7 @@ impl Hub {
                 tip.first = Some(first);
             }
         };
+        self.arrival.notify_one();
         // The next writer can start from this transaction while it is being stored.
         drop(turn);
         let result = result.await;
@@ -1170,6 +1225,7 @@ impl Hub {
     /// Store accepted transactions until there are none.
     async fn publish(self: Arc<Self>) {
         loop {
+            self.gather().await;
             let gate = self.gate.lock().await;
             let (at, header, contents) = {
                 let mut tip = self.tip();
@@ -1178,6 +1234,7 @@ impl Hub {
                     return;
                 }
                 tip.renew = false;
+                tip.renewing = tip.held.is_some();
                 let doubt = (2 * tip.pace).clamp(*DOUBT.start(), *DOUBT.end());
                 let again = tip.sent.is_some_and(|(seq, _)| seq == tip.state.seq);
                 // An attempt before this one may still turn out to be stored.
@@ -1209,20 +1266,28 @@ impl Hub {
             let (started, wall) = (Instant::now(), hlc::wall());
             let lease = header.lease.clone();
             let changed = !header.ids.is_empty();
+            let count = header.ids.len();
             let sending = || {
                 let mut tip = self.tip();
                 if tip.sent.is_none_or(|(seq, _)| seq != at.0) {
                     tip.sent = Some((at.0, Instant::now()));
                 }
             };
-            match publish(client, base, at, header, &contents, INLINE, sending).await {
-                Ok(frame) => {
+            let result = publish(client, base, at, header, &contents, INLINE, sending).await;
+            self.tip().renewing = false;
+            match result {
+                Ok((frame, refused)) => {
                     let mut tip = self.tip();
                     if let Some((_, sent)) = tip.sent {
                         // Follow at once if it takes longer.
                         let took = sent.elapsed().min(*DOUBT.end());
                         tip.pace = took.max((3 * tip.pace + took) / 4);
                     }
+                    // They do not show in the journal, and would lose again and again
+                    // against this process, which always knows first where it ends.
+                    refused
+                        .iter()
+                        .for_each(|host| self.met(&mut tip, Some(host)));
                     self.step(&mut tip, Arc::new(frame), Some(&contents));
                     if let (Some(lease), Some(held)) = (lease, &mut tip.held) {
                         if held.keeps(&lease) {
@@ -1233,6 +1298,9 @@ impl Hub {
                         }
                     }
                     if changed {
+                        tip.group.count = count + tip.pending.len();
+                        tip.group.time = started.elapsed();
+                        tip.group.end = Some(Instant::now());
                         self.elect(&mut tip);
                     }
                     self.maintain(&mut tip);
@@ -1252,6 +1320,60 @@ impl Hub {
             self.progress.notify_waiters();
             drop(gate);
         }
+    }
+
+    /// Writers whose transactions were just stored often have the next one at once. Let them
+    /// catch up with the first of them, or each group would have to wait for the commit of
+    /// the other.
+    async fn gather(&self) {
+        let (mut waiting, step, end) = {
+            let mut tip = self.tip();
+            let waiting = tip.pending.len();
+            let group = &mut tip.group;
+            let recent = group.end.is_some_and(|end| end.elapsed() < group.time);
+            let step = group.time / 16;
+            if waiting == 0 || waiting >= group.count || !recent || step < Duration::from_millis(2)
+            {
+                return;
+            }
+            if group.rest > 0 {
+                group.rest -= 1;
+                return;
+            }
+            (waiting, step, Instant::now() + group.time / 2)
+        };
+        let before = waiting;
+        let all = async {
+            loop {
+                let arrival = self.arrival.notified();
+                {
+                    let tip = self.tip();
+                    if tip.pending.len() >= tip.group.count {
+                        return;
+                    }
+                }
+                arrival.await;
+            }
+        };
+        tokio::pin!(all);
+        while Instant::now() < end && timeout(step, &mut all).await.is_err() {
+            // Each of them first checks whether it has the latest state.
+            let checking = self.checks.available_permits() < CHECKS as usize;
+            let now = self.tip().pending.len();
+            if std::mem::replace(&mut waiting, now) == now && !checking {
+                break;
+            }
+        }
+        let mut tip = self.tip();
+        let came = tip.pending.len() > before;
+        let group = &mut tip.group;
+        // If nobody came, do not wait for a while.
+        group.pause = if came {
+            0
+        } else {
+            (group.pause * 2).clamp(1, 16)
+        };
+        group.rest = group.pause;
     }
 
     fn maintain(&self, tip: &mut Tip) {
@@ -1354,7 +1476,7 @@ impl Hub {
             let asks = header.leave.is_some();
             let (client, base) = (&self.store.client, &self.store.base);
             match publish(client, base, at, header, &BTreeMap::new(), 0, || ()).await {
-                Ok(frame) => self.advance(Arc::new(frame)),
+                Ok((frame, _)) => self.advance(Arc::new(frame)),
                 Err(error) if error.is::<Conflict>() => {
                     if asks {
                         since = None;
@@ -1402,7 +1524,8 @@ impl Hub {
                 return Some(Err(Refusal::Moved));
             };
             let left = held.left();
-            if left < Duration::from_millis(held.lease.ms / 2) && !tip.renew {
+            let renews = tip.renew || tip.renewing;
+            if left < Duration::from_millis(held.lease.ms / 2) && !renews {
                 tip.renew = true;
                 self.kick(tip);
             }
@@ -1467,7 +1590,7 @@ impl Hub {
             };
             let (client, base) = (&self.store.client, &self.store.base);
             match publish(client, base, at, header, &BTreeMap::new(), 0, || ()).await {
-                Ok(frame) => {
+                Ok((frame, _)) => {
                     self.advance(Arc::new(frame));
                     return Ok(());
                 }

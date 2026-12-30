@@ -187,7 +187,7 @@ What removal frees depends on the append service:
 
 ## Measured on December 25, 2026
 
-One 4-CPU virtual machine ran the benchmark, the append service and RustFS as the bucket. Single short runs with rows of 1 KB, so treat small differences as noise. The last column delays every response of the bucket by 30 ms, as a slow or distant bucket would. No real bucket was measured.
+One 4-CPU virtual machine ran the benchmark, the append service and RustFS as the bucket. Single short runs with rows of 1 KB, so treat small differences as noise. The last column delays every response of the bucket by 30 ms, as a slow or distant bucket would. [Cloudflare R2 is below](#on-cloudflare-r2-december-29-2026), measured with a later version.
 
 | | SSD tier, 512 MiB | Bucket only, 128 MiB | Bucket with 30 ms delay |
 | --- | ---: | ---: | ---: |
@@ -236,6 +236,35 @@ These are the same modes in single runs of 6 seconds one after the other, with t
 A quarter of the readers in `in-process` mode are in the process that coordinates, and read from its memory.
 
 Repeat this with `cargo run --release -p append-sqlite --example sqlite-scale ENDPOINT NAME PROCESSES WRITERS READERS SECONDS`, with `S3_APPEND_SQLITE_COORDINATION` for the mode.
+
+### On Cloudflare R2, December 29, 2026
+
+The append service and the programs ran on one 4-CPU virtual machine in the cloud, with an R2 bucket in western North America. A read of a small object took 80 ms there and a write 260 ms (medians). "Before" is the version without the changes made for such buckets. Both ran at the same time against the same bucket. The numbers are averages of two or three short runs, which differed by up to a third.
+
+| 8 MiB of rows of 1 KB, one connection | Before | Now |
+| --- | ---: | ---: |
+| Load | 4.9 s | 3.4 s |
+| Open and read the first row | 1.9 s | 0.6 s |
+| Read all rows, not cached | 24.4 s | 1.7 s |
+| Random row, mostly not cached (median) | 120 ms | 130 ms |
+| Commits of one row | 1.1/s | 1.3/s |
+| Branch, open the branch and write to it | 7.0 s | 3.2 s |
+
+The difference for random rows is within the noise. Random reads fetch what they did before.
+
+| Many connections | Before | Now |
+| --- | ---: | ---: |
+| 16 writers in one process, own rows | 12/s | 18/s |
+| The same, same table | 5/s | 7/s |
+| 16 writers and 16 readers in 4 processes, own rows | 4/s | 20/s |
+| The slowest 1% of these commits | 16 s | 3.2 s |
+| The same, same table | 10/s | 20/s |
+| 8 writers and 16 readers in 4 processes without a coordinator, own rows | 2/s | 3.5/s |
+| The same, same table | 2/s | 2/s |
+
+Without a coordinator, more commits get through, but the median one takes longer (2.5 s instead of 1.4 s), since processes now take turns more evenly. Loads and commits with several statements gain more than many small commits, because a bucket stores only a few objects one after another per second. Put a coordinator, larger transactions or the SSD tier in front of R2 if you commit often.
+
+To make this possible, a scan fetches the next chunks at the same time, more of them if the storage is slow. A new commit waits for others that are about to come, for at most half the time that a commit takes. On fast storage both have no effect.
 
 ## Verification
 
