@@ -1,0 +1,79 @@
+name: Fly SQLite demo
+
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: Dedicated Fly app with an attached APP-log Tigris bucket
+        type: string
+        required: true
+        default: sqlite-append-demo-dc
+      region:
+        description: Region of all three volumes
+        type: string
+        required: true
+        default: lax
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/sqlite-demo.yml
+      - deploy/fly/sqlite/**
+      - deploy/fly/deploy.sh
+
+permissions:
+  contents: read
+concurrency:
+  group: sqlite-demo
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      APP: ${{ inputs.app || vars.SQLITE_DEMO_APP || 'sqlite-append-demo-dc' }}
+      REGION: ${{ inputs.region || vars.SQLITE_DEMO_REGION || 'lax' }}
+    steps:
+      - name: Check for the dedicated app token
+        id: grant
+        env:
+          FLY_API_TOKEN: ${{ secrets.SQLITE_DEMO_FLY_TOKEN }}
+        run: |
+          if [[ -n "$FLY_API_TOKEN" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            echo "::error::Set SQLITE_DEMO_FLY_TOKEN for the dedicated app."
+            exit 1
+          else
+            echo "No SQLITE_DEMO_FLY_TOKEN. Skipping Fly deployment." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/checkout@v6
+        if: steps.grant.outputs.enabled == 'true'
+        with:
+          persist-credentials: false
+      - name: Install verified flyctl
+        if: steps.grant.outputs.enabled == 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o flyctl.tar.gz https://github.com/superfly/flyctl/releases/download/v0.5.44/flyctl_0.5.44_Linux_x86_64.tar.gz
+          echo 'f2aafe0d7aec9547787cef3448afd6ec579de50504de3d38d9f3e7c5404acd22  flyctl.tar.gz' | sha256sum -c -
+          tar xzf flyctl.tar.gz flyctl
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Deploy the three voters
+        if: steps.grant.outputs.enabled == 'true'
+        env:
+          FLY_API_TOKEN: ${{ secrets.SQLITE_DEMO_FLY_TOKEN }}
+        run: |
+          flyctl config validate --config deploy/fly/ha.toml --app "$APP"
+          deploy/fly/deploy.sh sqlite "$APP" "$REGION"
+      - name: Check a fresh deployment under failure
+        if: steps.grant.outputs.enabled == 'true'
+        run: |
+          key="deploy/fly/$APP-demo.token"
+          if [[ -s "$key" ]]; then
+            trap 'rm -f "$key"' EXIT
+            DEMO_KEY=$(cat "$key") python3 deploy/fly/sqlite/smoke.py "https://$APP.fly.dev"
+          else
+            curl -fsS --retry 6 --retry-all-errors "https://$APP.fly.dev/healthz"
+          fi

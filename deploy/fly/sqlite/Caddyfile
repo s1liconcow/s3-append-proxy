@@ -1,0 +1,18 @@
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+
+:8443 {
+	tls /etc/append/tls/node.crt /etc/append/tls/node.key
+	handle /node/* {
+		reverse_proxy 127.0.0.1:9090
+	}
+	handle /_raft/* {
+		reverse_proxy 127.0.0.1:8787
+	}
+	handle {
+		respond 404
+	}
+}

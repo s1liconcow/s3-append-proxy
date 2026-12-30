@@ -77,6 +77,9 @@ terraform apply -var ha=true
 
 ## Fly.io
 
+For an interactive SQLite app, see the [three-node recovery demo](fly/sqlite/README.md).
+It runs a writer next to each voter and can stop and restart a voter while the other two modify the database.
+
 Needs [flyctl](https://fly.io/docs/flyctl/install/), signed in, and `openssl`. The bucket comes from Tigris.
 
 ```bash

@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SQLite Append | Recovery lab</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header><div class="wrap bar">
+    <svg viewBox="0 0 36 36" class="logo" aria-hidden="true"><path fill="#1c37ae" d="m2 24 16-8 16 8-16 9z"/><path fill="#3861ed" stroke="white" stroke-width="1.7" d="m1 18 17-9 17 9-17 9z"/><path fill="#587fff" stroke="white" stroke-width="1.7" d="M1 11 18 2l17 9-17 9z"/></svg>
+    <b>SQLite Append</b><span class="slash">/</span><span class="sub">Recovery lab</span>
+    <span class="grow"></span><button class="quiet" id="guide"><i data-icon="help"></i>How it works</button>
+  </div></header>
+  <main class="wrap">
+    <section class="intro">
+      <div><div id="location" class="eyebrow">CONNECTING TO CLUSTER</div>
+      <h1>Cluster overview</h1><p id="summary" role="status">Checking the three voters…</p></div>
+      <button id="traffic" class="primary" disabled><i data-icon="play"></i><span>Run traffic</span></button>
+    </section>
+    <aside hidden id="notice" role="status"></aside>
+    <section class="nodes" id="nodes" aria-label="Raft voters"></section>
+    <div class="storage">
+      <span><i data-icon="database"></i><b>s3append</b> VFS</span><i data-icon="arrow"></i>
+      <span><i data-icon="disk"></i><b id="disk">Local storage</b></span><i data-icon="arrow"></i>
+      <span><i data-icon="bucket"></i><b id="archive">Archive</b><code id="bucket"></code></span>
+      <span class="grow"></span><small id="sync" title="Compares the full record checksum and local Raft log on all three voters"></small>
+    </div>
+    <div class="split">
+      <section class="panel table">
+        <div class="heading"><h2>Records</h2><span class="counter" id="total">0</span>
+          <span class="grow"></span><button class="primary" id="add" disabled><i data-icon="plus"></i>Add record</button></div>
+        <div class="scroller"><table>
+          <thead><tr><th>ID</th><th>Value</th><th>Writer</th><th>Rev</th><th aria-label="Edit"></th></tr></thead>
+          <tbody id="rows"></tbody>
+        </table></div>
+        <p id="range" class="meta"></p>
+      </section>
+      <section class="panel events">
+        <div class="heading"><h2>Activity</h2><span class="grow"></span><span id="live" class="badge">Connecting</span></div>
+        <ol id="events"></ol>
+      </section>
+    </div>
+    <footer><span><code>field-notes.db</code> · SQLite via s3append</span><span id="build"></span></footer>
+  </main>
+  <dialog id="write"><form id="writer">
+    <h2 id="formtitle">Add record</h2>
+    <label for="body">Value</label><input id="body" name="body" required maxlength="100" autocomplete="off" placeholder="Enter a value" autofocus>
+    <label for="node">Write through</label><select id="node" name="node"></select>
+    <p class="error" id="formerror" role="alert"></p>
+    <div class="actions"><button type="button" data-close>Cancel</button><button id="save" class="primary">Save record</button></div>
+  </form></dialog>
+  <dialog id="kill"><h2 id="killtitle">Kill node?</h2>
+    <p>This sends SIGKILL to the writer and its Raft voter. The supervisor will restart them on the same disk after 8 seconds.</p>
+    <p>The other two nodes can still accept writes. You can kill another node once all three agree and 30 seconds have passed.</p>
+    <div class="actions"><button data-close autofocus>Cancel</button><button class="danger" id="confirm">Kill node</button></div>
+  </dialog>
+  <dialog id="about"><h2>Watch a node recover</h2>
+    <ol><li>Start <b>Run traffic</b> to send 30 changes from this tab. The writers take turns adding and editing sample records.</li>
+      <li>Choose <b>Kill node</b>. The writer and proxy stop together. A majority of two can still commit, even if the group needs to elect a new leader.</li>
+      <li>Watch the returning voter's local log index catch up. A check mark means that all three local log positions and all three database reads agree.</li>
+    </ol>
+    <p>Each voter runs SQLite with the s3append VFS. A write commits on two disks before the archive upload finishes. Recovery reopens the original disk and catches up through Raft.</p>
+    <p id="aboutEnv"></p>
+    <div class="actions"><button data-close class="primary">Got it</button></div>
+  </dialog>
+  <dialog id="access"><form id="unlock">
+    <h2>Open the recovery lab</h2><p>Use the demo key saved at deployment or a temporary code from Fly SSH.</p>
+    <label for="key">Demo key</label><input type="password" id="key" required autocomplete="off">
+    <p class="error" id="keyerror" role="alert"></p>
+    <div class="actions"><button class="primary">Connect</button></div>
+  </form></dialog>
+  <div id="toast" hidden role="status"></div>
+</body>
+</html>

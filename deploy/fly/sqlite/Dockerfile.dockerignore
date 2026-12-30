@@ -1,0 +1,9 @@
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!third_party
+!deploy/fly/sqlite
+**/__pycache__
+**/*.token
+**/.env*
